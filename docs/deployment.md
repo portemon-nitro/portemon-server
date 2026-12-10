@@ -1,50 +1,89 @@
 # Deployment
 
-Portemon runs on an existing general-purpose VM alongside other
-services. Ownership is split sharply:
+Portemon ships as a single container image. The application owns
+exactly one process and one persistent directory; everything
+around it — host, proxy, TLS, DNS, firewall, scheduling — belongs
+to the infrastructure that runs the image.
 
-- **This repository** owns the Go binary, its SQLite data lifecycle
-  (`init`/`serve`/`migrate`/`db-check`/`snapshot`/`restore`),
-  app-scoped release installation (`scripts/deploy.sh` +
-  `deploy/remote-deploy.sh`, `deploy/portemon.service`), and the
-  independent Backblaze B2 backup workflow.
-- **The personal infrastructure repository** owns the host: OS
-  provisioning, users, firewall, DNS, the existing Caddy site and
-  TLS for `portemon.gabrielflorio.com`, and the one-time route
-  `portemon.gabrielflorio.com -> 127.0.0.1:<loopback port>`.
-  Application releases never modify Caddy configuration, firewall
-  rules, DNS, or other sites, and never install host packages.
+- **This repository** owns the Go binary, its image build and
+  release publication (`Dockerfile`, `.github/workflows/release.yml`),
+  the data lifecycle CLI (`init`/`serve`/`migrate`/`db-check`/
+  `snapshot`/`restore`/`version`), and the Backblaze B2 backup
+  workflow (`scripts/backup.sh`, driven by an external scheduler).
+- **The infrastructure repository** owns the host: the VM, Docker
+  Compose orchestration, the private application network, the
+  Caddy site and TLS for `portemon.gabrielflorio.com`, DNS, the
+  firewall, data-directory/disk provisioning, and the backup
+  schedule. Application releases never modify host state and
+  never touch the proxy, firewall, or DNS.
 
-> Status: the application-side machinery below is implemented and
-> covered by credential-free checks (`mise run check`,
-> `mise run check-ops`). The live cut-over still requires reading
-> the actual VM (CPU/RAM/disk, free loopback port, current Caddy
-> routes and certificate renewal, SSH access) and the matching
-> infrastructure change. Numbers below that depend on the machine
-> are marked as such and must be verified there, not assumed.
+> Status: the image is built and smoke-tested by the release
+> workflow (init/serve/readyz/snapshot/db-check/clean SIGTERM on
+> a read-only root filesystem as uid 65534). The live-host
+> integration (private network, proxy forwarding, metadata
+> isolation, measured resource limits) is the infrastructure
+> owner's change and is not exercised here. Numbers below that
+> depend on the machine must be verified there, not assumed.
 
 ## Runtime shape
 
 ```text
 Internet -> existing Caddy (TLS site, infra-owned)
-         -> 127.0.0.1:<port> (loopback only, never public)
-         -> portemon.service (unprivileged portemon user)
-         -> SQLite data directory (persistent, infra-provisioned)
-Encrypted snapshots -> Backblaze B2 (scripts/backup.sh)
+         -> portemon:8080 on a dedicated private network
+            (no published port, no public listener)
+         -> portemon-server image (uid 65534, read-only root)
+         -> /data (persistent directory, infra-provisioned)
+Encrypted snapshots -> Backblaze B2 (scripts/backup.sh, restic)
 ```
 
-The Go listener binds loopback only (config enforces this). Direct
-origin access must be blocked by the host firewall/proxy topology;
-verify it during the infra change. `auth.go` honors the first
-`X-Forwarded-For` entry only from a loopback peer, so the existing
-Caddy configuration must discard or normalize client-supplied
-forwarding headers rather than letting clients spoof rate-limit
-identities.
+The image's default command is `serve`; the same image is the
+explicit one-off CLI for every lifecycle operation:
+
+```sh
+docker run --rm -v /srv/portemon/data:/data <image> init
+docker run --rm -v /srv/portemon/data:/data <image> serve
+docker run --rm -v /srv/portemon/data:/data <image> migrate
+docker run --rm -v /srv/portemon/data:/data <image> db-check
+docker run --rm -v /srv/portemon/data:/data <image> snapshot --output /data/new-snapshot
+docker run --rm -v /srv/portemon/data:/data <image> restore \
+    --snapshot /data/new-snapshot --confirm-service-id <service_id>
+```
+
+`init` is the only command that creates a database; `serve`
+never creates one implicitly, and a missing data directory or
+database is a startup failure. Nothing auto-initializes or
+auto-migrates on container start, and there is no anonymous
+ephemeral production volume: the data directory is an explicit,
+persistent mount owned by uid/gid 65534.
+
+## Configuration
+
+All configuration is environment (`internal/config` is the
+strict schema; unknown `PORTEMON_*` keys fail). The image bakes
+only `PORTEMON_DATA_DIR=/data` and `PORTEMON_LISTEN=0.0.0.0:8080`.
+
+| Variable | Required | Default | Rule |
+| --- | --- | --- | --- |
+| `PORTEMON_MODE` | yes | — | `development` or `production` |
+| `PORTEMON_DATA_DIR` | yes | `/data` (image) | Absolute path |
+| `PORTEMON_LISTEN` | no | `127.0.0.1:8080` | Explicit IP bind and port; loopback for local development, `0.0.0.0:8080` inside the container network |
+| `PORTEMON_TRUSTED_PROXIES` | no | empty | Comma-separated proxy IPs/CIDRs whose `X-Forwarded-For` is honored for admission identity; a loopback peer is always trusted, nothing else is by default |
+| `PORTEMON_PUBLIC_URL` | no | empty | HTTPS origin, no path/query/fragment/credentials |
+| `PORTEMON_STORAGE_BUDGET_BYTES` | no | 512 MiB | Logical payload budget, sized from measured disk capacity |
+| `PORTEMON_LOG_LEVEL` | no | `info` | `debug`, `info`, `warn`, or `error` |
+
+Trusted-proxy contract: only the immediate configured peer's
+forwarding header is used (first entry), so a direct client can
+never spoof its admission identity, and an unconfigured
+private-network peer is not trusted. The infrastructure owner
+sets `PORTEMON_TRUSTED_PROXIES` to the proxy container's exact
+address on the private network and ensures the proxy itself
+discards or normalizes client-supplied forwarding headers.
 
 ## Resource envelope (verify on the actual VM)
 
-Per-feature maxima were historically sized for a larger dedicated
-host. The current conservative profile in code:
+Per-feature maxima compose into one machine budget; admission
+refuses gracefully (`429`/`503`) instead of relying on OOM:
 
 | Bound | Value | Owner |
 | --- | --- | --- |
@@ -55,92 +94,63 @@ host. The current conservative profile in code:
 | Concurrent large uploads / downloads | 4 / 2 | `server.go` |
 | Ephemeral receipts | 4096 entries, 8 MiB total | `online.go` |
 | Default logical storage budget | 512 MiB | `internal/config` |
-| Physical free-space reserve | 32 MiB kept free | `saves.go` |
+| Physical free-space reserve | 32 MiB kept free (+ per-operation headroom; 4 MiB emergency floor for recovery only) | `saves.go` |
 
-The systemd unit adds `GOMEMLIMIT=256MiB` (a soft Go heap target,
-not an RSS guarantee), `MemoryHigh=512M`, `MemoryMax=768M`, and
-`CPUQuota=200%`. These must be tuned against the measured VM:
-worst-case roster/queue/battle sizes, slow save downloads,
-simultaneous uploads, and a restic snapshot running next to Caddy
-must stay responsive with graceful admission refusals (`503`
-busy/full) rather than OOM kills. Re-measure before public traffic
-and record the chosen numbers here.
+Sample container ceilings (see `deploy/compose.example.yml`):
+`GOMEMLIMIT=256MiB` (soft Go heap target, not an RSS guarantee),
+768 MiB hard memory limit, 2 CPUs. These must be tuned against
+the measured VM — budget for the whole host (Caddy, OS, snapshot
+and restic memory), not just the Go heap — and re-measured
+before public traffic. Likewise size
+`PORTEMON_STORAGE_BUDGET_BYTES` from measured free disk minus
+snapshots, restore headroom, backup staging/cache, Docker/log
+growth, and the reserve above.
 
-Before enabling public traffic, confirm on the machine: free disk
-and the data-directory filesystem, `PORTEMON_STORAGE_BUDGET_BYTES`
-sized from it (logical payload budget ≤ measured space minus
-snapshots, restore headroom, backup staging, and journal growth),
-a restic backup + independent restore drill, and journald retention
-for the host.
+## Releases and upgrades
 
-## Install order
+The release workflow (`mise run check`, the bare-binary
+artifacts, and multi-arch GHCR images
+`ghcr.io/portemon-nitro/portemon-server` with immutable
+`sha-<commit>` tags, `v<version>` tags, and a recorded
+manifest-list digest) is the only release path. Each pushed
+architecture image is smoke-tested before the manifest list is
+assembled. Pin the deployment to the manifest-list digest.
 
-1. **Infrastructure (once, infra repository):** provision the
-   `portemon` system user, persistent data directory (for example
-   `/var/lib/portemon`), the loopback port choice, the Caddy route
-   for `portemon.gabrielflorio.com` with existing TLS, and firewall
-   rules that keep the Go listener loopback-only.
-2. **Explicit database initialization (once):** with the service
-   stopped, create the database as the service user:
-   `portemon-server init` with
-   `PORTEMON_MODE=production PORTEMON_DATA_DIR=<data dir>`.
-   `serve` never creates a database implicitly; a missing or
-   corrupt database is a fatal startup error.
-3. **Backups:** install `deploy/portemon-backup*.service` +
-   timers and the B2 credentials/config (see
-   [backup-and-recovery.md](backup-and-recovery.md)), then run one
-   manual backup and an independent restore drill before public
-   traffic.
-4. **Releases:** `scripts/deploy.sh --host ... --artifact ...
-   --manifest ... --runtime-config ... --known-hosts ...` with a
-   verified release artifact for the host's actual architecture
-   (`scripts/build-release.sh` builds linux/amd64 and linux/arm64).
-   The runtime config names the public hostname
-   (`portemon.gabrielflorio.com`); it only sets
-   `PORTEMON_PUBLIC_URL` on first install.
+Upgrade procedure (deployment owner executes):
 
-## What a release does (and does not do)
+1. Stop the application service (Compose stop/recreate without
+   starting the new image yet).
+2. Take a verified snapshot with the **old** image:
+   `snapshot --output <dir>` (one-off container, same mount).
+3. Start the migration with the **new** digest as a one-off:
+   `migrate`, then `db-check`.
+4. On migration failure: leave the service stopped. Restore the
+   pre-upgrade snapshot explicitly if rollback is chosen; never
+   start the old binary against a newer schema.
+5. Start the new image and gate on `GET /readyz` through the
+   proxy.
 
-`deploy/remote-deploy.sh` is application-scoped. Per release, as
-root on the host, it:
-
-1. Installs the reviewed `portemon.service` unit and reloads
-   systemd. Nothing else host-wide.
-2. Verifies the release archive and manifest, installs to
-   `/opt/portemon/releases/<commit>`, and only flips the `current`
-   symlink after checks pass.
-3. **Checks the database with the currently installed binary** and
-   takes the pre-upgrade snapshot with that binary at the old
-   schema (the snapshot verifier accepts a known older schema;
-   the new binary's strict `db-check` would reject it before
-   migration, which is exactly the ordering this avoids).
-4. Stops `portemon.service`, runs the new binary's `migrate`, then
-   its strict `db-check`.
-5. Preserves `/etc/portemon/server.env` if it exists (operator
-   configuration, including storage budget, is never regenerated);
-   installs the staged environment only on first install.
-6. Starts the service and gates on `readyz` over the configured
-   loopback listener.
-7. Prunes pre-deploy snapshots, config backups, and old release
-   directories to the newest three (never the live release).
-
-It never writes Caddy configuration, never calls iptables, never
-reloads other services, and never initializes a missing database.
-A migration failure leaves the service stopped with the
-pre-upgrade snapshot retained; the old binary is not restarted
-against a newer schema.
+First install is the same shape: provision the data directory,
+run explicit `init` with the pinned image, then start `serve`.
 
 ## Operations
 
-- Logs: `journalctl -u portemon` (structured request logs; never
-  log payloads, tokens, codes, or opponent team/choice bytes).
-  Set host journald retention/rate limits in the infrastructure
-  change.
-- Health: `GET /readyz` via loopback or through the public proxy.
-- Backup status: `backup.sh status` (nonzero when stale >3h or
-  failed); monitor backup age and data-directory free space
-  externally.
-- Upgrade rollback: stop the service, restore the retained
-  pre-deploy snapshot (`scripts/restore.sh`), point `current`
-  back, start. Never start an older binary against a newer
-  schema without restoring the matching database.
+- Logs: container stdout/stderr (structured; never payloads,
+  tokens, codes, or opponent team/choice bytes). Log retention
+  and rotation are the host owner's (journald/Compose logging).
+- Health: `GET /readyz` via the proxy or from the private
+  network; `GET /healthz` is liveness only.
+- Backups: the external scheduler runs `scripts/backup.sh`
+  (`run` hourly, `maintain` daily, `status` for alerting);
+  see [backup-and-recovery.md](backup-and-recovery.md).
+- Shutdown is SIGTERM: the server drains in-flight handlers and
+  joins its maintenance worker inside the stop grace period and
+  exits 0 only on a completed drain. A forced stop is a failed
+  shutdown (nonzero, interrupted rounds recovered at next
+  startup), never a clean one.
+- Secret separation: the application container receives no cloud
+  credentials, no proxy/TLS private keys or storage credentials,
+  and no Docker socket. The VM's service account and certificate
+  storage stay with the infrastructure owner; verify the
+  application container cannot reach the metadata server or
+  those credentials during the host integration.

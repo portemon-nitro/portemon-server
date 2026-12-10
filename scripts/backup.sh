@@ -5,6 +5,12 @@ set -euo pipefail
 # encrypted restic repository in Backblaze B2, independent of the
 # host, plus retention maintenance and local status reporting.
 #
+# The snapshot comes from the application itself: a one-off
+# container from PORTEMON_IMAGE sharing the data mount (the
+# deployment contract), or PORTEMON_SERVER_BIN for local use.
+# Restic and B2 credentials stay in this backup execution
+# environment, never in the application container.
+#
 # Modes:
 #   run       snapshot once, upload to B2, record status
 #   maintain  retention/check for the B2 repository
@@ -18,9 +24,6 @@ set -euo pipefail
 # files hold the key ID, secret key, and repository password
 # separately. Secrets are loaded only inside restic invocations
 # and are never passed to the snapshot subprocess.
-
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 fail() {
   printf 'error: %s\n' "$*" >&2
@@ -48,20 +51,17 @@ RUNS_DIR="$STAGING_DIR/runs"
 STATUS_DIR="$STAGING_DIR/status"
 LOCK_FILE="$STAGING_DIR/.backup-workflow.lock"
 RESTIC_CACHE_DIR="$STAGING_DIR/restic-cache"
-SNAPSHOT_USER="${PORTEMON_BACKUP_USER:-portemon}"
 APP_MODE="${PORTEMON_MODE:-production}"
 RESTIC_BIN="${RESTIC_BIN:-restic}"
 
+# Snapshot source: either an explicit server binary
+# (PORTEMON_SERVER_BIN, development/local use) or the application
+# container image (PORTEMON_IMAGE, the deployment contract: a
+# one-off CLI container sharing the data mount — no Docker socket
+# inside the app container, no host-installed binary).
 SERVER_BIN="${PORTEMON_SERVER_BIN:-}"
-if [ -z "$SERVER_BIN" ]; then
-  if [ -x /opt/portemon/current/portemon-server ]; then
-    SERVER_BIN=/opt/portemon/current/portemon-server
-  elif [ -x "$ROOT/dist/portemon-server" ]; then
-    SERVER_BIN="$ROOT/dist/portemon-server"
-  else
-    SERVER_BIN=/opt/portemon/current/portemon-server
-  fi
-fi
+IMAGE="${PORTEMON_IMAGE:-}"
+CONTAINER_RUNTIME="${PORTEMON_CONTAINER_RUNTIME:-docker}"
 
 now_rfc3339() {
   date -u +%Y-%m-%dT%H:%M:%SZ
@@ -160,23 +160,55 @@ acquire_workflow_lock() {
   flock -n 9 || fail "another backup workflow run is in progress"
 }
 
-snapshot_as_service_user() {
+# snapshot_step OUTPUT_DIR runs the application's own snapshot
+# command against the data mount. Binary mode executes the
+# configured binary directly (the caller runs as the data owner);
+# image mode runs the same CLI in a one-off container with the
+# data directory bind-mounted at /data and a read-only root
+# filesystem. Neither mode drops privileges itself: the execution
+# environment (scheduler/operator) owns the user.
+snapshot_step() {
   local output_dir="$1"
   mkdir -p "$RUNS_DIR"
-  local -a cmd=(
-    env -i
-    "PATH=$PATH"
-    "PORTEMON_MODE=$APP_MODE"
-    "PORTEMON_DATA_DIR=$DATA_DIR"
-    "$SERVER_BIN" snapshot --output "$output_dir"
-  )
-  if [ "$(id -u)" -eq 0 ] && [ "$SNAPSHOT_USER" != "root" ] && [ "$SNAPSHOT_USER" != "$(id -un)" ]; then
-    id "$SNAPSHOT_USER" >/dev/null 2>&1 || fail "snapshot user does not exist: $SNAPSHOT_USER"
-    command -v runuser >/dev/null 2>&1 || fail "runuser is required to run the snapshot step as $SNAPSHOT_USER"
-    chown "$SNAPSHOT_USER" "$STAGING_DIR" "$RUNS_DIR" 2>/dev/null || true
-    timeout 300 runuser -u "$SNAPSHOT_USER" -- "${cmd[@]}"
+  if [ -n "$IMAGE" ]; then
+    local container_output
+    case "$output_dir" in
+    "$DATA_DIR"/*) container_output="/data/${output_dir#"$DATA_DIR"/}" ;;
+    *) fail "snapshot output outside the data directory: $output_dir" ;;
+    esac
+    timeout 300 "$CONTAINER_RUNTIME" run --rm --read-only --tmpfs /tmp:size=64m \
+      --cap-drop ALL --security-opt no-new-privileges \
+      --user "$(id -u):$(id -g)" \
+      -e "PORTEMON_MODE=$APP_MODE" \
+      -e PORTEMON_DATA_DIR=/data \
+      -v "$DATA_DIR:/data" \
+      "$IMAGE" snapshot --output "$container_output"
   else
-    timeout 300 "${cmd[@]}"
+    [ -n "$SERVER_BIN" ] || fail "set PORTEMON_SERVER_BIN or PORTEMON_IMAGE for the snapshot step"
+    timeout 300 env -i \
+      "PATH=$PATH" \
+      "PORTEMON_MODE=$APP_MODE" \
+      "PORTEMON_DATA_DIR=$DATA_DIR" \
+      "$SERVER_BIN" snapshot --output "$output_dir"
+  fi
+}
+
+# check_staging_space refuses a run whose snapshot staging plus
+# the restic cache allowance cannot fit beside the live database
+# on the data filesystem, so backups can never silently consume
+# the application's emergency reserve. The allowance is an
+# operational budget (default 256 MiB); size the staging mount
+# from the measured database instead of trusting the default.
+check_staging_space() {
+  local db_path reserve_bytes required free_bytes db_bytes
+  db_path="$DATA_DIR/portemon.db"
+  [ -f "$db_path" ] || fail "database not found: $db_path"
+  db_bytes="$(stat -c %s "$db_path" 2>/dev/null || stat -f %z "$db_path")"
+  reserve_bytes="${PORTEMON_BACKUP_RESERVE_BYTES:-268435456}"
+  required=$((db_bytes * 2 + reserve_bytes))
+  free_bytes="$(python3 -c 'import os, sys; s = os.statvfs(sys.argv[1]); print(s.f_bavail * s.f_frsize)' "$DATA_DIR")"
+  if [ "$free_bytes" -lt "$required" ]; then
+    fail "insufficient free space for backup staging: free=$free_bytes required=$required (database=$db_bytes reserve=$reserve_bytes)"
   fi
 }
 
@@ -194,6 +226,7 @@ run_restic() {
   shift 5
   mkdir -p "$RESTIC_CACHE_DIR"
   timeout "$seconds" env \
+    "GOMEMLIMIT=256MiB" \
     "RESTIC_REPOSITORY=$repo" \
     "RESTIC_PASSWORD_FILE=$password_file" \
     "RESTIC_CACHE_DIR=$RESTIC_CACHE_DIR" \
@@ -396,8 +429,13 @@ status)
   ;;
 run)
   command -v "$RESTIC_BIN" >/dev/null 2>&1 || fail "restic binary not found: $RESTIC_BIN"
-  [ -x "$SERVER_BIN" ] || fail "server binary not found: $SERVER_BIN"
+  if [ -n "$IMAGE" ]; then
+    command -v "$CONTAINER_RUNTIME" >/dev/null 2>&1 || fail "container runtime not found: $CONTAINER_RUNTIME"
+  else
+    [ -n "$SERVER_BIN" ] && [ -x "$SERVER_BIN" ] || fail "server binary not found: $SERVER_BIN (set PORTEMON_SERVER_BIN or PORTEMON_IMAGE)"
+  fi
   load_config
+  check_staging_space
   acquire_workflow_lock
   mkdir -p "$RUNS_DIR" "$STATUS_DIR"
 
@@ -411,7 +449,7 @@ run)
   prev_service="$(read_status_field "$STATUS_DIR/b2.json" service_id)"
 
   attempt_at="$(now_rfc3339)"
-  if ! snapshot_as_service_user "$run_dir"; then
+  if ! snapshot_step "$run_dir"; then
     write_status_record "$STATUS_DIR/b2.json" "$attempt_at" \
       "$prev_success" "$prev_created" "$prev_snap" \
       "error" "snapshot_failed" "$prev_service"

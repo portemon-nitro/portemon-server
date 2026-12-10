@@ -65,6 +65,7 @@ run_backup() {
     PORTEMON_DATA_DIR="$TMP_DIR/data" \
     PORTEMON_BACKUP_CONFIG="$TMP_DIR/backup-config" \
     PORTEMON_SERVER_BIN="$SERVER_BIN" \
+    PORTEMON_BACKUP_RESERVE_BYTES="${PORTEMON_BACKUP_RESERVE_BYTES:-268435456}" \
     RESTIC_BIN="$RESTIC_BIN" \
     "$BACKUP" "$@"
 }
@@ -162,6 +163,17 @@ if run_backup run >"$TMP_DIR/strict.out" 2>&1; then
 fi
 grep -q "unknown key" "$TMP_DIR/strict.out" || fail "strict config rejection did not name the problem: $(cat "$TMP_DIR/strict.out")"
 echo "ok: strict B2-only config parsing rejects unknown keys"
+
+# --- staging-space preflight refuses before snapshot/upload --
+write_config "$REPO_B2" "$REPO_ID"
+SNAPSHOTS_BEFORE="$(RESTIC_PASSWORD_FILE="$TMP_DIR/credentials/b2-password" "$RESTIC_BIN" -r "$REPO_B2" snapshots --json 2>/dev/null | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))')"
+if PORTEMON_BACKUP_RESERVE_BYTES=4611686018427387904 run_backup run >"$TMP_DIR/space.out" 2>&1; then
+  fail "backup run succeeded with an impossible staging reserve"
+fi
+grep -qi "insufficient free space" "$TMP_DIR/space.out" || fail "staging refusal did not explain itself: $(cat "$TMP_DIR/space.out")"
+SNAPSHOTS_AFTER="$(RESTIC_PASSWORD_FILE="$TMP_DIR/credentials/b2-password" "$RESTIC_BIN" -r "$REPO_B2" snapshots --json 2>/dev/null | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))')"
+[ "$SNAPSHOTS_BEFORE" = "$SNAPSHOTS_AFTER" ] || fail "staging-refused run uploaded a snapshot anyway"
+echo "ok: staging-space preflight refuses before snapshot or upload"
 
 # --- maintain: retention and repository check ----------------------
 write_config "$REPO_B2" "$REPO_ID"

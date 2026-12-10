@@ -1,0 +1,17 @@
+# Build context exclusions: the image build copies only the Go
+# sources and license it needs.
+.git
+.github
+.agents
+.cache
+.local-data
+dist
+tmp
+docs
+infra
+tests
+deploy
+*.md
+*.db
+*.db-wal
+*.db-shm

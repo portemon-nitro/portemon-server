@@ -39,13 +39,21 @@ jobs:
           cache: true
       - name: Resolve release version
         id: version
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          REF_NAME: ${{ github.ref_name }}
         shell: bash
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            printf 'version=%s\n' "${{ inputs.version }}" >>"$GITHUB_OUTPUT"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            version="$INPUT_VERSION"
           else
-            printf 'version=%s\n' "${GITHUB_REF_NAME#v}" >>"$GITHUB_OUTPUT"
+            version="${REF_NAME#v}"
           fi
+          case "$version" in
+          "" | *[!A-Za-z0-9._-]*) printf 'invalid release version\n' >&2; exit 1 ;;
+          esac
+          printf 'version=%s\n' "$version" >>"$GITHUB_OUTPUT"
       - name: Check
         run: mise run check
       - name: Build release artifacts
@@ -60,3 +68,178 @@ jobs:
             dist/*.tar.gz
             dist/*.manifest.json
           if-no-files-found: error
+
+  image-amd64:
+    name: image (linux/amd64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Resolve release version
+        id: version
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          REF_NAME: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            version="$INPUT_VERSION"
+          else
+            version="${REF_NAME#v}"
+          fi
+          case "$version" in
+          "" | *[!A-Za-z0-9._-]*) printf 'invalid release version\n' >&2; exit 1 ;;
+          esac
+          printf 'version=%s\n' "$version" >>"$GITHUB_OUTPUT"
+      - name: Log in to GHCR
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      - name: Build and push amd64 image
+        id: build
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+        shell: bash
+        run: |
+          docker buildx build --platform linux/amd64 --push \
+            --build-arg VERSION="$RELEASE_VERSION" \
+            --build-arg COMMIT="$GITHUB_SHA" \
+            --metadata-file "$RUNNER_TEMP/meta.json" \
+            --tag "ghcr.io/portemon-nitro/portemon-server:sha-${GITHUB_SHA}-amd64" .
+          digest="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["containerimage.digest"])' "$RUNNER_TEMP/meta.json")"
+          printf 'digest=%s\n' "$digest" >>"$GITHUB_OUTPUT"
+      - name: Smoke-test the pushed amd64 image
+        env:
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+        shell: bash
+        run: |
+          docker pull "ghcr.io/portemon-nitro/portemon-server@${IMAGE_DIGEST}"
+          bash scripts/image-smoke.sh "ghcr.io/portemon-nitro/portemon-server@${IMAGE_DIGEST}"
+
+  image-arm64:
+    name: image (linux/arm64)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Resolve release version
+        id: version
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          REF_NAME: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            version="$INPUT_VERSION"
+          else
+            version="${REF_NAME#v}"
+          fi
+          case "$version" in
+          "" | *[!A-Za-z0-9._-]*) printf 'invalid release version\n' >&2; exit 1 ;;
+          esac
+          printf 'version=%s\n' "$version" >>"$GITHUB_OUTPUT"
+      - name: Log in to GHCR
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      - name: Build and push arm64 image
+        id: build
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+        shell: bash
+        run: |
+          docker buildx build --platform linux/arm64 --push \
+            --build-arg VERSION="$RELEASE_VERSION" \
+            --build-arg COMMIT="$GITHUB_SHA" \
+            --metadata-file "$RUNNER_TEMP/meta.json" \
+            --tag "ghcr.io/portemon-nitro/portemon-server:sha-${GITHUB_SHA}-arm64" .
+          digest="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["containerimage.digest"])' "$RUNNER_TEMP/meta.json")"
+          printf 'digest=%s\n' "$digest" >>"$GITHUB_OUTPUT"
+      - name: Smoke-test the pushed arm64 image
+        env:
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+        shell: bash
+        run: |
+          docker pull "ghcr.io/portemon-nitro/portemon-server@${IMAGE_DIGEST}"
+          bash scripts/image-smoke.sh "ghcr.io/portemon-nitro/portemon-server@${IMAGE_DIGEST}"
+
+  image-manifest:
+    name: image (manifest list)
+    needs: [image-amd64, image-arm64]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Resolve release version
+        id: version
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          REF_NAME: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            version="$INPUT_VERSION"
+          else
+            version="${REF_NAME#v}"
+          fi
+          case "$version" in
+          "" | *[!A-Za-z0-9._-]*) printf 'invalid release version\n' >&2; exit 1 ;;
+          esac
+          printf 'version=%s\n' "$version" >>"$GITHUB_OUTPUT"
+      - name: Log in to GHCR
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      - name: Assemble and publish the manifest list
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+          AMD64_DIGEST: ${{ needs.image-amd64.outputs.digest }}
+          ARM64_DIGEST: ${{ needs.image-arm64.outputs.digest }}
+        shell: bash
+        run: |
+          docker buildx imagetools create \
+            -t "ghcr.io/portemon-nitro/portemon-server:sha-${GITHUB_SHA}" \
+            -t "ghcr.io/portemon-nitro/portemon-server:v${RELEASE_VERSION}" \
+            "ghcr.io/portemon-nitro/portemon-server@${AMD64_DIGEST}" \
+            "ghcr.io/portemon-nitro/portemon-server@${ARM64_DIGEST}"
+          docker buildx imagetools inspect \
+            "ghcr.io/portemon-nitro/portemon-server:sha-${GITHUB_SHA}" \
+            >"$RUNNER_TEMP/inspect.txt"
+          digest="$(awk '/^Digest:/ {print $2}' "$RUNNER_TEMP/inspect.txt")"
+          {
+            printf '## portemon-server image\n\n'
+            printf -- '- commit tag: ghcr.io/portemon-nitro/portemon-server:sha-%s\n' "$GITHUB_SHA"
+            printf -- '- release tag: ghcr.io/portemon-nitro/portemon-server:v%s\n' "$RELEASE_VERSION"
+            printf -- '- manifest-list digest: %s\n' "$digest"
+            printf -- '- amd64 digest: %s\n' "$AMD64_DIGEST"
+            printf -- '- arm64 digest: %s\n' "$ARM64_DIGEST"
+          } >>"$GITHUB_STEP_SUMMARY"

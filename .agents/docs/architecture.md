@@ -2,12 +2,18 @@
 
 ## Overview
 
-One Go binary serves HTTP/JSON on a loopback listener and persists to a
-single SQLite database file, `portemon.db`, inside an explicitly
-configured absolute data directory. There is no container, ORM, cache
-service, or background job framework. The process is designed to run
-under a supervisor via its `serve` command; a reverse proxy terminates
-public TLS in front of it when a deployment provides a domain.
+One Go binary serves HTTP/JSON on an explicitly configured
+listener and persists to a single SQLite database file,
+`portemon.db`, inside an explicitly configured absolute data
+directory. There is no ORM, cache service, or background job
+framework. The binary ships as a minimal container image (the
+release contract): the process runs as `serve` by default, and
+the same image is the explicit one-off CLI for init/migrate/
+db-check/snapshot/restore. An infra-owned reverse proxy
+terminates public TLS and forwards over a private network; the
+app binds any explicit IP (loopback by default for development)
+and honors forwarding headers only from configured trusted
+proxy peers.
 
 ## Owners
 
@@ -21,13 +27,18 @@ public TLS in front of it when a deployment provides a domain.
 
 `main` owns the service lock, database handle, and listener. `Server`
 borrows the database and never closes it. `Serve` does not return
-until handlers drain and the maintenance worker is joined; all
-concurrent `Shutdown` callers observe that same completion. The
-caller closes the database only after `Serve`/`Shutdown` completes
-and releases the lock last. Postcommit and shutdown cleanup runs
+until handlers drain and the maintenance worker is joined, and it
+propagates the single shutdown owner's actual error — a forced
+stop is a failed shutdown (nonzero exit), never a clean one; only
+a completed drain proves DB/lock ownership may be relinquished.
+All concurrent `Shutdown` callers observe that same completion.
+The caller closes the database only after `Serve`/`Shutdown`
+completes and releases the lock last. Postcommit cleanup runs
 under a bounded cleanup context, never a canceled request context
 and never unbounded `context.Background()` work under the identity
-gate.
+gate. Shutdown session closure is best-effort ephemeral marking
+(TryLock, never a blocking goroutine): interrupted durable rounds
+belong to startup recovery.
 
 ## Lifecycle
 
@@ -42,9 +53,10 @@ gate.
    auto-migrates; run `migrate` explicitly.
 5. Maintenance starts only when `Serve` starts (a failed listener
    startup has no worker to join). On shutdown the server cancels
-   process-owned waits, drains in-flight handlers for up to ten
-   seconds, joins maintenance, and only then returns; concurrent
-   shutdown callers wait on the same completion channel.
+   process-owned waits, drains in-flight handlers within the one
+   shared budget, joins maintenance, and only then returns; a
+   budget expiry force-closes and reports failure instead of
+   claiming a drain.
 
 ## Persistence
 
@@ -90,7 +102,12 @@ gate.
   admission, and socket I/O is deadline-bounded at the transport
   owner (60s read/write timeouts, above the 20s long poll and 30s
   request deadline) so stalled senders cannot hold slots forever.
-  Concurrent large downloads are admission-bounded like uploads.
+  Concurrent large downloads are admission-bounded like uploads,
+  and the same shared download admission covers expensive
+  authenticated reads (trade outcome/history, battle
+  report/team, party reads) from load through delivery; trade
+  outcome/history also charge the ordinary authenticated read
+  bucket.
   Battle commands consume only the battle rate bucket; ordinary
   commands only theirs.
 - Header-read timeout 5s, idle timeout 65s, header limit 16 KiB, and a
@@ -104,20 +121,27 @@ Per-feature limits compose into one machine budget (see
 presences, sessions, battles, queued event bytes, receipts,
 concurrent large transfers, and the logical storage budget are
 all bounded in code, evicted queue entries are cleared rather
-than retained by backing arrays, and the systemd unit adds
-`GOMEMLIMIT` plus memory/CPU ceilings so admission refuses
-gracefully instead of relying on OOM. Admission failures happen
-*before* side effects: receipt capacity is reserved before the
-mutation callback runs, and quota checks cover every charged
-account.
+than retained by backing arrays, and the container carries
+`GOMEMLIMIT` plus operator-set memory/CPU ceilings so admission
+refuses gracefully instead of relying on OOM. Admission failures
+happen *before* side effects: receipt capacity is reserved
+before the mutation callback runs, `withReceipt` releases its
+reservation on every exit path including panic, quota checks
+cover every charged account, and the physical free-space
+reserve gates every persistent-growth path (identities, friend
+edges, playthroughs, save versions, trade reservations/offers)
+with per-operation headroom — while revocation, recovery (small
+emergency floor), and terminal transitions stay possible below
+the discretionary reserve.
 
-Deployment ownership is split: this repository owns verified
-release artifacts, the app-scoped systemd unit, and the full data
-lifecycle (init/migrate/snapshot/restore/B2 backup). The host
-itself — reverse proxy/TLS, firewall, DNS, users, storage
-provisioning — is owned by the personal infrastructure
-repository. Application deploys never modify Caddy, firewall, or
-other sites, and never touch unrelated host state.
+Deployment ownership is split: this repository owns the image
+release contract, the full data lifecycle
+(init/migrate/snapshot/restore/B2 backup workflow), and the
+backup script driven by an external scheduler. The host
+itself — VM, Compose orchestration, private network, reverse
+proxy/TLS, firewall, DNS, storage provisioning, scheduling — is
+owned by the personal infrastructure repository. Nothing in
+this repository provisions hosts or knows provider details.
 
 ## Configuration
 
@@ -125,7 +149,8 @@ other sites, and never touch unrelated host state.
 | --- | --- | --- | --- |
 | `PORTEMON_MODE` | yes | — | `development` or `production` |
 | `PORTEMON_DATA_DIR` | yes | — | Absolute path |
-| `PORTEMON_LISTEN` | no | `127.0.0.1:8080` | Loopback IP and numeric port |
+| `PORTEMON_LISTEN` | no | `127.0.0.1:8080` | Explicit IP bind and numeric port (any IP; loopback default, container bind in deployments) |
+| `PORTEMON_TRUSTED_PROXIES` | no | empty | Comma-separated proxy IPs/CIDRs trusted for `X-Forwarded-For` |
 | `PORTEMON_PUBLIC_URL` | no | empty | HTTPS origin, no path/query/fragment/credentials |
 | `PORTEMON_LOG_LEVEL` | no | `info` | `debug`, `info`, `warn`, or `error` |
 

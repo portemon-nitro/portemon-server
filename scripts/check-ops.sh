@@ -3,8 +3,10 @@ set -euo pipefail
 
 # Local operating-script checks: shell syntax/static analysis over
 # every shell file in the operational surface, plus the isolated
-# deployment and backup behavior tests. No root, real mount, block
-# device, network, or production host is required.
+# backup behavior test. No root, real mount, block device,
+# network, or production host is required. (The container image
+# smoke test runs in the release workflow, where a container
+# runtime is guaranteed.)
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=scripts/lib.sh
@@ -21,12 +23,10 @@ SHELL_FILES=(
   scripts/check-infra.sh
   scripts/check-ops.sh
   scripts/build-release.sh
-  scripts/deploy.sh
+  scripts/image-smoke.sh
   scripts/backup.sh
   scripts/restore.sh
   scripts/hooks/pre-commit
-  deploy/remote-deploy.sh
-  tests/ops/deploy_test.sh
   tests/ops/backup_test.sh
 )
 
@@ -39,9 +39,6 @@ if [ -n "$shfmt_diff" ]; then
   printf '%s\n' "$shfmt_diff"
   fail "shell scripts are not shfmt-formatted (run mise run fmt)"
 fi
-
-step "deploy failure-path and app-scoped upgrade behavior"
-bash tests/ops/deploy_test.sh
 
 step "backup workflow behavior (local restic repositories)"
 bash tests/ops/backup_test.sh

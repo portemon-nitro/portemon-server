@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Production restore wrapper: verify the service is stopped,
-# then delegate to the Go restore command as the service user.
-# It performs no database work itself. The data directory layout
-# is provisioned by the infrastructure owner; this wrapper only
-# requires it to exist with the service user's permissions.
+# Restore wrapper: delegate to the application's own restore
+# command (binary via PORTEMON_SERVER_BIN, or a one-off container
+# from PORTEMON_IMAGE sharing the data mount). It performs no
+# database work itself and makes no host assumptions: the Go
+# restore command takes the service and maintenance locks, so it
+# refuses while the server is running — the deployment owner
+# stops the service first, and the lock (not a host service
+# manager) is the fencing proof.
 
 fail() {
   printf 'error: %s\n' "$*" >&2
@@ -19,7 +22,6 @@ usage() {
 SNAPSHOT_DIR=""
 CONFIRM_SERVICE_ID=""
 RESUME=0
-declare -a RESTORE_ARGS=()
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -59,35 +61,41 @@ case "$SNAPSHOT_DIR" in
   exit 2
   ;;
 esac
+
+DATA_DIR="${PORTEMON_DATA_DIR:-/data}"
+APP_MODE="${PORTEMON_MODE:-production}"
 RESTORE_ARGS=(restore --snapshot "$SNAPSHOT_DIR" --confirm-service-id "$CONFIRM_SERVICE_ID")
 if [ "$RESUME" -eq 1 ]; then
   RESTORE_ARGS+=(--resume)
 fi
 
-command -v systemctl >/dev/null 2>&1 || fail "systemctl is required to verify the service is stopped"
-service_state="$(systemctl is-active portemon.service 2>/dev/null || true)"
-case "$service_state" in
-active | activating | deactivating | reloading)
-  fail "portemon.service is $service_state; stop it before restoring"
-  ;;
-esac
-
-DATA_DIR="${PORTEMON_DATA_DIR:-/var/lib/portemon}"
-BINARY="${PORTEMON_SERVER_BIN:-/opt/portemon/current/portemon-server}"
-[ -x "$BINARY" ] || fail "server binary not found: $BINARY"
-
-export PORTEMON_MODE=production
-export PORTEMON_DATA_DIR="$DATA_DIR"
-
-if [ "$(id -u)" -eq 0 ]; then
-  id portemon >/dev/null 2>&1 || fail "service user does not exist: portemon"
-  runuser -u portemon -- test -r "$SNAPSHOT_DIR/portemon.db" ||
-    fail "snapshot database is not readable by user portemon: $SNAPSHOT_DIR/portemon.db"
-  runuser -u portemon -- test -r "$SNAPSHOT_DIR/manifest.json" ||
-    fail "snapshot manifest is not readable by user portemon: $SNAPSHOT_DIR/manifest.json"
-  exec runuser -u portemon -- env PORTEMON_MODE=production PORTEMON_DATA_DIR="$DATA_DIR" "$BINARY" "${RESTORE_ARGS[@]}"
-elif [ "$(id -un)" = "portemon" ]; then
-  exec "$BINARY" "${RESTORE_ARGS[@]}"
-else
-  fail "restore must run as root or as user portemon"
+IMAGE="${PORTEMON_IMAGE:-}"
+if [ -n "$IMAGE" ]; then
+  RUNTIME="${PORTEMON_CONTAINER_RUNTIME:-docker}"
+  command -v "$RUNTIME" >/dev/null 2>&1 || fail "container runtime not found: $RUNTIME"
+  case "$SNAPSHOT_DIR" in
+  "$DATA_DIR"/*) container_snapshot="/data/${SNAPSHOT_DIR#"$DATA_DIR"/}" ;;
+  *) fail "snapshot must be inside the data directory for image restore: $SNAPSHOT_DIR" ;;
+  esac
+  container_args=(restore --snapshot "$container_snapshot" --confirm-service-id "$CONFIRM_SERVICE_ID")
+  if [ "$RESUME" -eq 1 ]; then
+    container_args+=(--resume)
+  fi
+  exec "$RUNTIME" run --rm --read-only --tmpfs /tmp:size=64m \
+    --cap-drop ALL --security-opt no-new-privileges \
+    --user "$(id -u):$(id -g)" \
+    -e "PORTEMON_MODE=$APP_MODE" \
+    -e PORTEMON_DATA_DIR=/data \
+    -v "$DATA_DIR:/data" \
+    "$IMAGE" "${container_args[@]}"
 fi
+
+BINARY="${PORTEMON_SERVER_BIN:-}"
+if [ -z "$BINARY" ]; then
+  BINARY="$(command -v portemon-server || true)"
+fi
+[ -n "$BINARY" ] && [ -x "$BINARY" ] || fail "server binary not found (set PORTEMON_SERVER_BIN or PORTEMON_IMAGE)"
+
+export PORTEMON_MODE="$APP_MODE"
+export PORTEMON_DATA_DIR="$DATA_DIR"
+exec "$BINARY" "${RESTORE_ARGS[@]}"

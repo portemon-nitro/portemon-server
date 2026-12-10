@@ -28,12 +28,10 @@ SHELL_FILES=(
   scripts/check-infra.sh
   scripts/check-ops.sh
   scripts/build-release.sh
-  scripts/deploy.sh
+  scripts/image-smoke.sh
   scripts/backup.sh
   scripts/restore.sh
   scripts/hooks/pre-commit
-  deploy/remote-deploy.sh
-  tests/ops/deploy_test.sh
   tests/ops/backup_test.sh
 )
 
@@ -105,7 +103,7 @@ step "infrastructure checks (terraform, tflint, mock plan)"
 require_tools terraform tflint
 "$SCRIPT_DIR/check-infra.sh"
 
-step "operational checks (deploy and backup behavior)"
+step "operational checks (backup behavior; image smoke runs in the release workflow)"
 "$SCRIPT_DIR/check-ops.sh"
 
 printf '\nall checks passed\n'

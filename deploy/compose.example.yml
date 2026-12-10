@@ -1,0 +1,70 @@
+# Example application-service contract for the infrastructure
+# owner. This file is documentation for the Compose-based host,
+# not a deployment this repository applies: the host owner adapts
+# it into the real Compose project with its private network,
+# proxy site, image digest pin, and data volume.
+#
+# Shape: Caddy (infra-owned, host-networked or on the private
+# network) terminates TLS and forwards to portemon:8080 over a
+# dedicated private network. The application publishes NO port.
+# The image is the release contract; pin it by digest in the real
+# deployment (recorded by the release workflow), never by a
+# floating tag alone.
+services:
+  portemon:
+    image: ghcr.io/portemon-nitro/portemon-server:sha-<full-commit>@sha256:<manifest-list-digest>
+    environment:
+      PORTEMON_MODE: production
+      PORTEMON_DATA_DIR: /data
+      # Container bind address only; reachability is limited to
+      # the private network below (no published port, no public
+      # listener). The development default stays loopback.
+      PORTEMON_LISTEN: 0.0.0.0:8080
+      PORTEMON_PUBLIC_URL: https://portemon.gabrielflorio.com
+      # The exact proxy peer whose X-Forwarded-For is honored for
+      # admission identity (single IP or CIDR). Set it to the
+      # Caddy container's address on the private network; never
+      # trust a whole subnet or arbitrary direct clients.
+      PORTEMON_TRUSTED_PROXIES: <proxy-ip>
+      # Size from measured filesystem capacity minus snapshots,
+      # restore headroom, backup staging, and the reserve.
+      PORTEMON_STORAGE_BUDGET_BYTES: "536870912"
+      # Soft Go heap target; pair with the hard limits below and
+      # measure actual RSS before enabling public traffic.
+      GOMEMLIMIT: 256MiB
+    volumes:
+      # Persistent data directory, owned by the image's numeric
+      # non-root UID/GID (65534). Provisioned by the host owner;
+      # never an anonymous ephemeral volume in production:
+      # bind-mount the real directory or a named volume.
+      - /srv/portemon/data:/data
+    networks:
+      - portemon-edge
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:size=64m
+    # Sample ceilings for the small shared VM, to be measured and
+    # tuned (the VM also runs Caddy, the OS, snapshots, and
+    # restic — budget for the whole host, not just the Go heap):
+    mem_limit: 768m
+    cpus: "2.0"
+    # No ports: published. The proxy reaches the service by name
+    # on the private network.
+    expose:
+      - "8080"
+    # Stop budget: the server drains handlers and joins its
+    # maintenance worker well inside this; a forced-out stop is a
+    # failed shutdown, never a clean one.
+    stop_grace_period: 30s
+
+networks:
+  # Dedicated private network shared only with the proxy. The
+  # host owner creates and governs it; the application container
+  # gets no route to cloud metadata, host secrets, or other
+  # services beyond egress the host policy allows.
+  portemon-edge:
+    external: true

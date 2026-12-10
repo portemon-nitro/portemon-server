@@ -19,18 +19,22 @@ curl http://127.0.0.1:8080/v1/info
 
 ## Deployment
 
-The application deployment is app-scoped: verified release
-artifacts install under `/opt/portemon` and manage only the
-service and its SQLite data lifecycle, while the existing VM's
-Caddy/TLS site for `portemon.gabrielflorio.com` is owned by the
-infrastructure repository. See [docs/deployment.md](docs/deployment.md).
-Encrypted hourly backups go to a single independent Backblaze B2
-restic repository; restore and the recovery drill are documented
-in [docs/backup-and-recovery.md](docs/backup-and-recovery.md).
+The application ships as a container image
+(`ghcr.io/portemon-nitro/portemon-server`, published by the
+release workflow with commit/release tags and a recorded
+digest): the image runs the single binary against a persistent
+`/data` directory on a private network behind the existing
+VM's Caddy/TLS site for `portemon.gabrielflorio.com`, which is
+owned by the infrastructure repository. See
+[docs/deployment.md](docs/deployment.md). Encrypted hourly
+backups go to a single independent Backblaze B2 restic
+repository (run by an external scheduler in the infrastructure
+deployment); restore and the recovery drill are documented in
+[docs/backup-and-recovery.md](docs/backup-and-recovery.md).
 The code and its credential-free checks (`mise run check-infra`,
-`mise run check-ops`, `mise run release`) are ready; the live
-cut-over follows the runbook checklist once the actual VM is
-inspected.
+`mise run check-ops`, `mise run release`, `mise run image`) are
+ready; the live cut-over follows the runbook checklist once the
+actual VM is inspected.
 
 ## Accounts and saves with synthetic clients
 

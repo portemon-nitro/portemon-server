@@ -13,10 +13,11 @@
 # workflow verifies it before every upload and never initializes a
 # missing repository automatically.
 #
-# Credential files are root-owned (mode 0600) operator-installed
-# files under /etc/portemon/credentials/. The backup units load
-# them through systemd credentials under the bare names below
-# (b2_key_id, b2_secret_key, b2_password); absolute paths are also
+# Credential files are operator-installed files readable only by
+# the backup execution environment (mode 0600), outside the
+# application container. The bare names below
+# (b2_key_id, b2_secret_key, b2_password) are resolved relative to
+# the directory the scheduler chooses; absolute paths are also
 # accepted. Keep independent copies of every credential and the
 # repository password in the recovery kit outside the host and
 # outside B2.
