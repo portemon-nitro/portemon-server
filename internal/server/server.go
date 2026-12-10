@@ -45,6 +45,7 @@ type Server struct {
 
 	now     func() time.Time
 	online  *onlineManager
+	battles *battleManager
 	rootCtx context.Context
 
 	tradeMu      sync.Mutex
@@ -106,6 +107,7 @@ func New(cfg config.Config, db *sql.DB, log *slog.Logger, build BuildInfo) (*Ser
 		tradeBrowses: map[string]*tradeBrowse{},
 	}
 	s.online = newOnlineManager(s)
+	s.battles = newBattleManager(s)
 	// Startup trade recovery runs before readiness: same-epoch
 	// pending rounds from a previous boot abort durably here,
 	// and a failure keeps the server from ever becoming ready.

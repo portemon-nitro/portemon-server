@@ -306,11 +306,29 @@ func (s *Server) normalAllowedErr(p principal) (bool, int) {
 	})
 }
 
+// battleAllowedErr bounds battle relay commands in their own
+// same-rate bucket so a long battle cannot starve ordinary
+// commands (and vice versa); a 429 still mutates nothing.
+func (s *Server) battleAllowedErr(p principal) (bool, int) {
+	return s.limiter.allowKeys([]rateKey{
+		{key: "battle:device:" + p.deviceID, burst: 30, perMinute: 120},
+	})
+}
+
 // gateCheck authenticates under the caller's identity gate, applies
 // the epoch precondition for writes, and consumes one normal command
 // token. The caller must hold identityMu and release it before
 // writing the response.
 func (s *Server) gateCheck(r *http.Request, needEpoch bool) (principal, *apiError, int) {
+	return s.gateCheckClass(r, needEpoch, false)
+}
+
+// gateCheckBattle is gateCheck with the battle command bucket.
+func (s *Server) gateCheckBattle(r *http.Request, needEpoch bool) (principal, *apiError, int) {
+	return s.gateCheckClass(r, needEpoch, true)
+}
+
+func (s *Server) gateCheckClass(r *http.Request, needEpoch, battle bool) (principal, *apiError, int) {
 	token, ok := bearerToken(r, "Bearer")
 	if !ok {
 		return principal{}, invalidCredentialsError(), 0
@@ -328,7 +346,11 @@ func (s *Server) gateCheck(r *http.Request, needEpoch bool) (principal, *apiErro
 		epochErr.Details["recovery_epoch"] = s.meta.RecoveryEpoch
 		return principal{}, epochErr, 0
 	}
-	if allowed, retry := s.normalAllowedErr(p); !allowed {
+	allowed, retry := s.normalAllowedErr(p)
+	if battle {
+		allowed, retry = s.battleAllowedErr(p)
+	}
+	if !allowed {
 		return principal{}, rateLimitedError(), retry
 	}
 	return p, nil, 0
@@ -662,14 +684,31 @@ func (m *onlineManager) finalizeSessionCloseLocked(sess *session, now time.Time)
 // mutex. Trade sessions delegate to the trade owner, which must
 // prove the durable round safe (terminal or aborted) before the
 // session may finalize; a failed proof leaves the closing fence
-// in place for the maintenance retry. Sessions of other kinds
-// with no operation reservation finalize directly.
+// in place for the maintenance retry. Battle sessions delegate to
+// the battle owner, which freezes the volatile battle as aborted
+// (history loss maps to its own reason) and only then may the
+// session finalize. Sessions of other kinds with no operation
+// reservation finalize directly.
 func (s *Server) dispatchCloseWorks(works []closeWork) {
 	for _, work := range works {
 		if work.Kind == "trade" {
 			if s.closeTradeSession(work) {
 				if err := s.finalizeSessionClose(work); err != nil {
 					s.log.Debug("finalize trade session close skipped", slog.String("error", err.Error()))
+				}
+			}
+			continue
+		}
+		if work.Kind == "battle" {
+			if work.Reservation == nil {
+				if err := s.finalizeSessionClose(work); err != nil {
+					s.log.Debug("finalize automatic session close skipped", slog.String("error", err.Error()))
+				}
+				continue
+			}
+			if s.abortBattleForSession(work) {
+				if err := s.finalizeSessionClose(work); err != nil {
+					s.log.Debug("finalize battle session close skipped", slog.String("error", err.Error()))
 				}
 			}
 			continue
@@ -1092,6 +1131,7 @@ func (s *Server) onlineMaintenanceLoop() {
 			}
 			m.mu.Unlock()
 			s.dispatchCloseWorks(works)
+			s.runBattleMaintenance()
 			s.runTradeExpiryPass()
 			s.identityMu.Unlock()
 		}

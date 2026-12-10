@@ -369,6 +369,119 @@ Events to bound participants carry identifiers and state only:
 `trade_round_ready` (the finish payload). Party bytes and private
 checkpoints never appear in event payloads.
 
+## Battles
+
+A frozen battle session (two or four controllers, every supported
+format) coordinates one volatile battle. The server relays opaque
+team and choice payloads, supplies one shared seed, and compares
+client-reported boundary commitments; it never simulates gameplay,
+validates rosters, writes battle state to SQLite, or records
+rankings or rewards. Battles belong to one boot: a restart loses
+them (404 `battle_unknown`) and never rolls back local saves.
+
+| Method and path | Auth | Success |
+| --- | --- | --- |
+| `POST /v1/sessions/{id}/battles` `{battle_id,contract_id,revision}` | Bearer + epoch + key | 201 new battle; 200 same-battle acknowledgement from another bound member |
+| `PUT /v1/battles/{id}/setup` `{team_schema,team_base64,sha256,diagnostics}` | Bearer + epoch, bound device | 200 safe snapshot |
+| `GET /v1/battles/{id}` | Bearer | 200 safe snapshot |
+| `GET /v1/battles/{id}/teams/{seat}` | Bearer, bound member | 200 `{seat,team_schema,team_base64,sha256}`; 409 `setup_pending` before the barrier |
+| `POST /v1/battles/{id}/boundaries` `{boundary,state_sha256,rng_calls,next}` | Bearer + epoch, bound device | 200 safe snapshot (terminal on desync) |
+| `POST /v1/battles/{id}/choices` `{boundary,batch_id,choices_base64,sha256}` | Bearer + epoch, required seat | 200 safe snapshot |
+| `POST /v1/battles/{id}/forfeit` `{}` | Bearer + epoch, bound device | 200 terminal snapshot; opposing side wins |
+| `POST /v1/battles/{id}/abort` `{reason}` | Bearer + epoch, bound device | 200 terminal snapshot, no winner |
+| `GET /v1/battles/{id}/report` | Bearer | 200 bounded diagnostic report; 404 `report_expired` after retention |
+
+Creation requires a frozen `kind:"battle"` session with its exact
+contract (a trade session returns 409 `session_kind_mismatch`
+before any reservation). Any bound controller may start; the
+caller-generated battle UUID reserves the single session operation.
+A different battle ID for the same session conflicts and never
+displaces the installed battle.
+
+Each controller submits exactly one opaque `gen4-team-v1` payload
+(at most 64 KiB decoded, 96 KiB body, canonical base64 bound to its
+SHA-256) plus a diagnostics declaration `{client_version,
+client_commit,mods}` (`client_commit` null or a lowercase
+40-character commit; at most 32 distinct mods). Until every setup
+is accepted, no team bytes or digests appear in any snapshot,
+event, report, or error. The last setup releases one
+cryptographically random uint32 seed (zero is valid) and publishes
+`battle_setup` with metadata only; teams are then fetched one seat
+at a time through the teams route. The snapshot exposes
+`setup:{team_schema,teams:[{seat,team_schema,sha256,diagnostics}],
+rng:{algorithm:"gen4-lcrng",seed}}` after the barrier and
+`setup:null` before it.
+
+At every boundary (starting at `"0"`) every controller reports
+`state_sha256`, the RNG draw count as a canonical decimal string,
+and the typed `next` descriptor. All reports are compared against
+the canonical seat-0 report; any differing field ends the battle
+as `desync` with no winner and no blamed seat. A decision
+descriptor `{kind:"decision",batch_id,required_slots,
+choice_schema:"gen4-choice-batch-v1",descriptor_sha256}` carries a
+nonempty ascending unique subset of the frozen controller seats;
+its hash commits to the canonical descriptor bytes `{"batch_id":
+%q,"choice_schema":%q,"kind":"decision","required_slots":[...]}`
+(sorted keys, no whitespace). Only required seats submit choices
+(at most 8 KiB decoded each); no pending choice or digest is
+visible before the whole subset is accepted, and the completing
+submission publishes exactly one `battle_choices` release event in
+seat order and advances the boundary. Nonrequired seats never
+submit a forced pass. An ended descriptor `{kind:"ended",
+winner_side,reason}` requires `winner_side` 0/1 with
+`reason:"win"` or null with `reason:"draw"`.
+
+Exact retries of the current or immediately previous boundary's
+setup, report, or choice are inert 200s; changed bytes for the
+same identity return 409 `submission_conflict`, and future or
+older boundaries return 409 `boundary_out_of_order`. After
+termination those routes return 409 `battle_terminal` with the
+frozen result. The first terminal transition wins; an exact retry
+returns its outcome. Results are `{status,reason,winner_side,
+boundary}` with statuses `finished|forfeit|aborted|desync`. Only
+an agreed win and an explicit forfeit name a winner side;
+timeout, abort, session loss, history loss, and desync never
+infer one. Terminal snapshots have `setup:null`,
+`agreed_next:null`, `submitted_slots:[]`, and
+`boundary` equal to `result.boundary`.
+
+Each phase (setup, boundary agreement, choice release) has a
+120-second deadline that only a successful phase transition
+resets; incomplete submissions, duplicates, and polls do not
+extend it. The hard lifetime is two hours from creation. Expiry
+aborts with no winner (`battle_timeout` or
+`battle_lifetime_exceeded`). A poll that finds the retained event
+cursor stranded terminates the battle as `battle_history_lost`
+before answering 410; fetching a snapshot never substitutes for
+lost engine history. Session close, presence expiry, and device
+revocation abort the volatile battle as `session_closed`.
+Normal termination closes the battle session and returns each
+still-valid presence to its facility.
+
+Live reads and commands require the exact bound device; unknown
+or nonparticipant battles answer 404 `battle_unknown`. Terminal
+snapshots and reports remain readable for ten minutes by any
+current device of a participant account (at most 256 retained,
+oldest evicted), then answer 404 `report_expired` for reports.
+The report `{battle_id,session_id,boot_id,contract,participants,
+rng,result,mismatch,boundaries,released_choices,truncation}`
+preserves setup declarations, the released seed, the last 128
+jointly compared boundaries (at most 64 KiB encoded) and released
+batches (at most 128 KiB encoded) with explicit truncation flags,
+and a mismatch record `{boundary,differing_fields,reports}` whose
+field names come from the closed set `state_sha256`, `rng_calls`,
+`next.kind`, `next.batch_id`, `next.required_slots`,
+`next.descriptor_sha256`, `next.winner_side`, `next.reason`. It
+never contains team bytes, unreleased choices, credentials, or
+whole saves, and it attributes divergence to no seat or mod.
+Battle commands are bounded in their own per-device bucket at the
+normal command rate (burst 30, 120 per minute); a 429 mutates
+nothing.
+
+Events to bound participants: `battle_created`, `battle_setup`,
+`battle_boundary`, `battle_choices`, and `battle_terminal`
+(`{session_id,battle_id,result,report_available:true}`).
+
 ## Rate limits
 
 Credential issuance, recovery, and pairing creation share 5 per minute
@@ -405,4 +518,7 @@ after ten idle minutes.
 `trade_indeterminate` (409), `trade_frozen` (409),
 `trade_expired` (409), `trade_outcome_unknown` (503, retryable),
 `parties_pending` (409), `wrong_device` (403), and
-`record_schema_incompatible` (409).
+`record_schema_incompatible` (409), `battle_unknown` (404),
+`session_kind_mismatch` (409), `submission_conflict` (409),
+`boundary_out_of_order` (409), `battle_terminal` (409),
+`setup_pending` (409), and `report_expired` (404).

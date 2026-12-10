@@ -1,0 +1,16 @@
+{
+  "seat": 0,
+  "team_schema": "gen4-team-v1",
+  "team_base64": "c3ludGhldGljLXRlYW0tc2VhdDAtbm90LWdhbWUtZGF0YS1zeW50aGV0aWMtdGVhbS1zZWF0MC1ub3QtZ2FtZS1kYXRhLXN5bnRoZXRpYy10ZWFtLXNlYXQwLW5vdC1nYW1lLWRhdGEtc3ludGhldGljLXRlYW0tc2VhdDAtbm90LWdhbWUtZGF0YS1zeW50aGV0aWMtdGVhbS1zZWF0MC1ub3QtZ2FtZS1kYXRhLXN5bnRoZXRpYy10ZWFtLXNlYXQwLW5vdC1nYW1lLWRhdGEtc3ludGhldGljLXRlYW0tc2VhdDAtbm90LWdhbWUtZGF0YS1zeW50aGV0aWMtdGVhbS1zZWF0MC1ub3QtZ2FtZS1kYXRhLXN5bnRoZXRpYy10ZWFtLXNlYXQwLW5vdC1nYW1lLWRhdGEtc3ludGhldGljLXRlYW0tc2VhdDAtbm90LWdhbWUtZGF0YS1zeW50aGV0aWMtdGVhbS1zZWF0MC1ub3QtZ2FtZS1kYXRhLXN5bnRoZXRpYy10ZWFtLXNlYXQwLW5vdC1nYW1lLWRhdGEtc3ludGhldGljLXRlYW0tc2VhdDAtbm90LWdhbWUtZGF0YS1zeW50aGV0aWMtdGVhbS1zZWF0MC1ub3QtZ2FtZS1kYXRhLXN5bnRoZXRpYy10ZWFtLXNlYXQwLW4=",
+  "sha256": "1f4fee47504be6c7d2566533654f17c320754822f6625a379493ca8a87a4a940",
+  "diagnostics": {
+    "client_version": "synthetic-client-0",
+    "client_commit": null,
+    "mods": [
+      {
+        "id": "synthetic-mod-0",
+        "version": "1.0"
+      }
+    ]
+  }
+}

@@ -122,7 +122,7 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request) {
 				Commit:    s.build.Commit,
 				SourceURL: s.build.SourceURL,
 			},
-			Features: []string{"presence", "facilities", "recruitment", "negotiation", "events", "trades"},
+			Features: []string{"presence", "facilities", "recruitment", "negotiation", "events", "trades", "battles"},
 		})
 	default:
 		s.writeError(rec, r, notFoundError())
@@ -231,6 +231,9 @@ func logPath(path string) string {
 	}
 	if strings.HasPrefix(path, "/v1/devices/") {
 		return "/v1/devices/{device_id}"
+	}
+	if strings.HasPrefix(path, "/v1/battles/") {
+		return "/v1/battles/{id}"
 	}
 	return path
 }
@@ -542,6 +545,69 @@ func (s *Server) routeFeature(w http.ResponseWriter, r *http.Request) bool {
 			return true
 		}
 		s.readTradeParty(w, r, rest[1], rest[4])
+		return true
+	case len(rest) == 3 && rest[0] == "sessions" && rest[2] == "battles":
+		if r.Method != http.MethodPost {
+			s.methodNotAllowed(w, r, http.MethodPost)
+			return true
+		}
+		s.createBattle(w, r, rest[1])
+		return true
+	case len(rest) == 2 && rest[0] == "battles":
+		if r.Method != http.MethodGet {
+			s.methodNotAllowed(w, r, http.MethodGet)
+			return true
+		}
+		s.getBattleSnapshot(w, r, rest[1])
+		return true
+	case len(rest) == 3 && rest[0] == "battles" && rest[2] == "setup":
+		if r.Method != http.MethodPut {
+			s.methodNotAllowed(w, r, http.MethodPut)
+			return true
+		}
+		s.putBattleSetup(w, r, rest[1])
+		return true
+	case len(rest) == 3 && rest[0] == "battles" && rest[2] == "boundaries":
+		if r.Method != http.MethodPost {
+			s.methodNotAllowed(w, r, http.MethodPost)
+			return true
+		}
+		s.postBattleBoundary(w, r, rest[1])
+		return true
+	case len(rest) == 3 && rest[0] == "battles" && rest[2] == "choices":
+		if r.Method != http.MethodPost {
+			s.methodNotAllowed(w, r, http.MethodPost)
+			return true
+		}
+		s.postBattleChoices(w, r, rest[1])
+		return true
+	case len(rest) == 3 && rest[0] == "battles" && rest[2] == "forfeit":
+		if r.Method != http.MethodPost {
+			s.methodNotAllowed(w, r, http.MethodPost)
+			return true
+		}
+		s.postBattleForfeit(w, r, rest[1])
+		return true
+	case len(rest) == 3 && rest[0] == "battles" && rest[2] == "abort":
+		if r.Method != http.MethodPost {
+			s.methodNotAllowed(w, r, http.MethodPost)
+			return true
+		}
+		s.postBattleAbort(w, r, rest[1])
+		return true
+	case len(rest) == 3 && rest[0] == "battles" && rest[2] == "report":
+		if r.Method != http.MethodGet {
+			s.methodNotAllowed(w, r, http.MethodGet)
+			return true
+		}
+		s.getBattleReport(w, r, rest[1])
+		return true
+	case len(rest) == 4 && rest[0] == "battles" && rest[2] == "teams":
+		if r.Method != http.MethodGet {
+			s.methodNotAllowed(w, r, http.MethodGet)
+			return true
+		}
+		s.getBattleTeam(w, r, rest[1], rest[3])
 		return true
 	case len(rest) == 3 && rest[0] == "sessions" && rest[2] == "trades":
 		if r.Method != http.MethodPost {

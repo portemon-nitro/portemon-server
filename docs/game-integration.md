@@ -176,3 +176,43 @@ expiry, revocation, or lost event history - returns participants to
 their facility; durable outcomes already committed are queried
 through their own account-authorized routes, never reconstructed
 from a lost session.
+
+## Battles
+
+The server battle relay is complete and exercised by synthetic
+HTTP clients; that is not a finished native battle integration.
+The game still owns every mechanic: its native session executor
+(`HgssSessionExecutor.advance`, `submit`, and `capture`, with
+`BattleProtocol` deciding typed shapes and `BattleRng` owning the
+`gen4-lcrng` stream) must be adapted at decision boundaries so
+each bound client can:
+
+- project its team for the frozen format/topology/regulation into
+  the opaque `gen4-team-v1` payload (Mix candidate selection and
+  Flat/Free level scaling are temporary client projections; the
+  server never alters saves or teams);
+- define the canonical shared starting state and canonical
+  serialization/hashing for `state_sha256` and the RNG draw count
+  under the agreed explicit engine version, excluding rendering,
+  wall clocks, and controller-private pending choices;
+- decode every released team and choice batch, execute the agreed
+  decision (including single-controller forced-switch subsets and
+  multi-actor batches, with no fake passes), and report the next
+  boundary descriptor or the agreed end; and
+- run the one long poll concurrently with battle commands over
+  the general transport, retaining local engine state so a
+  same-device resume with a live presence lease and buffered
+  event cursor can continue.
+
+A boundary mismatch ends the online battle with no recorded
+result ("Battle desynchronized; no result was recorded"). The
+client should keep its full local replay/snapshots for that
+report and let the user export them together with the bounded
+server report (`GET /v1/battles/{id}/report`); nothing is
+submitted automatically, and a mismatch attributes fault to no
+player or mod. The scripted test kernel is not evidence of
+native-engine determinism: playable online battles still require
+actual two- and four-controller native-engine runs across every
+advertised format, including cross-platform RNG/checksum
+agreement and native Mix/Flat behavior, before the facilities
+can advertise working battles.
