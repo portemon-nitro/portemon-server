@@ -66,4 +66,4 @@ run = "./dist/portemon-server version"
 
 [tasks.fuzz]
 description = "Run each declared fuzz target for 10s"
-run = "go test -run='^$' -fuzz='^FuzzDecodeEnvelope$' -fuzztime=10s ./internal/server/"
+run = "go test -run='^$' -fuzz='^FuzzDecodeEnvelope$' -fuzztime=10s ./internal/server/ && go test -run='^$' -fuzz='^FuzzSaveUploadEnvelope$' -fuzztime=10s ./internal/server/"

@@ -1,0 +1,17 @@
+{
+  "save_id": "3dd86857-b1e9-400d-84c4-f5a70111f5b1",
+  "request": {
+    "base_revision": "0",
+    "trade_seq": "0",
+    "game_id": "fixture-game",
+    "save_schema": "fixture-save-schema",
+    "payload_codec": "fixture-codec",
+    "payload_base64": "c3ludGhldGljIG9wYXF1ZSBzYXZlIGJ5dGVzIGZvciBwcm90b2NvbCBmaXh0dXJlcwAB/g==",
+    "sha256": "73fa15a781735a6c2eddc687283a8a9f078ec906dc0abe7854deab888c6e5344",
+    "metadata": {
+      "title": "Fixture Save",
+      "player_name": "Fixture Player",
+      "play_time_seconds": "60"
+    }
+  }
+}

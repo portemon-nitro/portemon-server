@@ -39,6 +39,10 @@ type Server struct {
 	// production request boundary. It is never populated in production.
 	extraRoutes map[string]http.HandlerFunc
 
+	identityMu sync.Mutex
+	limiter    *rateLimiter
+	uploadSem  chan struct{}
+
 	cancel     context.CancelFunc
 	shutdownMu sync.Mutex
 	serving    bool
@@ -73,6 +77,9 @@ func New(cfg config.Config, db *sql.DB, log *slog.Logger, build BuildInfo) (*Ser
 	if err != nil {
 		return nil, fmt.Errorf("server: verify schema: %w", err)
 	}
+	if cfg.StorageBudgetBytes <= 0 {
+		cfg.StorageBudgetBytes = config.DefaultStorageBudgetBytes
+	}
 	rootCtx, rootCancel := context.WithCancel(context.Background())
 	s := &Server{
 		cfg:         cfg,
@@ -81,6 +88,9 @@ func New(cfg config.Config, db *sql.DB, log *slog.Logger, build BuildInfo) (*Ser
 		build:       build,
 		meta:        meta,
 		bootID:      uuid.New().String(),
+		identityMu:  sync.Mutex{},
+		limiter:     newRateLimiter(),
+		uploadSem:   make(chan struct{}, 4),
 		extraRoutes: map[string]http.HandlerFunc{},
 		serveDone:   make(chan struct{}),
 		cancel:      rootCancel,

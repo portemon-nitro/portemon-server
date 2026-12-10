@@ -29,6 +29,41 @@ The code and its credential-free checks (`mise run check-infra`,
 deployment itself is pending the recovered cloud account and a
 selected domain, as recorded in that runbook's checklist.
 
+## Accounts and saves with synthetic clients
+
+The account, pairing, friend, and save endpoints are exercised without
+a game build by the protocol fixtures in `testdata/protocol/saves/`
+and the HTTP tests. A local synthetic walkthrough:
+
+```sh
+mise run init
+mise run serve   # 127.0.0.1:8080
+
+# 1. Create an account (fixture body). Save the returned device_token
+#    and recovery_key somewhere safe; they are shown once.
+curl -X POST http://127.0.0.1:8080/v1/accounts \
+  -H 'Content-Type: application/json' \
+  --data-binary @testdata/protocol/saves/account-create.request.json
+
+# 2. Pair a second device: create a pairing, approve it with the
+#    eight-digit code from the first device, then claim it with the
+#    claim token. The claim returns a second device_token for the
+#    same account and friend code.
+
+# 3. Publish the fixture save from one device, download it from the
+#    other, and try a competing write at the same base revision to
+#    see the 409 conflict. Authenticated writes carry the bearer token
+#    plus the current X-Portemon-Recovery-Epoch header, and save
+#    writes carry a fresh Idempotency-Key UUID.
+```
+
+Endpoints, error codes, and limits are documented in
+[docs/protocol.md](docs/protocol.md). The client work still required
+before gameplay can use these endpoints (concurrent transport, safe
+save codec, conflict UI, token storage, and local-ID mapping) is
+recorded in [docs/game-integration.md](docs/game-integration.md);
+endpoint completion alone is not a finished in-game integration.
+
 ## License
 
 AGPLv3; see [LICENSE](LICENSE).

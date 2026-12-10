@@ -25,19 +25,25 @@ const (
 
 // Config is the fully validated process configuration.
 type Config struct {
-	Mode      Mode
-	DataDir   string
-	Listen    string
-	PublicURL string
-	LogLevel  slog.Level
+	Mode               Mode
+	DataDir            string
+	Listen             string
+	PublicURL          string
+	LogLevel           slog.Level
+	StorageBudgetBytes int64
 }
 
+// DefaultStorageBudgetBytes bounds total retained save payload bytes
+// when PORTEMON_STORAGE_BUDGET_BYTES is not supplied.
+const DefaultStorageBudgetBytes int64 = 2147483648
+
 var knownKeys = map[string]bool{
-	"PORTEMON_MODE":       true,
-	"PORTEMON_DATA_DIR":   true,
-	"PORTEMON_LISTEN":     true,
-	"PORTEMON_PUBLIC_URL": true,
-	"PORTEMON_LOG_LEVEL":  true,
+	"PORTEMON_MODE":                 true,
+	"PORTEMON_DATA_DIR":             true,
+	"PORTEMON_LISTEN":               true,
+	"PORTEMON_PUBLIC_URL":           true,
+	"PORTEMON_LOG_LEVEL":            true,
+	"PORTEMON_STORAGE_BUDGET_BYTES": true,
 }
 
 // Load reads and validates the environment exactly once. Unknown
@@ -100,12 +106,19 @@ func Load() (Config, error) {
 		return Config{}, fmt.Errorf("config: PORTEMON_LOG_LEVEL must be debug, info, warn, or error")
 	}
 
+	budgetValue := envOr("PORTEMON_STORAGE_BUDGET_BYTES", strconv.FormatInt(DefaultStorageBudgetBytes, 10))
+	budget, err := strconv.ParseInt(budgetValue, 10, 64)
+	if err != nil || budget <= 0 {
+		return Config{}, fmt.Errorf("config: PORTEMON_STORAGE_BUDGET_BYTES must be a positive decimal integer")
+	}
+
 	return Config{
-		Mode:      mode,
-		DataDir:   dataDir,
-		Listen:    listen,
-		PublicURL: publicURL,
-		LogLevel:  level,
+		Mode:               mode,
+		DataDir:            dataDir,
+		Listen:             listen,
+		PublicURL:          publicURL,
+		LogLevel:           level,
+		StorageBudgetBytes: budget,
 	}, nil
 }
 

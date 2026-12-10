@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/portemon-nitro/portemon-server/internal/store"
@@ -68,7 +69,7 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request) {
 			s.log.Error("http handler panic",
 				slog.String("request_id", requestID),
 				slog.String("method", r.Method),
-				slog.String("path", r.URL.Path),
+				slog.String("path", logPath(r.URL.Path)),
 				slog.Any("panic", recovered))
 			if !rec.wroteHeader {
 				s.writeError(rec, r, internalError())
@@ -80,13 +81,17 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request) {
 		s.log.Info("http request",
 			slog.String("request_id", requestID),
 			slog.String("method", r.Method),
-			slog.String("path", r.URL.Path),
+			slog.String("path", logPath(r.URL.Path)),
 			slog.Int("status", rec.status),
 			slog.Duration("duration", time.Since(start)))
 	}()
 
 	if handler, ok := s.extraRoutes[r.URL.Path]; ok {
 		handler(rec, r)
+		return
+	}
+
+	if s.routeFeature(rec, r) {
 		return
 	}
 
@@ -212,4 +217,145 @@ func (r *responseRecorder) Write(p []byte) (int, error) {
 		r.WriteHeader(http.StatusOK)
 	}
 	return r.ResponseWriter.Write(p)
+}
+
+// logPath keeps friend codes out of request logs.
+func logPath(path string) string {
+	if strings.HasPrefix(path, "/v1/friends/") {
+		return "/v1/friends/{friend_code}"
+	}
+	return path
+}
+
+// routeFeature dispatches the account, pairing, friend, and save
+// routes through the same request boundary. It reports whether the
+// path matched a feature route.
+func (s *Server) routeFeature(w http.ResponseWriter, r *http.Request) bool {
+	path := r.URL.Path
+	segments := strings.Split(strings.TrimPrefix(path, "/"), "/")
+	if len(segments) == 0 || segments[0] != "v1" {
+		return false
+	}
+	rest := segments[1:]
+	switch {
+	case len(rest) == 1 && rest[0] == "accounts":
+		if r.Method != http.MethodPost {
+			s.methodNotAllowed(w, r, http.MethodPost)
+			return true
+		}
+		s.createAccount(w, r)
+		return true
+	case len(rest) == 2 && rest[0] == "accounts" && rest[1] == "recover":
+		if r.Method != http.MethodPost {
+			s.methodNotAllowed(w, r, http.MethodPost)
+			return true
+		}
+		s.recoverAccount(w, r)
+		return true
+	case len(rest) == 1 && rest[0] == "account":
+		if r.Method != http.MethodGet {
+			s.methodNotAllowed(w, r, http.MethodGet)
+			return true
+		}
+		s.getAccount(w, r)
+		return true
+	case len(rest) == 1 && rest[0] == "devices":
+		if r.Method != http.MethodGet {
+			s.methodNotAllowed(w, r, http.MethodGet)
+			return true
+		}
+		s.listDevices(w, r)
+		return true
+	case len(rest) == 2 && rest[0] == "devices":
+		if r.Method != http.MethodDelete {
+			s.methodNotAllowed(w, r, http.MethodDelete)
+			return true
+		}
+		s.revokeDevice(w, r, rest[1])
+		return true
+	case len(rest) == 1 && rest[0] == "device-pairings":
+		if r.Method != http.MethodPost {
+			s.methodNotAllowed(w, r, http.MethodPost)
+			return true
+		}
+		s.createPairing(w, r)
+		return true
+	case len(rest) == 2 && rest[0] == "device-pairings" && rest[1] == "approve":
+		if r.Method != http.MethodPost {
+			s.methodNotAllowed(w, r, http.MethodPost)
+			return true
+		}
+		s.approvePairing(w, r)
+		return true
+	case len(rest) == 2 && rest[0] == "device-pairings":
+		if r.Method != http.MethodGet {
+			s.methodNotAllowed(w, r, http.MethodGet)
+			return true
+		}
+		s.getPairing(w, r, rest[1])
+		return true
+	case len(rest) == 3 && rest[0] == "device-pairings" && rest[2] == "claim":
+		if r.Method != http.MethodPost {
+			s.methodNotAllowed(w, r, http.MethodPost)
+			return true
+		}
+		s.claimPairing(w, r, rest[1])
+		return true
+	case len(rest) == 1 && rest[0] == "friends":
+		if r.Method != http.MethodGet {
+			s.methodNotAllowed(w, r, http.MethodGet)
+			return true
+		}
+		s.listFriends(w, r)
+		return true
+	case len(rest) == 2 && rest[0] == "friends":
+		switch r.Method {
+		case http.MethodPut:
+			s.putFriend(w, r, rest[1])
+		case http.MethodDelete:
+			s.deleteFriend(w, r, rest[1])
+		default:
+			s.methodNotAllowed(w, r, "PUT, DELETE")
+		}
+		return true
+	case len(rest) == 1 && rest[0] == "saves":
+		if r.Method != http.MethodGet {
+			s.methodNotAllowed(w, r, http.MethodGet)
+			return true
+		}
+		s.listSaves(w, r)
+		return true
+	case len(rest) == 2 && rest[0] == "saves":
+		switch r.Method {
+		case http.MethodGet:
+			s.getSave(w, r, rest[1])
+		case http.MethodPut:
+			s.putSave(w, r, rest[1])
+		case http.MethodDelete:
+			s.deleteSave(w, r, rest[1])
+		default:
+			s.methodNotAllowed(w, r, "GET, PUT, DELETE")
+		}
+		return true
+	case len(rest) == 3 && rest[0] == "saves" && rest[2] == "versions":
+		if r.Method != http.MethodGet {
+			s.methodNotAllowed(w, r, http.MethodGet)
+			return true
+		}
+		s.listVersions(w, r, rest[1])
+		return true
+	case len(rest) == 3 && rest[0] == "playthroughs" && rest[2] == "online-state":
+		if r.Method != http.MethodGet {
+			s.methodNotAllowed(w, r, http.MethodGet)
+			return true
+		}
+		s.getOnlineState(w, r, rest[1])
+		return true
+	}
+	return false
+}
+
+func (s *Server) methodNotAllowed(w http.ResponseWriter, r *http.Request, allow string) {
+	w.Header().Set("Allow", allow)
+	s.writeError(w, r, methodNotAllowedError())
 }
