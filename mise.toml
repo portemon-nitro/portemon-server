@@ -1,0 +1,55 @@
+# Pinned development tools for mise. Run `mise install` (or
+# `mise run bootstrap`) to install them into mise's shared cache.
+[tools]
+go = "1.27.5"
+terraform = "1.17.3"
+tflint = "0.66.0"
+actionlint = "1.7.12"
+shellcheck = "0.12.0"
+gitleaks = "8.30.1"
+
+[env]
+GOTOOLCHAIN = "local"
+
+[tasks.bootstrap]
+description = "Install pinned tools with mise and configure the pre-commit hook"
+run = "./scripts/bootstrap.sh"
+
+[tasks.lint]
+description = "Fast static checks (same set as the pre-commit hook)"
+run = "./scripts/check.sh --static"
+
+[tasks.check]
+description = "Canonical full gate: static checks, race tests, cross-builds, vulnerability scan, bounded fuzzing"
+run = "./scripts/check.sh"
+
+[tasks.fmt]
+description = "Format Go and shell sources"
+run = "go tool gofumpt -w cmd internal && go tool goimports -w -local github.com/portemon-nitro/portemon-server cmd internal && go tool shfmt -i 2 -w scripts/bootstrap.sh scripts/check.sh scripts/lib.sh scripts/hooks/pre-commit"
+
+[tasks.test]
+description = "Race-enabled shuffled tests"
+run = "go test -race -shuffle=on -count=1 ./..."
+
+[tasks.build]
+description = "Build the development binary into dist/"
+run = "mkdir -p dist && go build -o dist/portemon-server ./cmd/portemon-server"
+
+[tasks.init]
+description = "Create a development database in .local-data (explicit; serve never creates one)"
+depends = ["build"]
+run = 'PORTEMON_MODE=development PORTEMON_DATA_DIR="$(pwd)/.local-data" ./dist/portemon-server init'
+
+[tasks.serve]
+description = "Build and serve with the explicit development data directory"
+depends = ["build"]
+run = 'PORTEMON_MODE=development PORTEMON_DATA_DIR="$(pwd)/.local-data" PORTEMON_LISTEN=127.0.0.1:8080 ./dist/portemon-server serve'
+
+[tasks.version]
+description = "Print the built binary's version identity"
+depends = ["build"]
+run = "./dist/portemon-server version"
+
+[tasks.fuzz]
+description = "Run each declared fuzz target for 10s"
+run = "go test -run='^$' -fuzz='^FuzzDecodeEnvelope$' -fuzztime=10s ./internal/server/"

@@ -1,0 +1,104 @@
+# Architecture
+
+## Overview
+
+One Go binary serves HTTP/JSON on a loopback listener and persists to a
+single SQLite database file, `portemon.db`, inside an explicitly
+configured absolute data directory. There is no container, ORM, cache
+service, or background job framework. The process is designed to run
+under a supervisor via its `serve` command; a reverse proxy terminates
+public TLS in front of it when a deployment provides a domain.
+
+## Owners
+
+| Owner | Responsibility |
+| --- | --- |
+| `cmd/portemon-server` | Command selection, signals, resource lifetime, exit codes |
+| `internal/config` | Strict `PORTEMON_*` schema; unknown keys fail |
+| `internal/store` | SQLite open/transactions, migrations, lock, check, snapshot |
+| `internal/server` | HTTP boundary, strict JSON, errors, core endpoints |
+| `internal/uuid` | Canonical random UUIDs |
+
+`main` owns the service lock, database handle, and listener. `Server`
+borrows the database and never closes it; shutdown drains handlers
+before the caller closes the database and releases the lock last.
+
+## Lifecycle
+
+1. Parse the command and configuration before opening resources.
+2. Mutating and lifetime commands take the exclusive `.service.lock`
+   (`flock`, non-blocking). Read-only `db-check` and `snapshot` do not.
+3. `init` is the only command that creates a database: it refuses an
+   existing file, creates it `0600`, and removes only the files it
+   created if initialization fails.
+4. `serve` opens the existing database, verifies the schema is current,
+   constructs the server, and only then binds traffic. It never
+   auto-migrates; run `migrate` explicitly.
+5. On shutdown the server cancels process-owned waits, drains in-flight
+   handlers for up to ten seconds, and returns; the caller then closes
+   the database and the lock.
+
+## Persistence
+
+- One `*sql.DB` with at most one open connection. Every writable
+  connection gets `journal_mode=WAL`, `synchronous=FULL`,
+  `foreign_keys(1)`, and `busy_timeout=5000` through the DSN.
+- `store.Write` is the only transaction helper: the callback runs once,
+  errors roll back, and success is returned only after commit.
+- Migrations are embedded SQL files (`001_core.sql`, then increasing
+  numbers) applied in order, each with its ledger row in the same
+  transaction. Ledger checksums are SHA-256 over the file bytes;
+  altered history, gaps, and schemas newer than the binary are fatal.
+- `server_meta` holds the durable `service_id` and `recovery_epoch`
+  UUIDs. Ordinary restarts preserve both; each `serve` generates a fresh
+  `boot_id`.
+- `snapshot --output DIR` copies through `VACUUM INTO` from a read-only
+  connection into a private staging directory, verifies the copy
+  (integrity, foreign keys, metadata), hashes it, writes
+  `manifest.json`, syncs files and directory, and publishes by rename.
+  The output directory (which must not exist) contains exactly
+  `portemon.db` and `manifest.json`; the manifest records
+  `format` (`portemon-backup-v1`), `service_id`, `recovery_epoch`,
+  `schema_version` (decimal string), `created_at`, `server_commit`, and
+  `db_sha256`.
+
+## HTTP boundary
+
+- Core endpoints: `GET /healthz` (liveness, no storage access),
+  `GET /readyz` (bounded `SELECT 1` plus schema check, 503 envelope on
+  failure), and `GET /v1/info` (protocol version, durable identity,
+  boot ID, build info). All responses carry `Cache-Control: no-store`
+  and `X-Portemon-Recovery-Epoch`.
+- Errors use `{error:{code,message,retryable,request_id,details}}` with
+  stable codes (`invalid_request`, `not_found`, `method_not_allowed`,
+  `payload_too_large`, `unsupported_media_type`, `unavailable`,
+  `internal_error`). Internal causes are logged with the request ID and
+  never returned.
+- Request decoding is strict: media type and charset/encoding checks,
+  per-route byte limits (64 KiB default), valid UTF-8, exactly one JSON
+  object, duplicate/unknown/wrong-case members rejected, required
+  fields validated by the owning handler.
+- Header-read timeout 5s, idle timeout 65s, header limit 16 KiB, and a
+  30s ordinary request deadline. No transaction or lock is ever held
+  across a network wait.
+
+## Configuration
+
+| Variable | Required | Default | Rule |
+| --- | --- | --- | --- |
+| `PORTEMON_MODE` | yes | — | `development` or `production` |
+| `PORTEMON_DATA_DIR` | yes | — | Absolute path |
+| `PORTEMON_LISTEN` | no | `127.0.0.1:8080` | Loopback IP and numeric port |
+| `PORTEMON_PUBLIC_URL` | no | empty | HTTPS origin, no path/query/fragment/credentials |
+| `PORTEMON_LOG_LEVEL` | no | `info` | `debug`, `info`, `warn`, or `error` |
+
+Production data directories must already exist; development `init` may
+create the directory it was explicitly given.
+
+## Extending the service
+
+New features add cohesive files to `internal/server`, register routes
+through the same boundary, and add the next numbered migration. Keep
+domain SQL parameterized and inside `store.Write` transactions. Do not
+add config keys, endpoints, or tables without an implemented consumer,
+and do not expose owner identifiers in public responses.

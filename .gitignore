@@ -28,7 +28,42 @@ go.work.sum
 
 # env file
 .env
+*.env
 
-# Editor/IDE
-# .idea/
-# .vscode/
+# Local tooling, caches, and build output
+mise.local.toml
+.cache/
+dist/
+.local-data/
+
+# Local databases and SQLite sidecars
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+
+# Secret and local variable files
+*.local.env
+*.tfvars
+
+# Terraform state and working directories
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+crash.log
+crash.*.log
+
+# Agent scratch
+.agents/tmp/
+
+**/tmp/
+opencode.json
+.claude/settings.local.json
+
+# Agent worktrees
+.agents/worktrees/
+.agents/tmp/portemon-android/
+.worktrees
+.DS_Store
+*.pyc

@@ -1,0 +1,8 @@
+title = "portemon-server gitleaks configuration"
+
+[allowlist]
+description = "Generated caches, build output, local data, and vendored code are not source."
+paths = [
+  '''(^|.*/)(\.cache|dist|tmp|\.local-data|\.git)/.*''',
+  '''(^|.*/)vendor/.*''',
+]

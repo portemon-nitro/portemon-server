@@ -1,0 +1,307 @@
+// Command portemon-server is the single-binary coordination service.
+// main owns the process lock, database, listener, and exit codes.
+package main
+
+import (
+	"context"
+	"encoding/json/v2"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"syscall"
+
+	"github.com/portemon-nitro/portemon-server/internal/config"
+	"github.com/portemon-nitro/portemon-server/internal/server"
+	"github.com/portemon-nitro/portemon-server/internal/store"
+)
+
+// Release identity, set with -ldflags -X at build time.
+var (
+	version = "dev"
+	commit  = "unknown"
+)
+
+const sourceURLBase = "https://github.com/portemon-nitro/portemon-server"
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	code := run(ctx, os.Args[1:], os.Stdout, os.Stderr)
+	stop()
+	os.Exit(code)
+}
+
+func writeLine(w io.Writer, line string) {
+	if _, err := io.WriteString(w, line+"\n"); err != nil {
+		return
+	}
+}
+
+func reportError(w io.Writer, err error) {
+	if _, writeErr := fmt.Fprintf(w, "error: %v\n", err); writeErr != nil {
+		return
+	}
+}
+
+func closeReporting(w io.Writer, name string, closer io.Closer) {
+	if err := closer.Close(); err != nil {
+		reportError(w, fmt.Errorf("close %s: %w", name, err))
+	}
+}
+
+type versionResponse struct {
+	Version   string `json:"version"`
+	Commit    string `json:"commit"`
+	GoVersion string `json:"go_version"`
+}
+
+func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 {
+		writeLine(stderr, "usage: portemon-server <init|serve|migrate|snapshot|db-check|version>")
+		return 2
+	}
+	command, rest := args[0], args[1:]
+
+	switch command {
+	case "version":
+		if len(rest) != 0 {
+			writeLine(stderr, "usage: portemon-server version")
+			return 2
+		}
+		body, err := json.Marshal(versionResponse{
+			Version:   displayVersion(),
+			Commit:    commit,
+			GoVersion: goVersion(),
+		})
+		if err != nil {
+			reportError(stderr, fmt.Errorf("marshal version: %w", err))
+			return 1
+		}
+		writeLine(stdout, string(body))
+		return 0
+	case "init", "serve", "migrate", "db-check", "snapshot":
+		// handled below
+	default:
+		writeLine(stderr, fmt.Sprintf("unknown command %q", command))
+		writeLine(stderr, "usage: portemon-server <init|serve|migrate|snapshot|db-check|version>")
+		return 2
+	}
+
+	// Argument shape is validated before configuration so usage errors
+	// are reported consistently regardless of environment.
+	var snapshotOutput string
+	switch command {
+	case "init", "serve", "migrate", "db-check":
+		if len(rest) != 0 {
+			writeLine(stderr, fmt.Sprintf("usage: portemon-server %s", command))
+			return 2
+		}
+	case "snapshot":
+		fs := flag.NewFlagSet("snapshot", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		output := fs.String("output", "", "snapshot output directory (must not exist)")
+		if err := fs.Parse(rest); err != nil || fs.NArg() != 0 || *output == "" {
+			writeLine(stderr, "usage: portemon-server snapshot --output DIR")
+			return 2
+		}
+		snapshotOutput = *output
+	}
+
+	cfg, err := config.Load()
+	if err != nil {
+		reportError(stderr, err)
+		return 1
+	}
+	log := slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: cfg.LogLevel}))
+
+	switch command {
+	case "init":
+		return runInit(ctx, cfg, stdout, stderr)
+	case "migrate":
+		return runMigrate(ctx, cfg, stdout, stderr)
+	case "db-check":
+		return runDBCheck(ctx, cfg, stdout, stderr)
+	case "snapshot":
+		return runSnapshot(ctx, cfg, snapshotOutput, stdout, stderr)
+	case "serve":
+		return runServe(ctx, cfg, log, stdout, stderr)
+	default:
+		return 2
+	}
+}
+
+// goVersion returns runtime.Version() without experiment suffixes so the
+// reported toolchain version stays stable.
+func goVersion() string {
+	v, _, _ := strings.Cut(runtime.Version(), "-X:")
+	return v
+}
+
+func displayVersion() string {
+	if version == "" {
+		return "dev"
+	}
+	return version
+}
+
+func databasePath(cfg config.Config) string {
+	return filepath.Join(cfg.DataDir, "portemon.db")
+}
+
+func runInit(ctx context.Context, cfg config.Config, stdout, stderr io.Writer) int {
+	if cfg.Mode == config.ModeProduction {
+		info, err := os.Stat(cfg.DataDir)
+		if err != nil || !info.IsDir() {
+			writeLine(stderr, "error: production data directory must already exist")
+			return 1
+		}
+	} else if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
+		reportError(stderr, fmt.Errorf("create data directory: %w", err))
+		return 1
+	}
+	lock, err := store.AcquireServiceLock(cfg.DataDir)
+	if err != nil {
+		reportError(stderr, err)
+		return 1
+	}
+	defer closeReporting(stderr, "service lock", lock)
+
+	path := databasePath(cfg)
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600) // #nosec G304 -- path is the operator-configured data directory, created exclusively
+	if err != nil {
+		reportError(stderr, fmt.Errorf("create database: %w", err))
+		return 1
+	}
+	if closeErr := file.Close(); closeErr != nil {
+		reportError(stderr, fmt.Errorf("close new database file: %w", closeErr))
+		return 1
+	}
+
+	initialized := false
+	defer func() {
+		if !initialized {
+			// Remove only files this init created.
+			for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
+				if removeErr := os.Remove(path + suffix); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+					reportError(stderr, fmt.Errorf("remove incomplete database: %w", removeErr))
+				}
+			}
+		}
+	}()
+
+	db, err := store.Open(ctx, path)
+	if err != nil {
+		reportError(stderr, err)
+		return 1
+	}
+	defer closeReporting(stderr, "database", db)
+	if err := store.Init(ctx, db); err != nil {
+		reportError(stderr, err)
+		return 1
+	}
+	initialized = true
+	writeLine(stdout, `{"status":"ok","command":"init"}`)
+	return 0
+}
+
+func runMigrate(ctx context.Context, cfg config.Config, stdout, stderr io.Writer) int {
+	lock, err := store.AcquireServiceLock(cfg.DataDir)
+	if err != nil {
+		reportError(stderr, err)
+		return 1
+	}
+	defer closeReporting(stderr, "service lock", lock)
+	db, err := store.Open(ctx, databasePath(cfg))
+	if err != nil {
+		reportError(stderr, err)
+		return 1
+	}
+	defer closeReporting(stderr, "database", db)
+	if _, err := store.ReadMeta(ctx, db, false); err != nil {
+		reportError(stderr, fmt.Errorf("database is not initialized: %w", err))
+		return 1
+	}
+	if err := store.Migrate(ctx, db); err != nil {
+		reportError(stderr, err)
+		return 1
+	}
+	writeLine(stdout, `{"status":"ok","command":"migrate"}`)
+	return 0
+}
+
+func runDBCheck(ctx context.Context, cfg config.Config, stdout, stderr io.Writer) int {
+	if err := store.Check(ctx, databasePath(cfg)); err != nil {
+		reportError(stderr, err)
+		return 1
+	}
+	writeLine(stdout, `{"status":"ok","command":"db-check"}`)
+	return 0
+}
+
+func runSnapshot(ctx context.Context, cfg config.Config, output string, stdout, stderr io.Writer) int {
+	if err := store.Snapshot(ctx, databasePath(cfg), output, commit); err != nil {
+		reportError(stderr, err)
+		return 1
+	}
+	writeLine(stdout, `{"status":"ok","command":"snapshot"}`)
+	return 0
+}
+
+func runServe(ctx context.Context, cfg config.Config, log *slog.Logger, _ io.Writer, stderr io.Writer) int {
+	lock, err := store.AcquireServiceLock(cfg.DataDir)
+	if err != nil {
+		reportError(stderr, err)
+		return 1
+	}
+	defer closeReporting(stderr, "service lock", lock)
+
+	db, err := store.Open(ctx, databasePath(cfg))
+	if err != nil {
+		reportError(stderr, err)
+		return 1
+	}
+	defer closeReporting(stderr, "database", db)
+
+	build := server.BuildInfo{
+		Version:   displayVersion(),
+		Commit:    commit,
+		SourceURL: sourceURL(),
+	}
+	srv, err := server.New(cfg, db, log, build) //nolint:contextcheck // the constructor signature carries no context; its startup check is internally bounded
+	if err != nil {
+		reportError(stderr, err)
+		return 1
+	}
+	var listenConfig net.ListenConfig
+	listener, err := listenConfig.Listen(ctx, "tcp", cfg.Listen)
+	if err != nil {
+		reportError(stderr, fmt.Errorf("listen: %w", err))
+		return 1
+	}
+	log.Info("serving", slog.String("listen", cfg.Listen))
+	if err := srv.Serve(ctx, listener); err != nil {
+		if errors.Is(err, context.Canceled) {
+			return 0
+		}
+		reportError(stderr, err)
+		return 1
+	}
+	return 0
+}
+
+func sourceURL() string {
+	if commit == "unknown" || commit == "" {
+		return sourceURLBase
+	}
+	if strings.Contains(commit, "/") || strings.Contains(commit, "?") || strings.Contains(commit, "#") {
+		return sourceURLBase
+	}
+	return sourceURLBase + "/commit/" + commit
+}
