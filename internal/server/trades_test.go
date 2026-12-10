@@ -880,9 +880,10 @@ func TestTradeDurableDecisionRetriesRacesAndOfferChange(t *testing.T) {
 	}
 	if final.State == "committed" {
 		assertTradeHeads(t, h, alice, bob, 1, 1, nil, nil)
-		// Duplicated confirmations and a late abort return the
-		// same decision without advancing either head again.
-		status, data, again := confirmTradeRaw(t, h, bob.acct.DeviceToken, tradeID, final.Revision, *final.ManifestSHA256)
+		// Duplicated confirmations (the exact prepared-revision
+		// bytes) and a late abort return the same decision
+		// without advancing either head again.
+		status, data, again := confirmTradeRaw(t, h, bob.acct.DeviceToken, tradeID, summary.Revision, *final.ManifestSHA256)
 		expectStatus(t, "terminal confirm replay", status, http.StatusOK, data)
 		if again.State != "committed" || again.Revision != final.Revision {
 			t.Fatalf("terminal replay = %+v, want the committed revision %q", again, final.Revision)
@@ -895,7 +896,7 @@ func TestTradeDurableDecisionRetriesRacesAndOfferChange(t *testing.T) {
 		assertTradeHeads(t, h, alice, bob, 1, 1, nil, nil)
 	} else {
 		assertTradeHeads(t, h, alice, bob, 0, 0, nil, nil)
-		status, data, again := confirmTradeRaw(t, h, bob.acct.DeviceToken, tradeID, final.Revision, tradeStrValue(final.ManifestSHA256))
+		status, data, again := confirmTradeRaw(t, h, bob.acct.DeviceToken, tradeID, summary.Revision, tradeStrValue(final.ManifestSHA256))
 		expectStatus(t, "confirm replay after abort win", status, http.StatusOK, data)
 		if again.State != "aborted" {
 			t.Fatalf("confirm after abort returned %+v, want aborted unchanged", again)

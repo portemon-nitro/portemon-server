@@ -20,8 +20,14 @@ public TLS in front of it when a deployment provides a domain.
 | `internal/uuid` | Canonical random UUIDs |
 
 `main` owns the service lock, database handle, and listener. `Server`
-borrows the database and never closes it; shutdown drains handlers
-before the caller closes the database and releases the lock last.
+borrows the database and never closes it. `Serve` does not return
+until handlers drain and the maintenance worker is joined; all
+concurrent `Shutdown` callers observe that same completion. The
+caller closes the database only after `Serve`/`Shutdown` completes
+and releases the lock last. Postcommit and shutdown cleanup runs
+under a bounded cleanup context, never a canceled request context
+and never unbounded `context.Background()` work under the identity
+gate.
 
 ## Lifecycle
 
@@ -34,9 +40,11 @@ before the caller closes the database and releases the lock last.
 4. `serve` opens the existing database, verifies the schema is current,
    constructs the server, and only then binds traffic. It never
    auto-migrates; run `migrate` explicitly.
-5. On shutdown the server cancels process-owned waits, drains in-flight
-   handlers for up to ten seconds, and returns; the caller then closes
-   the database and the lock.
+5. Maintenance starts only when `Serve` starts (a failed listener
+   startup has no worker to join). On shutdown the server cancels
+   process-owned waits, drains in-flight handlers for up to ten
+   seconds, joins maintenance, and only then returns; concurrent
+   shutdown callers wait on the same completion channel.
 
 ## Persistence
 
@@ -78,9 +86,38 @@ before the caller closes the database and releases the lock last.
   per-route byte limits (64 KiB default), valid UTF-8, exactly one JSON
   object, duplicate/unknown/wrong-case members rejected, required
   fields validated by the owning handler.
+- Expensive bodies are authenticated before taking shared upload
+  admission, and socket I/O is deadline-bounded at the transport
+  owner (60s read/write timeouts, above the 20s long poll and 30s
+  request deadline) so stalled senders cannot hold slots forever.
+  Concurrent large downloads are admission-bounded like uploads.
+  Battle commands consume only the battle rate bucket; ordinary
+  commands only theirs.
 - Header-read timeout 5s, idle timeout 65s, header limit 16 KiB, and a
   30s ordinary request deadline. No transaction or lock is ever held
   across a network wait.
+
+## Resource profile and deployment boundary
+
+Per-feature limits compose into one machine budget (see
+`docs/deployment.md` for the measured envelope): live/closed
+presences, sessions, battles, queued event bytes, receipts,
+concurrent large transfers, and the logical storage budget are
+all bounded in code, evicted queue entries are cleared rather
+than retained by backing arrays, and the systemd unit adds
+`GOMEMLIMIT` plus memory/CPU ceilings so admission refuses
+gracefully instead of relying on OOM. Admission failures happen
+*before* side effects: receipt capacity is reserved before the
+mutation callback runs, and quota checks cover every charged
+account.
+
+Deployment ownership is split: this repository owns verified
+release artifacts, the app-scoped systemd unit, and the full data
+lifecycle (init/migrate/snapshot/restore/B2 backup). The host
+itself — reverse proxy/TLS, firewall, DNS, users, storage
+provisioning — is owned by the personal infrastructure
+repository. Application deploys never modify Caddy, firewall, or
+other sites, and never touch unrelated host state.
 
 ## Configuration
 

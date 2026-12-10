@@ -35,7 +35,7 @@ fail() {
 }
 
 TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_DIR"' EXIT
+trap 'chmod -R u+w "$TMP_DIR" 2>/dev/null; rm -rf "$TMP_DIR"' EXIT
 
 STUB_LOG="$TMP_DIR/remote.log"
 export STUB_LOG
@@ -302,5 +302,136 @@ run_deploy_expect_failure "valid fixtures reach the remote stage and stop on hos
 reset_fixtures
 RUNTIME_CONFIG="$ENABLED_RUNTIME"
 run_deploy_expect_failure "valid public fixtures reach the remote stage and stop on host trust failure" yes
+
+# --- App-scoped remote upgrade behavior ----------------------------
+# The transferred remote script runs against fixture install roots
+# with stub systemctl/curl/iptables and stub release binaries.
+# The old-schema database (schema file = 1) must be checked and
+# snapshotted by the *installed* binary, migrated by the new one,
+# and only then pass the new binary's strict check. Unrelated host
+# files and the operator's server.env must survive untouched, and
+# no firewall command may run.
+REMOTE_TMP="$TMP_DIR/remote-case"
+mkdir -p "$REMOTE_TMP/opt/releases" "$REMOTE_TMP/etc/caddy" "$REMOTE_TMP/systemd" "$REMOTE_TMP/data" "$REMOTE_TMP/staging" "$REMOTE_TMP/stubbin"
+SCHEMA_FILE="$REMOTE_TMP/data/schema-version"
+printf '1\n' >"$SCHEMA_FILE"
+export SCHEMA_FILE
+BIN_LOG="$REMOTE_TMP/bin.log"
+export STUB_BIN_LOG="$BIN_LOG"
+: >"$BIN_LOG"
+IPTABLES_LOG="$REMOTE_TMP/iptables.log"
+export IPTABLES_LOG
+: >"$IPTABLES_LOG"
+
+OLD_COMMIT="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+NEW_COMMIT="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+OLD_DIR="$REMOTE_TMP/opt/releases/$OLD_COMMIT"
+mkdir -p "$OLD_DIR"
+cat >"$OLD_DIR/portemon-server" <<STUB
+#!/usr/bin/env bash
+printf 'old %s\n' "\$*" >>"\$STUB_BIN_LOG"
+case "\$1" in
+version) printf '{"commit":"%s","version":"0.1.0"}\n' "$OLD_COMMIT" ;;
+db-check) [ "\$(cat "\$SCHEMA_FILE")" = "1" ] ;;
+snapshot) mkdir -p "\$3" && printf 'schema=%s\n' "\$(cat "\$SCHEMA_FILE")" >>"\$STUB_BIN_LOG" && printf 'db' >"\$3/portemon.db" && printf '{}' >"\$3/manifest.json" ;;
+migrate) exit 1 ;;
+*) exit 1 ;;
+esac
+STUB
+chmod +x "$OLD_DIR/portemon-server"
+ln -s "$OLD_DIR" "$REMOTE_TMP/opt/current"
+
+NEW_BINARY="$REMOTE_TMP/new-portemon-server"
+cat >"$NEW_BINARY" <<STUB2
+#!/usr/bin/env bash
+printf 'new %s\n' "\$*" >>"\$STUB_BIN_LOG"
+case "\$1" in
+version) printf '{"commit":"%s","version":"0.2.0"}\n' "$NEW_COMMIT" ;;
+db-check) [ "\$(cat "\$SCHEMA_FILE")" = "2" ] ;;
+snapshot) mkdir -p "\$3" && printf 'db' >"\$3/portemon.db" && printf '{}' >"\$3/manifest.json" ;;
+migrate) printf '2\n' >"\$SCHEMA_FILE" ;;
+*) exit 1 ;;
+esac
+STUB2
+chmod +x "$NEW_BINARY"
+NEW_SHA="$(sha256sum "$NEW_BINARY" | cut -d ' ' -f 1)"
+cat >"$REMOTE_TMP/staging/manifest.json" <<EOF
+{
+  "format": "portemon-release-v1",
+  "commit": "$NEW_COMMIT",
+  "version": "0.2.0",
+  "go_version": "go1.27.5",
+  "goos": "linux",
+  "goarch": "amd64",
+  "binary_sha256": "$NEW_SHA"
+}
+EOF
+STAGE2="$REMOTE_TMP/stage2"
+mkdir -p "$STAGE2"
+cp "$NEW_BINARY" "$STAGE2/portemon-server"
+cp "$REMOTE_TMP/staging/manifest.json" "$STAGE2/manifest.json"
+tar -czf "$REMOTE_TMP/staging/release.tar.gz" -C "$STAGE2" portemon-server manifest.json
+cat >"$REMOTE_TMP/staging/server.env" <<'EOF'
+PORTEMON_MODE=production
+PORTEMON_LISTEN=127.0.0.1:8080
+PORTEMON_DATA_DIR=/var/lib/portemon
+PORTEMON_PUBLIC_URL=https://staged.example.com
+PORTEMON_LOG_LEVEL=info
+EOF
+printf '[Service]\nExecStart=/opt/portemon/current/portemon-server serve\n' >"$REMOTE_TMP/staging/portemon.service"
+ARCHIVE_SHA="$(sha256sum "$REMOTE_TMP/staging/release.tar.gz" | cut -d ' ' -f 1)"
+SCRIPT_SHA="$(sha256sum "$ROOT/deploy/remote-deploy.sh" | cut -d ' ' -f 1)"
+
+cat >"$REMOTE_TMP/stubbin/systemctl" <<'STUB'
+#!/usr/bin/env bash
+printf 'systemctl %s\n' "$*" >>"$IPTABLES_LOG.systemctl"
+exit 0
+STUB
+cat >"$REMOTE_TMP/stubbin/curl" <<'STUB'
+#!/usr/bin/env bash
+exit 0
+STUB
+cat >"$REMOTE_TMP/stubbin/iptables" <<'STUB'
+#!/usr/bin/env bash
+printf 'iptables %s\n' "$*" >>"$IPTABLES_LOG"
+exit 0
+STUB
+chmod +x "$REMOTE_TMP/stubbin/systemctl" "$REMOTE_TMP/stubbin/curl" "$REMOTE_TMP/stubbin/iptables"
+
+printf 'PORTEMON_STORAGE_BUDGET_BYTES=12345\nPORTEMON_PUBLIC_URL=https://operator.example.com\n' >"$REMOTE_TMP/etc/server.env"
+OPERATOR_ENV_SHA="$(sha256sum "$REMOTE_TMP/etc/server.env" | cut -d ' ' -f 1)"
+printf 'unrelated site: keep me\n' >"$REMOTE_TMP/etc/caddy/Caddyfile"
+CADDY_SHA="$(sha256sum "$REMOTE_TMP/etc/caddy/Caddyfile" | cut -d ' ' -f 1)"
+
+# The script's flock target lives under the opt root.
+if ! env PATH="$REMOTE_TMP/stubbin:$PATH" \
+  PORTEMON_OPT_DIR="$REMOTE_TMP/opt" \
+  PORTEMON_ETC_DIR="$REMOTE_TMP/etc" \
+  PORTEMON_SYSTEMD_DIR="$REMOTE_TMP/systemd" \
+  PORTEMON_DATA_DIR="$REMOTE_TMP/data" \
+  bash "$ROOT/deploy/remote-deploy.sh" "$NEW_COMMIT" "0.2.0" amd64 "$ARCHIVE_SHA" "$SCRIPT_SHA" "$REMOTE_TMP/staging" >"$REMOTE_TMP/deploy.out" 2>&1; then
+  printf '%s\n' "$(cat "$REMOTE_TMP/deploy.out")" >&2
+  printf '%s\n' "$(cat "$BIN_LOG")" >&2
+  fail "app-scoped remote deploy failed"
+fi
+
+line_of() {
+  grep -n "^$1" "$BIN_LOG" | head -n 1 | cut -d: -f1
+}
+old_check="$(line_of 'old db-check')"
+old_snap="$(line_of 'old snapshot')"
+new_migrate="$(line_of 'new migrate')"
+new_check="$(line_of 'new db-check')"
+[ -n "$old_check" ] && [ -n "$old_snap" ] && [ -n "$new_migrate" ] && [ -n "$new_check" ] ||
+  fail "deploy sequence missing steps: check=$old_check snap=$old_snap migrate=$new_migrate newcheck=$new_check (log: $(cat "$BIN_LOG"))"
+[ "$old_check" -lt "$old_snap" ] && [ "$old_snap" -lt "$new_migrate" ] && [ "$new_migrate" -lt "$new_check" ] ||
+  fail "deploy sequence out of order (log: $(cat "$BIN_LOG"))"
+grep -q '^schema=1$' "$BIN_LOG" || fail "pre-upgrade snapshot was not taken at the old schema (log: $(cat "$BIN_LOG"))"
+[ "$(readlink "$REMOTE_TMP/opt/current")" = "$REMOTE_TMP/opt/releases/$NEW_COMMIT" ] || fail "current symlink did not move to the new release"
+[ "$(sha256sum "$REMOTE_TMP/etc/server.env" | cut -d ' ' -f 1)" = "$OPERATOR_ENV_SHA" ] || fail "operator server.env was regenerated"
+[ "$(sha256sum "$REMOTE_TMP/etc/caddy/Caddyfile" | cut -d ' ' -f 1)" = "$CADDY_SHA" ] || fail "unrelated Caddyfile was modified"
+[ ! -s "$IPTABLES_LOG" ] || fail "firewall commands ran during app deploy: $(cat "$IPTABLES_LOG")"
+ls "$REMOTE_TMP"/data/pre-deploy/*/portemon.db >/dev/null 2>&1 || fail "pre-deploy snapshot missing"
+printf 'ok: %s\n' "app-scoped upgrade: old check/snapshot, migrate, new strict check; host state untouched"
 
 printf '\nall deploy checks passed\n'

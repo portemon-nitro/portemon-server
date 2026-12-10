@@ -39,9 +39,10 @@ type Server struct {
 	// production request boundary. It is never populated in production.
 	extraRoutes map[string]http.HandlerFunc
 
-	identityMu sync.Mutex
-	limiter    *rateLimiter
-	uploadSem  chan struct{}
+	identityMu  sync.Mutex
+	limiter     *rateLimiter
+	uploadSem   chan struct{}
+	downloadSem chan struct{}
 
 	now     func() time.Time
 	online  *onlineManager
@@ -51,11 +52,15 @@ type Server struct {
 	tradeMu      sync.Mutex
 	tradeBrowses map[string]*tradeBrowse
 
-	cancel     context.CancelFunc
-	shutdownMu sync.Mutex
-	serving    bool
-	serveDone  chan struct{}
-	shutdown   bool
+	cancel          context.CancelFunc
+	shutdownMu      sync.Mutex
+	serving         bool
+	served          bool
+	serveDone       chan struct{}
+	shutdownStarted bool
+	shutdownDone    chan struct{}
+	shutdownErr     error
+	maintenanceDone chan struct{}
 }
 
 const defaultSourceURL = "https://github.com/portemon-nitro/portemon-server"
@@ -99,8 +104,10 @@ func New(cfg config.Config, db *sql.DB, log *slog.Logger, build BuildInfo) (*Ser
 		identityMu:   sync.Mutex{},
 		limiter:      newRateLimiter(),
 		uploadSem:    make(chan struct{}, 4),
+		downloadSem:  make(chan struct{}, 2),
 		extraRoutes:  map[string]http.HandlerFunc{},
 		serveDone:    make(chan struct{}),
+		shutdownDone: make(chan struct{}),
 		cancel:       rootCancel,
 		rootCtx:      rootCtx,
 		now:          time.Now,
@@ -118,41 +125,66 @@ func New(cfg config.Config, db *sql.DB, log *slog.Logger, build BuildInfo) (*Ser
 	s.httpSrv = &http.Server{
 		Handler:           http.HandlerFunc(s.dispatch),
 		ReadHeaderTimeout: 5 * time.Second,
-		IdleTimeout:       65 * time.Second,
-		MaxHeaderBytes:    16 << 10,
+		// Bound total socket I/O so a stalled body or response
+		// reader cannot hold admission slots or goroutines
+		// indefinitely. Both exceed the 20s long-poll wait and
+		// the 30s ordinary request deadline.
+		ReadTimeout:    60 * time.Second,
+		WriteTimeout:   60 * time.Second,
+		IdleTimeout:    65 * time.Second,
+		MaxHeaderBytes: 16 << 10,
 		BaseContext: func(net.Listener) context.Context {
 			return rootCtx
 		},
 	}
-	go s.onlineMaintenanceLoop()
+	// Maintenance starts only once Serve actually serves; a
+	// failed listener startup has no worker to join.
 	return s, nil
 }
 
-// Serve serves on listener until ctx is canceled or Shutdown is called,
-// then drains in-flight handlers within the shutdown bound. A graceful
-// stop returns nil.
+// cleanupContext bounds postcommit and shutdown cleanup work. It
+// survives cancellation of the triggering request or root context
+// (whose values it keeps) but never runs unbounded.
+func (s *Server) cleanupContext() (context.Context, context.CancelFunc) {
+	base := s.rootCtx
+	if base == nil {
+		base = context.Background()
+	}
+	return context.WithTimeout(context.WithoutCancel(base), 5*time.Second)
+}
+
+// Serve serves on listener until ctx is canceled or Shutdown is
+// called, then drains in-flight handlers and joins the maintenance
+// worker before returning. The borrowed database may be closed by
+// the caller only after Serve returns. A graceful stop returns nil.
 func (s *Server) Serve(ctx context.Context, listener net.Listener) error {
 	if listener == nil {
 		return errors.New("server: nil listener")
 	}
 	s.shutdownMu.Lock()
-	if s.serving {
+	if s.serving || s.served {
 		s.shutdownMu.Unlock()
 		return errors.New("server: already serving")
 	}
-	if s.shutdown {
+	if s.shutdownStarted {
 		s.shutdownMu.Unlock()
 		return errors.New("server: already shut down")
 	}
 	s.serving = true
+	s.served = true
+	s.maintenanceDone = make(chan struct{})
+	maintenanceDone := s.maintenanceDone
 	s.shutdownMu.Unlock()
+
+	go func() {
+		defer close(maintenanceDone)
+		s.onlineMaintenanceLoop()
+	}()
 
 	stopWatch := make(chan struct{})
 	go func() {
 		select {
 		case <-ctx.Done():
-			// The parent context is already canceled; WithoutCancel
-			// keeps its values while allowing a fresh drain bound.
 			shutdownCtx, shutdownCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 			defer shutdownCancel()
 			if shutdownErr := s.Shutdown(shutdownCtx); shutdownErr != nil {
@@ -164,6 +196,13 @@ func (s *Server) Serve(ctx context.Context, listener net.Listener) error {
 
 	err := s.httpSrv.Serve(listener)
 	close(stopWatch)
+	// httpSrv.Serve returns as soon as the listener closes, which
+	// can precede handler drain. Always join the single shutdown
+	// owner so Serve never returns while handlers or maintenance
+	// still run.
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	_ = s.Shutdown(shutdownCtx)
+	shutdownCancel()
 	s.shutdownMu.Lock()
 	s.serving = false
 	s.shutdownMu.Unlock()
@@ -178,42 +217,96 @@ func (s *Server) Serve(ctx context.Context, listener net.Listener) error {
 	return nil
 }
 
-// Shutdown stops admission, cancels process-owned waits, and drains
-// handlers within ctx. It is idempotent. It never closes the borrowed
+// Shutdown stops admission, cancels process-owned waits, drains
+// handlers, and joins the maintenance worker. Concurrent callers
+// all observe the same completion and result: the first caller
+// owns the orchestration, later callers wait for its done channel
+// (bounded by their own context). It never closes the borrowed
 // database.
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.shutdownMu.Lock()
-	if s.shutdown {
+	if s.shutdownStarted {
+		done := s.shutdownDone
 		s.shutdownMu.Unlock()
-		return nil
+		select {
+		case <-done:
+			s.shutdownMu.Lock()
+			err := s.shutdownErr
+			s.shutdownMu.Unlock()
+			return err
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
-	s.shutdown = true
-	cancel := s.cancel
+	s.shutdownStarted = true
+	done := s.shutdownDone
 	s.shutdownMu.Unlock()
 
-	if cancel != nil {
-		cancel()
+	go func() {
+		err := s.doShutdown(ctx)
+		s.shutdownMu.Lock()
+		s.shutdownErr = err
+		s.shutdownMu.Unlock()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		s.shutdownMu.Lock()
+		err := s.shutdownErr
+		s.shutdownMu.Unlock()
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
 	}
-	s.closeOnlineSessionsOnShutdown()
+}
+
+func (s *Server) doShutdown(ctx context.Context) error {
+	if s.cancel != nil {
+		s.cancel()
+	}
+	s.closeOnlineSessionsOnShutdown(ctx)
 	err := s.httpSrv.Shutdown(ctx)
 	if err != nil {
 		if closeErr := s.httpSrv.Close(); closeErr != nil {
-			return fmt.Errorf("server: shutdown: %w (close: %w)", err, closeErr)
+			err = fmt.Errorf("server: shutdown: %w (close: %w)", err, closeErr)
+		} else {
+			err = fmt.Errorf("server: shutdown: %w", err)
 		}
-		return fmt.Errorf("server: shutdown: %w", err)
 	}
-	return nil
+	s.shutdownMu.Lock()
+	maintenanceDone := s.maintenanceDone
+	s.shutdownMu.Unlock()
+	if maintenanceDone != nil {
+		select {
+		case <-maintenanceDone:
+		case <-ctx.Done():
+			if err == nil {
+				err = fmt.Errorf("server: shutdown: %w", ctx.Err())
+			}
+		}
+	}
+	return err
 }
 
 // closeOnlineSessionsOnShutdown marks every active session closing
 // for server shutdown and finalizes those proven to hold no
 // operation reservation. Polls are already canceled through the
-// root context.
-func (s *Server) closeOnlineSessionsOnShutdown() {
+// root context. The gate acquisition itself is bounded by ctx.
+func (s *Server) closeOnlineSessionsOnShutdown(ctx context.Context) {
 	if s.online == nil {
 		return
 	}
-	s.identityMu.Lock()
+	acquired := make(chan struct{})
+	go func() {
+		s.identityMu.Lock()
+		close(acquired)
+	}()
+	select {
+	case <-acquired:
+	case <-ctx.Done():
+		return
+	}
 	defer s.identityMu.Unlock()
 	m := s.online
 	m.mu.Lock()

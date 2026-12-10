@@ -7,7 +7,6 @@ tflint = "0.66.0"
 actionlint = "1.7.12"
 shellcheck = "0.12.0"
 gitleaks = "8.30.1"
-caddy = "2.11.9"
 restic = "0.20.0"
 
 [env]
@@ -26,11 +25,11 @@ description = "Canonical full gate: static checks, race tests, cross-builds, vul
 run = "./scripts/check.sh"
 
 [tasks.check-infra]
-description = "Credential-free infrastructure checks (terraform fmt/init/validate, tflint, mock-provider tests, Caddy validation)"
+description = "Credential-free infrastructure checks (terraform fmt/init/validate, tflint, mock-provider tests for the B2 bucket root)"
 run = "./scripts/check-infra.sh"
 
 [tasks.check-ops]
-description = "Operational script checks (shellcheck/shfmt over the ops surface, mount-guard and deploy behavior tests)"
+description = "Operational script checks (shellcheck/shfmt over the ops surface, deploy and backup behavior tests)"
 run = "./scripts/check-ops.sh"
 
 [tasks.release]
@@ -39,7 +38,7 @@ run = "./scripts/build-release.sh"
 
 [tasks.fmt]
 description = "Format Go and shell sources"
-run = "go tool gofumpt -w cmd internal && go tool goimports -w -local github.com/portemon-nitro/portemon-server cmd internal && go tool shfmt -i 2 -w scripts/bootstrap.sh scripts/check.sh scripts/lib.sh scripts/check-infra.sh scripts/check-ops.sh scripts/build-release.sh scripts/deploy.sh scripts/require-data-volume.sh scripts/initialize-data-volume.sh scripts/backup.sh scripts/restore.sh scripts/hooks/pre-commit deploy/remote-deploy.sh tests/ops/volume_test.sh tests/ops/deploy_test.sh tests/ops/backup_test.sh"
+run = "go tool gofumpt -w cmd internal && go tool goimports -w -local github.com/portemon-nitro/portemon-server cmd internal && go tool shfmt -i 2 -w scripts/bootstrap.sh scripts/check.sh scripts/lib.sh scripts/check-infra.sh scripts/check-ops.sh scripts/build-release.sh scripts/deploy.sh scripts/backup.sh scripts/restore.sh scripts/hooks/pre-commit deploy/remote-deploy.sh tests/ops/deploy_test.sh tests/ops/backup_test.sh"
 
 [tasks.test]
 description = "Race-enabled shuffled tests"

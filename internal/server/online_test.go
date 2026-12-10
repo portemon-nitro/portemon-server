@@ -191,6 +191,13 @@ func joinBody(facility, playthrough, tradeSeq, trainer string, advertisement map
 func joinPresenceRaw(t *testing.T, h *svcHandle, p *onlinePlayer, token, facility, playthrough, tradeSeq, key string, advertisement map[string]any) (int, []byte, presenceJoinResponse) {
 	t.Helper()
 	body := joinBody(facility, playthrough, tradeSeq, p.trainer, advertisement)
+	return joinPresenceExact(t, h, token, body, key)
+}
+
+// joinPresenceExact sends one exact body; replay tests retain the
+// original bytes, matching the exact-bytes receipt contract.
+func joinPresenceExact(t *testing.T, h *svcHandle, token string, body []byte, key string) (int, []byte, presenceJoinResponse) {
+	t.Helper()
 	status, _, data := onlineDo(t, h, http.MethodPost, "/v1/presences", body, mutationHeaders(token, h.epoch, key))
 	var resp presenceJoinResponse
 	if status == http.StatusCreated {
@@ -283,8 +290,8 @@ func TestPresenceAdmissionExclusivityAndReplay(t *testing.T) {
 	bob := newOnlinePlayer(t, h, "Bob", "bob-phone", "Bobby")
 
 	joinKey := randomKey(t)
-	status, data, joined := joinPresenceRaw(t, h, alice, alice.acct.DeviceToken,
-		"union_room", alice.playthrough, "0", joinKey, defaultBattleAdvertisement())
+	joinBodyBytes := joinBody("union_room", alice.playthrough, "0", alice.trainer, defaultBattleAdvertisement())
+	status, data, joined := joinPresenceExact(t, h, alice.acct.DeviceToken, joinBodyBytes, joinKey)
 	expectStatus(t, "alice joins union room", status, http.StatusCreated, data)
 	if joined.PlazaID == nil || *joined.PlazaID == "" {
 		t.Fatalf("union join plaza_id = %v, want a shard id", joined.PlazaID)
@@ -292,9 +299,10 @@ func TestPresenceAdmissionExclusivityAndReplay(t *testing.T) {
 	alice.presenceID = joined.PresenceID
 
 	// A lost join response is replayed by the same device, key, and
-	// body: the original live presence comes back.
-	status, data, replay := joinPresenceRaw(t, h, alice, alice.acct.DeviceToken,
-		"union_room", alice.playthrough, "0", joinKey, defaultBattleAdvertisement())
+	// exact original body bytes: the original live presence comes
+	// back. (Rebuilding the body from maps is not a retry: map
+	// encoding order is not part of the contract.)
+	status, data, replay := joinPresenceExact(t, h, alice.acct.DeviceToken, joinBodyBytes, joinKey)
 	expectStatus(t, "alice join replay", status, http.StatusCreated, data)
 	if replay.PresenceID != joined.PresenceID {
 		t.Fatalf("join replay presence = %q, want original %q", replay.PresenceID, joined.PresenceID)
@@ -641,8 +649,8 @@ func TestPresenceLeaseHeartbeatAndExpiry(t *testing.T) {
 	alice := newOnlinePlayer(t, h, "Alice", "alice-phone", "Ally")
 
 	joinKey := randomKey(t)
-	status, data, joined := joinPresenceRaw(t, h, alice, alice.acct.DeviceToken,
-		"union_room", alice.playthrough, "0", joinKey, defaultBattleAdvertisement())
+	joinBodyBytes := joinBody("union_room", alice.playthrough, "0", alice.trainer, defaultBattleAdvertisement())
+	status, data, joined := joinPresenceExact(t, h, alice.acct.DeviceToken, joinBodyBytes, joinKey)
 	expectStatus(t, "join for lease checks", status, http.StatusCreated, data)
 	alice.presenceID = joined.PresenceID
 
@@ -672,8 +680,7 @@ func TestPresenceLeaseHeartbeatAndExpiry(t *testing.T) {
 	if own.Presence != nil || own.AccountOnline {
 		t.Fatalf("own presence after lease expiry = %+v, want null/false", own)
 	}
-	status, data, _ = joinPresenceRaw(t, h, alice, alice.acct.DeviceToken,
-		"union_room", alice.playthrough, "0", joinKey, defaultBattleAdvertisement())
+	status, data, _ = joinPresenceExact(t, h, alice.acct.DeviceToken, joinBodyBytes, joinKey)
 	expectStatus(t, "replay of expired join", status, http.StatusConflict, data)
 	assertErrorCode(t, "replay of expired join", data, status, "presence_expired")
 
@@ -888,13 +895,17 @@ func TestOnlineSessionReservationLifecycle(t *testing.T) {
 
 func TestOnlineBattleFinishReturnsPresences(t *testing.T) {
 	h, accounts := createAccountsBatched(t, startSvc(t, t.TempDir(), nil), [][2]string{
-		{"Leader", "leader-phone"}, {"Second", "second-phone"},
-		{"Third", "third-phone"}, {"Fourth", "fourth-phone"},
+		{"Leader", "leader-phone"},
+		{"Second", "second-phone"},
+		{"Third", "third-phone"},
+		{"Fourth", "fourth-phone"},
 	})
 	players := make([]*onlinePlayer, 4)
 	for i, acct := range accounts {
-		players[i] = &onlinePlayer{acct: acct, playthrough: uuidpkg.New().String(),
-			extraSave: uuidpkg.New().String(), trainer: "Battler"}
+		players[i] = &onlinePlayer{
+			acct: acct, playthrough: uuidpkg.New().String(),
+			extraSave: uuidpkg.New().String(), trainer: "Battler",
+		}
 		mustJoinPresence(t, h, players[i], "colosseum", defaultBattleAdvertisement())
 	}
 	frozen := startFrozenPublic(t, h, players[0], players[1:], "colosseum", "battle", "multi")

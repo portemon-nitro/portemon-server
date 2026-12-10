@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Production restore wrapper: verify the mounted data volume and that
-# the service is stopped, then delegate to the Go restore command as
-# the service user. It performs no database work itself.
-
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Production restore wrapper: verify the service is stopped,
+# then delegate to the Go restore command as the service user.
+# It performs no database work itself. The data directory layout
+# is provisioned by the infrastructure owner; this wrapper only
+# requires it to exist with the service user's permissions.
 
 fail() {
   printf 'error: %s\n' "$*" >&2
@@ -64,14 +64,6 @@ if [ "$RESUME" -eq 1 ]; then
   RESTORE_ARGS+=(--resume)
 fi
 
-if [ -x "$SCRIPT_DIR/require-data-volume.sh" ]; then
-  "$SCRIPT_DIR/require-data-volume.sh"
-elif [ -x /usr/local/lib/portemon/require-data-volume.sh ]; then
-  /usr/local/lib/portemon/require-data-volume.sh
-else
-  fail "data volume guard not found"
-fi
-
 command -v systemctl >/dev/null 2>&1 || fail "systemctl is required to verify the service is stopped"
 service_state="$(systemctl is-active portemon.service 2>/dev/null || true)"
 case "$service_state" in
@@ -80,11 +72,12 @@ active | activating | deactivating | reloading)
   ;;
 esac
 
-BINARY=/opt/portemon/current/portemon-server
+DATA_DIR="${PORTEMON_DATA_DIR:-/var/lib/portemon}"
+BINARY="${PORTEMON_SERVER_BIN:-/opt/portemon/current/portemon-server}"
 [ -x "$BINARY" ] || fail "server binary not found: $BINARY"
 
 export PORTEMON_MODE=production
-export PORTEMON_DATA_DIR=/var/lib/portemon
+export PORTEMON_DATA_DIR="$DATA_DIR"
 
 if [ "$(id -u)" -eq 0 ]; then
   id portemon >/dev/null 2>&1 || fail "service user does not exist: portemon"
@@ -92,7 +85,7 @@ if [ "$(id -u)" -eq 0 ]; then
     fail "snapshot database is not readable by user portemon: $SNAPSHOT_DIR/portemon.db"
   runuser -u portemon -- test -r "$SNAPSHOT_DIR/manifest.json" ||
     fail "snapshot manifest is not readable by user portemon: $SNAPSHOT_DIR/manifest.json"
-  exec runuser -u portemon -- env PORTEMON_MODE=production PORTEMON_DATA_DIR=/var/lib/portemon "$BINARY" "${RESTORE_ARGS[@]}"
+  exec runuser -u portemon -- env PORTEMON_MODE=production PORTEMON_DATA_DIR="$DATA_DIR" "$BINARY" "${RESTORE_ARGS[@]}"
 elif [ "$(id -un)" = "portemon" ]; then
   exec "$BINARY" "${RESTORE_ARGS[@]}"
 else

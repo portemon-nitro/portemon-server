@@ -1,28 +1,39 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Host-side deployment script. Transferred by scripts/deploy.sh to
-# ~/.portemon-deploy/remote-deploy.sh and executed once via sudo;
-# every step here runs as root on the host. It installs one verified
-# release, runs the binary's own snapshot/migration/check commands as
-# the service user, publishes configuration, updates only the owned
-# host firewall rules, and starts the service. Database work is
-# delegated entirely to the portemon-server binary.
+# Host-side application deployment. Transferred by scripts/deploy.sh
+# and executed once via sudo; every step here runs as root on the
+# host. This script is application-scoped only: it installs one
+# verified Portemon release under /opt/portemon, preserves the
+# operator's /etc/portemon/server.env, runs the binaries' own
+# snapshot/migration/check commands as the service user, and
+# restarts the portemon service. It never touches the host reverse
+# proxy, firewall, DNS, other sites, or OS provisioning; those are
+# owned by the infrastructure repository.
+#
+# Upgrade order (F11): the *installed* release checks the database
+# and takes the pre-upgrade snapshot at the old schema, then the new
+# binary migrates, then the new binary's strict check and readiness
+# gate activation. A migration failure leaves the service stopped
+# with the snapshot retained; the old binary is never restarted
+# against a newer schema.
+#
+# Install roots default to production paths and can be overridden
+# (PORTEMON_OPT_DIR, PORTEMON_ETC_DIR, PORTEMON_SYSTEMD_DIR,
+# PORTEMON_DATA_DIR) for fixture testing on a disposable host.
 
 fail() {
   printf 'error: %s\n' "$*" >&2
   exit 1
 }
 
-[ "$#" -eq 8 ] || fail "usage: remote-deploy.sh COMMIT VERSION GOARCH PUBLIC_ENABLED HOSTNAME ARCHIVE_SHA256 SCRIPT_SHA256 STAGING_DIR"
+[ "$#" -eq 6 ] || fail "usage: remote-deploy.sh COMMIT VERSION GOARCH ARCHIVE_SHA256 SCRIPT_SHA256 STAGING_DIR"
 commit="$1"
 version="$2"
 goarch="$3"
-public_enabled="$4"
-hostname="$5"
-archive_sha256="$6"
-script_sha256="$7"
-staging="$8"
+archive_sha256="$4"
+script_sha256="$5"
+staging="$6"
 
 case "$commit" in
 *[!0-9a-f]*) fail "invalid commit" ;;
@@ -32,16 +43,6 @@ case "$goarch" in
 amd64 | arm64) ;;
 *) fail "invalid architecture" ;;
 esac
-case "$public_enabled" in
-true | false) ;;
-*) fail "invalid public activation flag" ;;
-esac
-if [ "$public_enabled" = "true" ]; then
-  [ -n "$hostname" ] || fail "public activation requires a hostname"
-  public_url="https://$hostname"
-else
-  public_url=""
-fi
 case "$archive_sha256" in
 *[!0-9a-f]*) fail "invalid archive checksum" ;;
 esac
@@ -54,18 +55,23 @@ fi
 
 [ -d "$staging" ] || fail "staging directory is missing: $staging"
 
-exec 9>/run/portemon-deploy.lock
+OPT_DIR="${PORTEMON_OPT_DIR:-/opt/portemon}"
+ETC_DIR="${PORTEMON_ETC_DIR:-/etc/portemon}"
+SYSTEMD_DIR="${PORTEMON_SYSTEMD_DIR:-/etc/systemd/system}"
+DATA_DIR="${PORTEMON_DATA_DIR:-/var/lib/portemon}"
+
+mkdir -p "$OPT_DIR"
+exec 9>"$OPT_DIR/.deploy.lock"
 flock -n 9 || fail "another deployment is in progress"
 
 ARCHIVE="$staging/release.tar.gz"
 [ -f "$ARCHIVE" ] || fail "release archive is missing from the staging directory"
 
-# Install the mount guard and service unit from the reviewed transfer
-# before anything else, so the host always runs the checked-in unit.
-install -m 0755 "$staging/require-data-volume.sh" /usr/local/lib/portemon/require-data-volume.sh
-install -m 0644 "$staging/portemon.service" /etc/systemd/system/portemon.service
+# Install the application service unit from the reviewed transfer.
+install -m 0644 "$staging/portemon.service" "$SYSTEMD_DIR/portemon.service"
 systemctl daemon-reload
-/usr/local/lib/portemon/require-data-volume.sh
+mkdir -p "$DATA_DIR"
+chown portemon:portemon "$DATA_DIR" 2>/dev/null || true
 
 case "$goarch" in
 amd64) expected_machine="x86_64" ;;
@@ -113,85 +119,74 @@ for expected_pair in "\"commit\":\"$commit\"" "\"version\":\"$version\""; do
   esac
 done
 
-release_dir="/opt/portemon/releases/$commit"
+release_dir="$OPT_DIR/releases/$commit"
 if [ -e "$release_dir/portemon-server" ]; then
   existing_sha="$(sha256sum "$release_dir/portemon-server" | cut -d ' ' -f 1)"
   [ "$existing_sha" = "$actual_binary_sha" ] || fail "release directory $release_dir already exists with different contents"
 else
-  incoming="/opt/portemon/releases/.incoming.$commit.$$"
+  incoming="$OPT_DIR/releases/.incoming.$commit.$$"
   mkdir -p "$incoming"
   cp "$binary" "$incoming/portemon-server"
   cp "$manifest" "$incoming/manifest.json"
   chmod 0755 "$incoming/portemon-server"
   chmod 0644 "$incoming/manifest.json"
-  chown -R root:root "$incoming"
+  chown -R root:root "$incoming" 2>/dev/null || true
+  mkdir -p "$OPT_DIR/releases"
   mv "$incoming" "$release_dir"
   chmod 0555 "$release_dir"
 fi
 
 staged_env="$staging/server.env"
-staged_caddyfile="$staging/Caddyfile"
 [ -f "$staged_env" ] || fail "rendered server environment is missing from the staging directory"
-[ -f "$staged_caddyfile" ] || fail "rendered Caddy configuration is missing from the staging directory"
-
-if [ "$public_enabled" = "true" ]; then
-  command -v caddy >/dev/null 2>&1 || fail "caddy is required for public activation but is not installed"
-fi
-if command -v caddy >/dev/null 2>&1; then
-  env HOME=/root XDG_DATA_HOME=/var/lib/caddy XDG_CONFIG_HOME=/etc/caddy \
-    caddy validate --config "$staged_caddyfile" --adapter caddyfile >/dev/null ||
-    fail "staged Caddy configuration is invalid; the previous configuration is untouched"
-fi
 
 run_portemon() {
-  runuser -u portemon -- env \
-    PORTEMON_MODE=production \
-    PORTEMON_DATA_DIR=/var/lib/portemon \
-    PORTEMON_LISTEN=127.0.0.1:8080 \
-    PORTEMON_PUBLIC_URL="$public_url" \
-    PORTEMON_LOG_LEVEL=info \
-    "$@"
+  local bin="$1"
+  shift
+  if [ "$(id -u)" -eq 0 ]; then
+    runuser -u portemon -- env \
+      PORTEMON_MODE=production \
+      PORTEMON_DATA_DIR="$DATA_DIR" \
+      "$bin" "$@"
+  else
+    env PORTEMON_MODE=production PORTEMON_DATA_DIR="$DATA_DIR" "$bin" "$@"
+  fi
 }
 
 new_binary="$release_dir/portemon-server"
 
-# Validate configuration and database reachability before stopping
-# the running service. A missing database fails here, explicitly;
-# deployment never initializes one.
-run_portemon "$new_binary" db-check ||
-  fail "database check failed before deployment; if the database is uninitialized, run the explicit init step first (see the deployment runbook)"
+# The installed release (if any) owns the pre-upgrade check and
+# snapshot at the current schema; the new binary must not gate an
+# older valid database behind its own current-schema check before
+# migration has had the chance to run.
+previous_release=""
+snapshot_binary="$new_binary"
+if [ -L "$OPT_DIR/current" ]; then
+  previous_release="$(readlink "$OPT_DIR/current")"
+  if [ -x "$OPT_DIR/current/portemon-server" ]; then
+    snapshot_binary="$OPT_DIR/current/portemon-server"
+  fi
+fi
+
+run_portemon "$snapshot_binary" db-check ||
+  fail "database check with the installed release failed before deployment; if the database is uninitialized, run the explicit init step first (see the deployment runbook)"
 
 timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
-config_backup="/opt/portemon/config-backups/$timestamp-$commit"
+config_backup="$OPT_DIR/config-backups/$timestamp-$commit"
+mkdir -p "$(dirname "$config_backup")"
 mkdir -p "$config_backup"
-if [ -f /etc/portemon/server.env ]; then
-  cp -a /etc/portemon/server.env "$config_backup/server.env"
+if [ -f "$ETC_DIR/server.env" ]; then
+  cp -a "$ETC_DIR/server.env" "$config_backup/server.env"
 fi
-if [ -f /etc/caddy/Caddyfile ]; then
-  cp -a /etc/caddy/Caddyfile "$config_backup/Caddyfile"
-fi
-previous_release=""
-if [ -L /opt/portemon/current ]; then
-  previous_release="$(readlink /opt/portemon/current)"
+if [ -n "$previous_release" ]; then
   printf '%s\n' "$previous_release" >"$config_backup/previous-current"
 fi
 
-restore_previous_config() {
-  if [ -f "$config_backup/server.env" ]; then
-    install -m 0644 "$config_backup/server.env" /etc/portemon/server.env
-  fi
-  if [ -f "$config_backup/Caddyfile" ]; then
-    mkdir -p /etc/caddy
-    install -m 0644 "$config_backup/Caddyfile" /etc/caddy/Caddyfile
-  fi
-}
+systemctl stop portemon.service 2>/dev/null || true
 
-systemctl stop portemon
-
-snapshot_dir="/var/lib/portemon/pre-deploy/$timestamp-$commit"
+snapshot_dir="$DATA_DIR/pre-deploy/$timestamp-$commit"
 mkdir -p "$(dirname "$snapshot_dir")"
-chown portemon:portemon "$(dirname "$snapshot_dir")"
-if ! run_portemon "$new_binary" snapshot --output "$snapshot_dir"; then
+chown portemon:portemon "$(dirname "$snapshot_dir")" 2>/dev/null || true
+if ! run_portemon "$snapshot_binary" snapshot --output "$snapshot_dir"; then
   fail "pre-deployment snapshot failed; service left stopped, previous release untouched, recovery point $snapshot_dir may be incomplete"
 fi
 
@@ -210,90 +205,70 @@ publish_file() {
   mv "$tmp_file" "$destination_file"
 }
 
-mkdir -p /etc/portemon /etc/caddy
-publish_file "$staged_env" /etc/portemon/server.env
-publish_file "$staged_caddyfile" /etc/caddy/Caddyfile
-
-ln -s "$release_dir" "/opt/portemon/.current.tmp.$$"
-mv -T "/opt/portemon/.current.tmp.$$" /opt/portemon/current
-
-firewall_rule() {
-  local action="$1"
-  local port="$2"
-  local comment="$3"
-  case "$action" in
-  add)
-    if ! iptables -C INPUT -p tcp --dport "$port" -m comment --comment "$comment" -j ACCEPT 2>/dev/null; then
-      iptables -I INPUT 1 -p tcp --dport "$port" -m comment --comment "$comment" -j ACCEPT
-    fi
-    ;;
-  remove)
-    while iptables -C INPUT -p tcp --dport "$port" -m comment --comment "$comment" -j ACCEPT 2>/dev/null; do
-      iptables -D INPUT -p tcp --dport "$port" -m comment --comment "$comment" -j ACCEPT
-    done
-    ;;
-  esac
-}
-
-if [ "$public_enabled" = "true" ]; then
-  command -v iptables >/dev/null 2>&1 || {
-    restore_previous_config
-    fail "iptables is required for public activation; previous configuration restored, service left stopped"
-  }
-  firewall_rule add 80 portemon-public-80 || {
-    restore_previous_config
-    fail "failed to add the owned public HTTP firewall rule; previous configuration restored, service left stopped"
-  }
-  firewall_rule add 443 portemon-public-443 || {
-    restore_previous_config
-    fail "failed to add the owned public HTTPS firewall rule; previous configuration restored, service left stopped"
-  }
-else
-  if command -v iptables >/dev/null 2>&1; then
-    firewall_rule remove 80 portemon-public-80
-    firewall_rule remove 443 portemon-public-443
-  fi
-fi
-if command -v netfilter-persistent >/dev/null 2>&1; then
-  netfilter-persistent save || fail "failed to persist host firewall rules"
+# Preserve operator configuration across releases: only a first
+# install (no existing server.env) receives the staged environment.
+mkdir -p "$ETC_DIR"
+if [ ! -f "$ETC_DIR/server.env" ]; then
+  publish_file "$staged_env" "$ETC_DIR/server.env"
 fi
 
-if [ "$public_enabled" = "true" ]; then
-  systemctl enable caddy >/dev/null
-  if ! systemctl reload caddy 2>/dev/null; then
-    systemctl restart caddy
-  fi
-  systemctl is-active --quiet caddy || {
-    restore_previous_config
-    fail "caddy failed to start with the new configuration; previous configuration restored, service left stopped"
-  }
-else
-  if systemctl cat caddy >/dev/null 2>&1; then
-    if ! systemctl disable --now caddy >/dev/null; then
-      printf 'warning: failed to stop/disable caddy in non-public mode
-' >&2
-    fi
-  fi
-fi
+ln -s "$release_dir" "$OPT_DIR/.current.tmp.$$"
+mv -T "$OPT_DIR/.current.tmp.$$" "$OPT_DIR/current"
 
-systemctl start portemon
+systemctl start portemon.service
 
+# Readiness probe targets the configured loopback listener from
+# the preserved operator environment.
+listen_value="$(sed -n 's/^PORTEMON_LISTEN=//p' "$ETC_DIR/server.env" | head -n 1)"
+[ -n "$listen_value" ] || listen_value="127.0.0.1:8080"
 ready=0
 for _ in $(seq 1 40); do
-  if curl -fsS --max-time 2 http://127.0.0.1:8080/readyz >/dev/null 2>&1; then
+  if curl -fsS --max-time 2 "http://$listen_value/readyz" >/dev/null 2>&1; then
     ready=1
     break
   fi
   sleep 0.5
 done
 if [ "$ready" -ne 1 ]; then
-  if ! systemctl stop portemon; then
-    printf 'warning: failed to stop portemon after readiness failure
-' >&2
+  if ! systemctl stop portemon.service; then
+    printf 'warning: failed to stop portemon after readiness failure\n' >&2
   fi
-  restore_previous_config
-  fail "service did not become ready after activation; previous configuration restored and service left stopped. Check: journalctl -u portemon. Snapshot retained at $snapshot_dir; previous release: ${previous_release:-none recorded in $config_backup}"
+  fail "service did not become ready after activation; service left stopped. Check: journalctl -u portemon. Snapshot retained at $snapshot_dir; previous release: ${previous_release:-none recorded in $config_backup}"
 fi
+
+# Bounded local retention: keep the newest three pre-deploy
+# snapshots and release directories (never the live release).
+prune_newest() {
+  local dir="$1" keep="$2"
+  [ -d "$dir" ] || return 0
+  local count=0
+  local entry
+  # Oldest first by modification time; directory names are not
+  # chronological for release commits.
+  local ordered
+  ordered="$(find "$dir" -mindepth 1 -maxdepth 1 -type d -printf '%T@ %p\n' 2>/dev/null | sort -n | cut -d' ' -f2-)"
+  [ -n "$ordered" ] || return 0
+  while IFS= read -r entry; do
+    [ -n "$entry" ] || continue
+    count=$((count + 1))
+  done <<EOF
+$ordered
+EOF
+  [ "$count" -gt "$keep" ] || return 0
+  local remaining=$((count - keep))
+  while IFS= read -r entry; do
+    [ -n "$entry" ] || continue
+    [ "$remaining" -gt 0 ] || break
+    [ "$entry" = "$release_dir" ] && continue
+    rm -rf "$entry"
+    remaining=$((remaining - 1))
+  done <<EOF
+$ordered
+EOF
+}
+prune_newest "$DATA_DIR/pre-deploy" 3
+prune_newest "$OPT_DIR/releases" 3
+prune_newest "$OPT_DIR/config-backups" 3
 
 printf 'deployed commit %s (version %s)\n' "$commit" "$version"
 printf 'pre-deployment snapshot: %s\n' "$snapshot_dir"

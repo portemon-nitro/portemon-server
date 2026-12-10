@@ -19,15 +19,18 @@ curl http://127.0.0.1:8080/v1/info
 
 ## Deployment
 
-The OCI host stack, verified release builds, and the manual deploy
-path are documented in [docs/deployment.md](docs/deployment.md).
-Encrypted hourly backups to OCI Object Storage and Backblaze B2,
-restore, and the B2-only recovery drill are documented in
-[docs/backup-and-recovery.md](docs/backup-and-recovery.md).
+The application deployment is app-scoped: verified release
+artifacts install under `/opt/portemon` and manage only the
+service and its SQLite data lifecycle, while the existing VM's
+Caddy/TLS site for `portemon.gabrielflorio.com` is owned by the
+infrastructure repository. See [docs/deployment.md](docs/deployment.md).
+Encrypted hourly backups go to a single independent Backblaze B2
+restic repository; restore and the recovery drill are documented
+in [docs/backup-and-recovery.md](docs/backup-and-recovery.md).
 The code and its credential-free checks (`mise run check-infra`,
 `mise run check-ops`, `mise run release`) are ready; the live
-deployment itself is pending the recovered cloud account and a
-selected domain, as recorded in that runbook's checklist.
+cut-over follows the runbook checklist once the actual VM is
+inspected.
 
 ## Accounts and saves with synthetic clients
 

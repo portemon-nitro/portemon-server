@@ -445,6 +445,7 @@ func (s *Server) shareFriendCode(w http.ResponseWriter, r *http.Request, presenc
 		if _, keyErr := onlineKey(r); keyErr != nil {
 			return onlineOutcome{err: keyErr}
 		}
+		key, _ := onlineKey(r)
 		allowed, shareRetry := s.limiter.allowKeysAt([]rateKey{
 			{key: "friend-share:account:" + p.accountID, burst: 5, perMinute: 5},
 		}, s.now())
@@ -452,68 +453,77 @@ func (s *Server) shareFriendCode(w http.ResponseWriter, r *http.Request, presenc
 			return onlineOutcome{err: rateLimitedError(), retryAfter: shareRetry}
 		}
 		m := s.online
-		m.mu.Lock()
-		works := m.sweepLocked(m.now())
-		viewer := m.boundPresenceLocked(p, presenceID)
-		recipient := m.byPresence[*req.RecipientID]
-		if viewer == nil || recipient == nil || recipient.closing {
+		// The append runs inside the receipt owner: an exact
+		// retry replays the stored reply and never publishes a
+		// second friend_code_shared event.
+		reply, receiptErr := m.withReceipt(p, http.MethodPost, r.URL.Path, key, rawBody, func() (onlineReply, error) {
+			m.mu.Lock()
+			works := m.sweepLocked(m.now())
+			viewer := m.boundPresenceLocked(p, presenceID)
+			recipient := m.byPresence[*req.RecipientID]
+			if viewer == nil || recipient == nil || recipient.closing {
+				m.mu.Unlock()
+				s.dispatchCloseWorks(works)
+				return onlineReply{}, notFoundError()
+			}
+			coSession := viewer.sessionID != nil && recipient.sessionID != nil &&
+				*viewer.sessionID == *recipient.sessionID
+			eligible := coSession || m.visibleToLocked(viewer, recipient)
+			recipientAccount := recipient.accountID
+			recipientFacility := recipient.facility
 			m.mu.Unlock()
 			s.dispatchCloseWorks(works)
-			return onlineOutcome{err: notFoundError()}
-		}
-		coSession := viewer.sessionID != nil && recipient.sessionID != nil &&
-			*viewer.sessionID == *recipient.sessionID
-		eligible := coSession || m.visibleToLocked(viewer, recipient)
-		recipientAccount := recipient.accountID
-		recipientFacility := recipient.facility
-		m.mu.Unlock()
-		s.dispatchCloseWorks(works)
-		if !eligible {
-			return onlineOutcome{err: notFoundError()}
-		}
-		if viewer.facility == "wifi_club" && !coSession {
-			mutuals, err := s.mutualFriends(r.Context(), p.accountID)
-			if err != nil {
-				return onlineOutcome{err: unavailableError()}
+			if !eligible {
+				return onlineReply{}, notFoundError()
 			}
-			mutual := false
-			for _, row := range mutuals {
-				if row.accountID == recipientAccount {
-					mutual = true
-					break
+			if viewer.facility == "wifi_club" && !coSession {
+				mutuals, err := s.mutualFriends(r.Context(), p.accountID)
+				if err != nil {
+					return onlineReply{}, unavailableError()
+				}
+				mutual := false
+				for _, row := range mutuals {
+					if row.accountID == recipientAccount {
+						mutual = true
+						break
+					}
+				}
+				if !mutual || recipientFacility != "wifi_club" {
+					return onlineReply{}, notFoundError()
 				}
 			}
-			if !mutual || recipientFacility != "wifi_club" {
-				return onlineOutcome{err: notFoundError()}
+			code, err := s.ownFriendCode(r.Context(), p.accountID)
+			if err != nil {
+				return onlineReply{}, unavailableError()
 			}
-		}
-		code, err := s.ownFriendCode(r.Context(), p.accountID)
-		if err != nil {
-			return onlineOutcome{err: unavailableError()}
-		}
-		m.mu.Lock()
-		works = m.sweepLocked(m.now())
-		viewer = m.boundPresenceLocked(p, presenceID)
-		recipient = m.byPresence[*req.RecipientID]
-		if viewer == nil || recipient == nil || recipient.closing {
+			m.mu.Lock()
+			works = m.sweepLocked(m.now())
+			viewer = m.boundPresenceLocked(p, presenceID)
+			recipient = m.byPresence[*req.RecipientID]
+			if viewer == nil || recipient == nil || recipient.closing {
+				m.mu.Unlock()
+				s.dispatchCloseWorks(works)
+				return onlineReply{}, notFoundError()
+			}
+			m.touchLocked(viewer, m.now())
+			payload, encErr := encodeOnline(struct {
+				FromParticipantID string `json:"from_participant_id"`
+				FriendCode        string `json:"friend_code"`
+			}{FromParticipantID: viewer.id, FriendCode: code})
+			if encErr != nil {
+				m.mu.Unlock()
+				s.dispatchCloseWorks(works)
+				return onlineReply{}, encErr
+			}
+			m.appendEventLocked(recipient, "friend_code_shared", payload)
 			m.mu.Unlock()
 			s.dispatchCloseWorks(works)
-			return onlineOutcome{err: notFoundError()}
+			return onlineReply{status: http.StatusNoContent, body: []byte{}}, nil
+		})
+		if receiptErr != nil {
+			return onlineOutcome{err: receiptErr}
 		}
-		m.touchLocked(viewer, m.now())
-		payload, encErr := encodeOnline(struct {
-			FromParticipantID string `json:"from_participant_id"`
-			FriendCode        string `json:"friend_code"`
-		}{FromParticipantID: viewer.id, FriendCode: code})
-		if encErr != nil {
-			m.mu.Unlock()
-			s.dispatchCloseWorks(works)
-			return onlineOutcome{err: encErr}
-		}
-		m.appendEventLocked(recipient, "friend_code_shared", payload)
-		m.mu.Unlock()
-		s.dispatchCloseWorks(works)
-		return onlineOutcome{status: http.StatusNoContent, body: []byte{}}
+		return onlineOutcome{status: reply.status, body: reply.body}
 	}()
 	s.identityMu.Unlock()
 	s.finishOnline(w, r, out)

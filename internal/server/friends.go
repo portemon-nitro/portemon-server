@@ -126,14 +126,35 @@ func (s *Server) friendRegistrationAllowed(w http.ResponseWriter, r *http.Reques
 	return true
 }
 
-// deviceStillValid re-checks the principal inside a mutation
-// transaction held under the identity gate.
-func deviceStillValid(ctx context.Context, tx *sql.Tx, p principal, epoch string) bool {
+// requireDeviceValidTx revalidates the principal inside the same
+// transaction that authorizes a durable write, before any receipt
+// lookup or mutation. Absence is invalid credentials; a database
+// failure is returned raw so callers can distinguish the two.
+func requireDeviceValidTx(ctx context.Context, tx *sql.Tx, p principal, epoch string) error {
 	var one int
 	err := tx.QueryRowContext(ctx,
 		"SELECT 1 FROM devices WHERE id = ? AND account_id = ? AND revoked_at IS NULL AND issued_epoch = ?",
 		p.deviceID, p.accountID, epoch).Scan(&one)
-	return err == nil && one == 1
+	if errors.Is(err, sql.ErrNoRows) {
+		return invalidCredentialsError()
+	}
+	if err != nil {
+		return err
+	}
+	return nil
+}
+
+// deviceValidityErr splits a transaction-local validity failure
+// into the typed result error or a raw database error.
+func deviceValidityErr(err error) (typed *apiError, raw error) {
+	if err == nil {
+		return nil, nil
+	}
+	var apiErr *apiError
+	if errors.As(err, &apiErr) {
+		return apiErr, nil
+	}
+	return nil, err
 }
 
 func (s *Server) putFriend(w http.ResponseWriter, r *http.Request, rawCode string) {
@@ -163,8 +184,10 @@ func (s *Server) putFriend(w http.ResponseWriter, r *http.Request, rawCode strin
 	var targetAccountID string
 	s.identityMu.Lock()
 	writeErr := store.Write(r.Context(), s.db, func(tx *sql.Tx) error {
-		if !deviceStillValid(r.Context(), tx, p, s.meta.RecoveryEpoch) {
-			resultErr = invalidCredentialsError()
+		if typed, raw := deviceValidityErr(requireDeviceValidTx(r.Context(), tx, p, s.meta.RecoveryEpoch)); raw != nil {
+			return raw
+		} else if typed != nil {
+			resultErr = typed
 			return resultErr
 		}
 		var targetID string
@@ -259,8 +282,10 @@ func (s *Server) deleteFriend(w http.ResponseWriter, r *http.Request, rawCode st
 	var targetAccountID string
 	s.identityMu.Lock()
 	writeErr := store.Write(r.Context(), s.db, func(tx *sql.Tx) error {
-		if !deviceStillValid(r.Context(), tx, p, s.meta.RecoveryEpoch) {
-			resultErr = invalidCredentialsError()
+		if typed, raw := deviceValidityErr(requireDeviceValidTx(r.Context(), tx, p, s.meta.RecoveryEpoch)); raw != nil {
+			return raw
+		} else if typed != nil {
+			resultErr = typed
 			return resultErr
 		}
 		var targetID string

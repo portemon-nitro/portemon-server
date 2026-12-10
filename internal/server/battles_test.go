@@ -447,13 +447,15 @@ func TestBattleTwoControllerSealedRelay(t *testing.T) {
 
 	battleID := uuidpkg.New().String()
 	createKey := randomKey(t)
-	status, data := battleCreateRaw(t, h, alice, frozen, battleID, createKey)
+	createBody := battleCreateBody(battleID, frozen)
+	status, data := battleDoKey(t, h, http.MethodPost, "/v1/sessions/"+frozen.sessionID+"/battles", createBody, alice.acct.DeviceToken, createKey)
 	expectStatus(t, "create battle", status, http.StatusCreated, data)
 
-	// The same creation key replays the original ack; a second
-	// bound member naming the same battle is acknowledged; a
-	// different battle id conflicts and never displaces the first.
-	status, data = battleCreateRaw(t, h, alice, frozen, battleID, createKey)
+	// The same creation key replays the original ack (exact
+	// original bytes); a second bound member naming the same
+	// battle is acknowledged; a different battle id conflicts
+	// and never displaces the first.
+	status, data = battleDoKey(t, h, http.MethodPost, "/v1/sessions/"+frozen.sessionID+"/battles", createBody, alice.acct.DeviceToken, createKey)
 	expectStatus(t, "create battle replay", status, http.StatusCreated, data)
 	status, data = battleCreateRaw(t, h, bob, frozen, battleID, randomKey(t))
 	expectStatus(t, "second member same battle", status, http.StatusOK, data)
@@ -808,10 +810,14 @@ func runMiniBattle(t *testing.T, h *svcHandle, players []*onlinePlayer, frozen f
 // structural format runs through the same relay owner.
 func TestBattleFourControllerMultiAndFormatMatrix(t *testing.T) {
 	h, accounts := createAccountsBatched(t, startSvc(t, t.TempDir(), nil), [][2]string{
-		{"UnionA", "m-union-a-phone"}, {"UnionB", "m-union-b-phone"},
-		{"WifiA", "m-wifi-a-phone"}, {"WifiB", "m-wifi-b-phone"},
-		{"ColA", "m-col-a-phone"}, {"ColB", "m-col-b-phone"},
-		{"ColC", "m-col-c-phone"}, {"ColD", "m-col-d-phone"},
+		{"UnionA", "m-union-a-phone"},
+		{"UnionB", "m-union-b-phone"},
+		{"WifiA", "m-wifi-a-phone"},
+		{"WifiB", "m-wifi-b-phone"},
+		{"ColA", "m-col-a-phone"},
+		{"ColB", "m-col-b-phone"},
+		{"ColC", "m-col-c-phone"},
+		{"ColD", "m-col-d-phone"},
 	})
 	player := func(i int, trainer string) *onlinePlayer {
 		return &onlinePlayer{acct: accounts[i], playthrough: uuidpkg.New().String(), extraSave: uuidpkg.New().String(), trainer: trainer}

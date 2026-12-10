@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Deploy one verified release artifact to a host over SSH. All local
-# validation (manifest, archive members, checksums, runtime
+# Deploy one verified release artifact to a host over SSH. All
+# local validation (manifest, archive members, checksums, runtime
 # configuration) completes before any remote contact. The remote
-# stage transfers the artifact plus rendered configuration to a
-# staging directory and runs the transferred remote deploy script
-# once via sudo; that script owns the host-side sequence and
-# delegates all database work to the portemon-server binary.
+# stage transfers the artifact plus rendered server.env to a
+# staging directory and runs the transferred app-only deploy
+# script once via sudo; that script owns only Portemon's files,
+# service, and database lifecycle. The host reverse proxy, TLS,
+# firewall, and DNS are owned by the infrastructure repository
+# and are never modified here.
 #
 # Usage:
 #   deploy.sh --host operator@host --artifact FILE --manifest FILE \
@@ -86,14 +88,10 @@ command -v sha256sum >/dev/null 2>&1 || fail "sha256sum is required"
 [ -f "$known_hosts" ] || fail "known-hosts file not found: $known_hosts"
 [ -s "$known_hosts" ] || fail "known-hosts file is empty: $known_hosts"
 
-caddy_template="$ROOT/deploy/Caddyfile.tmpl"
 remote_script="$ROOT/deploy/remote-deploy.sh"
 service_unit="$ROOT/deploy/portemon.service"
-guard_script="$ROOT/scripts/require-data-volume.sh"
-[ -f "$caddy_template" ] || fail "Caddy template not found: $caddy_template"
 [ -f "$remote_script" ] || fail "remote deploy script not found: $remote_script"
 [ -f "$service_unit" ] || fail "service unit not found: $service_unit"
-[ -f "$guard_script" ] || fail "mount guard not found: $guard_script"
 
 # --- Validate the release manifest (strict shape) -------------------
 manifest_fields="$(python3 - "$manifest_file" <<'PY'
@@ -275,9 +273,6 @@ cp "$artifact" "$transfer_dir/release.tar.gz"
 public_url=""
 if [ "$public_enabled" = "true" ]; then
   public_url="https://$public_hostname"
-  sed "s/__HOSTNAME__/$public_hostname/" "$caddy_template" >"$transfer_dir/Caddyfile"
-else
-  printf '{\n\tadmin 127.0.0.1:2019\n}\n' >"$transfer_dir/Caddyfile"
 fi
 
 cat >"$transfer_dir/server.env" <<EOF
@@ -285,17 +280,12 @@ PORTEMON_MODE=production
 PORTEMON_LISTEN=127.0.0.1:8080
 PORTEMON_DATA_DIR=/var/lib/portemon
 PORTEMON_PUBLIC_URL=$public_url
+PORTEMON_STORAGE_BUDGET_BYTES=536870912
 PORTEMON_LOG_LEVEL=info
 EOF
 
 cp "$remote_script" "$transfer_dir/remote-deploy.sh"
-cp "$guard_script" "$transfer_dir/require-data-volume.sh"
 cp "$service_unit" "$transfer_dir/portemon.service"
-
-if command -v caddy >/dev/null 2>&1; then
-  caddy validate --config "$transfer_dir/Caddyfile" --adapter caddyfile >/dev/null 2>&1 ||
-    fail "rendered Caddy configuration is invalid"
-fi
 
 script_sha256="$(sha256sum "$remote_script" | cut -d ' ' -f 1)"
 
@@ -315,7 +305,7 @@ esac
 
 printf 'local validation passed; contacting %s\n' "$host"
 ssh "${ssh_options[@]}" -- "$host" \
-  "test \"\$(uname -m)\" = '$expected_machine' && /usr/local/lib/portemon/require-data-volume.sh && command -v python3 systemctl tar sha256sum curl runuser >/dev/null && mkdir -p ~/.portemon-deploy"
+  "test \"\$(uname -m)\" = '$expected_machine' && command -v python3 systemctl tar sha256sum curl runuser >/dev/null && mkdir -p ~/.portemon-deploy"
 
 remote_staging=""
 cleanup_remote() {
@@ -339,18 +329,16 @@ esac
 scp "${ssh_options[@]}" \
   "$transfer_dir/release.tar.gz" \
   "$transfer_dir/server.env" \
-  "$transfer_dir/Caddyfile" \
-  "$transfer_dir/require-data-volume.sh" \
   "$transfer_dir/portemon.service" \
   "$host:$remote_staging/"
 
 scp "${ssh_options[@]}" "$transfer_dir/remote-deploy.sh" "$host:~/.portemon-deploy/remote-deploy.sh"
 
 ssh "${ssh_options[@]}" -- "$host" \
-  "sudo ~/.portemon-deploy/remote-deploy.sh '$commit' '$version' '$goarch' '$public_enabled' '$public_hostname' '$archive_sha256' '$script_sha256' '$remote_staging'"
+  "sudo ~/.portemon-deploy/remote-deploy.sh '$commit' '$version' '$goarch' '$archive_sha256' '$script_sha256' '$remote_staging'"
 
 printf 'deployed commit %s (version %s, %s) to %s\n' "$commit" "$version" "$goarch" "$host"
 if [ "$public_enabled" = "true" ]; then
-  printf 'public activation enabled for %s; verify DNS resolves and HTTPS responds:\n' "$public_hostname"
+  printf 'the host proxy route for %s is infrastructure-owned; verify:\n' "$public_hostname"
   printf '  curl -fsS https://%s/readyz\n' "$public_hostname"
 fi

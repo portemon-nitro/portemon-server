@@ -19,6 +19,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/portemon-nitro/portemon-server/internal/config"
 	"github.com/portemon-nitro/portemon-server/internal/uuid"
 )
 
@@ -162,7 +163,7 @@ func storageBudget(cfgBudget int64) int64 {
 	if cfgBudget > 0 {
 		return cfgBudget
 	}
-	return 2147483648
+	return config.DefaultStorageBudgetBytes
 }
 
 func canonicalUUID(value string) bool {
@@ -235,10 +236,16 @@ func (l *rateLimiter) allowKeysAt(keys []rateKey, now time.Time) (bool, int) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.sweepLocked(now)
+	newKeys := 0
+	seenNew := map[string]bool{}
 	for _, k := range keys {
-		if _, exists := l.buckets[k.key]; !exists && len(l.buckets) >= l.maxEntries {
-			return false, 60
+		if _, exists := l.buckets[k.key]; !exists && !seenNew[k.key] {
+			seenNew[k.key] = true
+			newKeys++
 		}
+	}
+	if len(l.buckets)+newKeys > l.maxEntries {
+		return false, 60
 	}
 	for _, k := range keys {
 		b, exists := l.buckets[k.key]
@@ -293,23 +300,38 @@ func (l *rateLimiter) sweepLocked(now time.Time) {
 	}
 }
 
-// approveAllowed reports whether another failed pairing approval is
-// admissible for every key; recordApproveFailure counts a failure.
-func (l *rateLimiter) approveAllowed(keys []string) (bool, int) {
+// Pairing approval attempts are reserved atomically before any
+// database lookup. Every attempt counts (pairing is rare), so
+// concurrent wrong-code guesses cannot all pass a check that is
+// only recorded after failure.
+const (
+	approveFailureLimit  = 5
+	approveFailureWindow = 5 * time.Minute
+)
+
+func (l *rateLimiter) reserveApproveAttempt(keys []string) (bool, int) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := time.Now()
-	retry := 0
-	for _, key := range keys {
-		b, exists := l.failures[key]
-		if !exists {
-			continue
-		}
+	for key, b := range l.failures {
 		if now.After(b.resetAt) {
 			delete(l.failures, key)
-			continue
 		}
-		if b.count >= 5 {
+	}
+	newKeys := 0
+	seenNew := map[string]bool{}
+	for _, key := range keys {
+		if _, exists := l.failures[key]; !exists && !seenNew[key] {
+			seenNew[key] = true
+			newKeys++
+		}
+	}
+	if len(l.failures)+newKeys > l.maxEntries {
+		return false, 60
+	}
+	retry := 0
+	for _, key := range keys {
+		if b, exists := l.failures[key]; exists && b.count >= approveFailureLimit {
 			wait := int(math.Ceil(time.Until(b.resetAt).Seconds()))
 			if wait < 1 {
 				wait = 1
@@ -322,24 +344,14 @@ func (l *rateLimiter) approveAllowed(keys []string) (bool, int) {
 	if retry > 0 {
 		return false, retry
 	}
-	return true, 0
-}
-
-func (l *rateLimiter) recordApproveFailure(keys []string) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	now := time.Now()
 	for _, key := range keys {
-		b, exists := l.failures[key]
-		if !exists || now.After(b.resetAt) {
-			if _, present := l.failures[key]; !present && len(l.failures) >= l.maxEntries {
-				continue
-			}
-			l.failures[key] = &failureBucket{count: 1, resetAt: now.Add(5 * time.Minute)}
-			continue
+		if b, exists := l.failures[key]; exists {
+			b.count++
+		} else {
+			l.failures[key] = &failureBucket{count: 1, resetAt: now.Add(approveFailureWindow)}
 		}
-		b.count++
 	}
+	return true, 0
 }
 
 // clientKey identifies the admission peer. A forwarded address is

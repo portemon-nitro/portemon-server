@@ -3,8 +3,8 @@ set -euo pipefail
 
 # Local operating-script checks: shell syntax/static analysis over
 # every shell file in the operational surface, plus the isolated
-# mount-guard and deployment failure-path behavior tests. No root,
-# real mount, block device, network, or production host is required.
+# deployment and backup behavior tests. No root, real mount, block
+# device, network, or production host is required.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=scripts/lib.sh
@@ -22,13 +22,10 @@ SHELL_FILES=(
   scripts/check-ops.sh
   scripts/build-release.sh
   scripts/deploy.sh
-  scripts/require-data-volume.sh
-  scripts/initialize-data-volume.sh
   scripts/backup.sh
   scripts/restore.sh
   scripts/hooks/pre-commit
   deploy/remote-deploy.sh
-  tests/ops/volume_test.sh
   tests/ops/deploy_test.sh
   tests/ops/backup_test.sh
 )
@@ -43,10 +40,7 @@ if [ -n "$shfmt_diff" ]; then
   fail "shell scripts are not shfmt-formatted (run mise run fmt)"
 fi
 
-step "data volume guard behavior"
-bash tests/ops/volume_test.sh
-
-step "deploy failure-path behavior"
+step "deploy failure-path and app-scoped upgrade behavior"
 bash tests/ops/deploy_test.sh
 
 step "backup workflow behavior (local restic repositories)"

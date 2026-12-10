@@ -1,31 +1,25 @@
-# Non-secret backup configuration example. Copy to
+# Non-secret B2 backup configuration. Copy to
 # /etc/portemon/backup-config on the host and replace every value.
-# This example cannot authenticate: the values below are placeholders,
-# not account endpoints or credentials.
+# This example cannot authenticate: the values below are
+# placeholders, not account endpoints or credentials.
 #
-# Repository URLs use restic's S3 syntax with the endpoint supplied by
-# each account, for example:
-#   oci_repository=s3:https://<account-endpoint>/<backup-bucket>
+# The workflow has exactly one destination: an encrypted restic
+# repository in Backblaze B2, independent of the host. Repository
+# URLs use restic's S3 syntax with the endpoint supplied by the B2
+# account, for example:
 #   b2_repository=s3:https://<account-endpoint>/<bucket-name>
-# The repository IDs are recorded from `restic cat config` when each
-# repository is explicitly initialized by the operator; the workflow
-# verifies them before every upload and never initializes a missing
-# repository automatically.
+# The repository ID is recorded from `restic cat config` when the
+# repository is explicitly initialized by the operator; the
+# workflow verifies it before every upload and never initializes a
+# missing repository automatically.
 #
-# Credential files are root-owned (mode 0600) operator-installed files
-# under /etc/portemon/credentials/. The backup units load them through
-# systemd credentials under the bare names below (oci_key_id,
-# oci_secret_key, oci_password, b2_key_id, b2_secret_key,
-# b2_password); absolute paths are also accepted. Keep independent
-# copies of every credential and repository password in the recovery
-# kit outside OCI.
-
-oci_repository=s3:https://OCI_ENDPOINT_EXAMPLE/oci-backup-bucket
-oci_repository_id=REPLACE_WITH_OCI_REPOSITORY_ID
-oci_region=REPLACE_WITH_OCI_REGION
-oci_key_id_file=oci_key_id
-oci_secret_key_file=oci_secret_key
-oci_password_file=oci_password
+# Credential files are root-owned (mode 0600) operator-installed
+# files under /etc/portemon/credentials/. The backup units load
+# them through systemd credentials under the bare names below
+# (b2_key_id, b2_secret_key, b2_password); absolute paths are also
+# accepted. Keep independent copies of every credential and the
+# repository password in the recovery kit outside the host and
+# outside B2.
 
 b2_repository=s3:https://B2_ENDPOINT_EXAMPLE/b2-backup-bucket
 b2_repository_id=REPLACE_WITH_B2_REPOSITORY_ID

@@ -2,8 +2,10 @@ package server
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
+	"fmt"
 	"net/http"
 	"slices"
 	"strconv"
@@ -18,9 +20,9 @@ import (
 // SQLite: live battles and terminal reports are process memory.
 
 const (
-	maxLiveBattles             = 128
-	maxTerminalBattles         = 256
-	maxExpiredBattleTombstones = 256
+	maxLiveBattles             = 64
+	maxTerminalBattles         = 128
+	maxExpiredBattleTombstones = 128
 	battlePhaseWindow          = 120 * time.Second
 	battleHardLifetime         = 2 * time.Hour
 	battleReportRetention      = 10 * time.Minute
@@ -294,6 +296,7 @@ func (b *battle) appendBoundaryHistoryLocked(entry battleBoundaryEntry) {
 			break
 		}
 		b.boundaryBytes -= b.boundaries[0].size
+		b.boundaries[0] = battleBoundaryHistoryItem{}
 		b.boundaries = b.boundaries[1:]
 		b.boundariesTruncated = true
 	}
@@ -307,6 +310,7 @@ func (b *battle) appendReleasedHistoryLocked(entry battleReleasedEntry) {
 			break
 		}
 		b.releasedBytes -= b.released[0].size
+		b.released[0] = battleReleasedHistoryItem{}
 		b.released = b.released[1:]
 		b.releasedTruncated = true
 	}
@@ -519,9 +523,57 @@ func (s *Server) freezeAborted(b *battle, reason string) {
 	}, nil)
 }
 
-// terminateBattle stages one terminal candidate, publishes the
-// battle_terminal event, finishes the session operation, then
-// freezes exactly that candidate. A battle frozen meanwhile by the
+// publishBattleTerminal is the single linearization point for a
+// battle terminal decision: expiry is swept first, and if the
+// session is closing the closure wins before any terminal event
+// exists. Otherwise battle_terminal and operation_finished are
+// appended and the operation finishes in the same manager-lock
+// transition, so no participant stream can disagree with the
+// result frozen immediately afterwards.
+func (s *Server) publishBattleTerminal(binding sessionBinding, reservation sessionReservation, payload []byte) error {
+	if !validEventPayload(payload) {
+		return invalidRequest("event payload must be a bounded JSON object")
+	}
+	m := s.online
+	m.mu.Lock()
+	works := m.sweepLocked(m.now())
+	sess, ok := m.sessions[reservation.SessionID]
+	fail := func(err error) error {
+		m.mu.Unlock()
+		s.dispatchCloseWorks(works)
+		return err
+	}
+	if !ok || sess.state == "closed" {
+		return fail(notFoundError())
+	}
+	if sess.state != "active" {
+		return fail(conflictError("session_busy", "session is closing"))
+	}
+	if !contractsEqual(binding.Contract, sess.contract) || !sameSeatIdentities(binding.Members, sess.bindings) ||
+		binding.CallerSeat < 0 || binding.CallerSeat >= len(sess.bindings) {
+		return fail(conflictError("contract_conflict", "session binding does not match the frozen session"))
+	}
+	if sess.reservation == nil || !sameReservation(sess.reservation, &reservation) {
+		return fail(conflictError("session_busy", "session reservation does not match"))
+	}
+	hash := fmt.Sprintf("%x", sha256.Sum256(payload))
+	m.publishLocked(sess, "battle_terminal", payload)
+	m.publishLocked(sess, "operation_finished", payload)
+	reservationCopy := cloneReservation(sess.reservation)
+	sess.finishedReservation = reservationCopy
+	sess.finishedHash = hash
+	sess.finishedViaFinish = true
+	sess.state = "closing"
+	sess.reservation = nil
+	m.finalizeSessionCloseLocked(sess, m.now())
+	m.mu.Unlock()
+	s.dispatchCloseWorks(works)
+	return nil
+}
+
+// terminateBattle stages one terminal candidate, publishes it
+// through the single session-owner transition, then freezes
+// exactly that candidate. A battle frozen meanwhile by the
 // session-close dispatch keeps its result. The caller holds
 // identityMu and no battle lock.
 func (s *Server) terminateBattle(b *battle, status, reason string, winnerSide *int, mismatch *battleMismatch) error {
@@ -567,20 +619,9 @@ func (s *Server) terminateBattle(b *battle, status, reason string, winnerSide *i
 		s.freezeAborted(b, "session_closed")
 		return err
 	}
-	reservationCopy := cloneReservation(&reservation)
-	if pubErr := s.publishSessionEvent(binding, reservationCopy, "battle_terminal", payload); pubErr != nil {
+	if pubErr := s.publishBattleTerminal(binding, reservation, payload); pubErr != nil {
 		s.freezeAborted(b, "session_closed")
 		return pubErr
-	}
-	if finErr := s.finishSessionOperation(reservation, payload); finErr != nil {
-		m.mu.Lock()
-		frozen := b.result != nil
-		m.mu.Unlock()
-		if frozen {
-			return nil
-		}
-		s.freezeAborted(b, "session_closed")
-		return finErr
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()

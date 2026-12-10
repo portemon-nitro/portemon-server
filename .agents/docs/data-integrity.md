@@ -1,5 +1,20 @@
 # Data integrity
 
+## Authorization at the durable write
+
+Request-start authentication is never write authorization. Every
+transaction that mutates durable state revalidates the device
+inside the same transaction, before receipt lookup or any
+mutation (`requireDeviceValidTx`): a credential revoked or
+recovered after the body read began cannot approve a pairing,
+publish or delete a save, replay a receipt, or revoke devices.
+Invalid credentials and database failures stay distinguished.
+Authenticate early only to bound costly I/O (for example before
+taking an upload slot); the transaction-local check is what
+licenses the effect. Regression shape: pause a real request
+after authentication with a blocked body reader, revoke/recover,
+release, and require rejection with no state change.
+
 ## Durable decisions and recovery epochs
 
 The SQLite database is the only authority for acknowledged state:
@@ -14,9 +29,20 @@ A trade round has exactly one persisted terminal decision,
 `committed` or `aborted`, written atomically with both
 playthrough trade heads. Terminal rows are never rewritten:
 retries return the recorded outcome, and an abort after a commit
-cannot rewind a head. Session state is memory-only, so losing a
+cannot rewind a head. Confirmation retries bind the immutable
+prepared manifest revision and digest (carried in the retained
+manifest bytes), not the mutable row revision the terminal
+transition advanced. Session state is memory-only, so losing a
 session, a connection, or a boot never erases or invents a
 decision; outcome routes read the ledger directly.
+
+Retry tests must resend the **original request bytes** (same
+identifiers, same body) after losing the response, and assert
+unchanged durable effects — rebuilding a request from the latest
+response is a different request against new state, not a retry.
+The same rule applies across phase boundaries: party-refresh
+acks and accepted offers replay from retained receipts/durable
+hashes after settlement instead of re-executing live guards.
 
 Disaster recovery changes the recovery epoch. Snapshot rollback
 can therefore produce three distinct trade views, and the server
@@ -41,6 +67,22 @@ snapshot bounds what a restore can know, and the views above are
 how that bound surfaces to clients.
 
 ## Bounded retention
+
+Retention is bounded by the same logical byte budgets for saves
+and trades, plus a physical free-space reserve on the data
+filesystem: quota admission (checked for **every** account a
+charge touches, including both trade seats) refuses new work
+before the reserve needed for WAL, terminal transactions, and
+recovery is consumed. Logical budgets are not disk budgets;
+save payload bytes exclude indexes, metadata, and table growth,
+so size them from measured filesystem capacity.
+
+Ephemeral durable metadata is reclaimed in bounded batches from
+maintenance, never by unbounded deletes inside caller
+transactions: expired mutation receipts, expired pairings (after
+a day past expiry), and consumed pairings (after a week, keeping
+the no-double-claim answer meanwhile). Terminal trade/save
+decisions are never deleted to make room.
 
 Retention is bounded by the same logical byte budgets for saves
 and trades. Save payloads keep the newest five revisions per

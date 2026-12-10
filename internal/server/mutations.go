@@ -39,12 +39,14 @@ func (s *Server) writeOnce(ctx context.Context, p principal, method, path, key s
 	requestHash := sha256.Sum256(rawBody)
 	var reply mutationReply
 	err := store.Write(ctx, s.db, func(tx *sql.Tx) error {
+		// Credential validity is a condition of this transaction,
+		// checked before receipt lookup: a device revoked after
+		// request-start authentication neither mutates nor replays.
+		if err := requireDeviceValidTx(ctx, tx, p, s.meta.RecoveryEpoch); err != nil {
+			return err
+		}
 		now := time.Now().Unix()
 		cutoff := now - int64(receiptRetention/time.Second)
-		if _, execErr := tx.ExecContext(ctx,
-			"DELETE FROM mutation_receipts WHERE created_at < ?", cutoff); execErr != nil {
-			return execErr
-		}
 		var storedHash []byte
 		var storedStatus int
 		var storedBody []byte
@@ -87,6 +89,35 @@ func (s *Server) writeOnce(ctx context.Context, p principal, method, path, key s
 		return mutationReply{}, err
 	}
 	return reply, nil
+}
+
+// runDurableCleanup reclaims expired receipts and stale pairings
+// in bounded batches from the maintenance tick, never as an
+// unbounded delete inside a caller transaction. Consumed pairings
+// keep their no-double-claim answer for a week past expiry;
+// expired pending/approved pairings for a day.
+func (s *Server) runDurableCleanup() {
+	ctx, cancel := s.cleanupContext()
+	defer cancel()
+	now := time.Now().Unix()
+	cutoff := now - int64(receiptRetention/time.Second)
+	stmts := []struct {
+		sql  string
+		args []any
+	}{
+		{`DELETE FROM mutation_receipts WHERE rowid IN
+			(SELECT rowid FROM mutation_receipts WHERE created_at < ? LIMIT 1000)`, []any{cutoff}},
+		{`DELETE FROM pairings WHERE rowid IN
+			(SELECT rowid FROM pairings
+			 WHERE (state IN ('pending', 'approved') AND expires_at < ?)
+			    OR (state = 'consumed' AND expires_at < ?)
+			 LIMIT 1000)`, []any{now - 86400, now - 7*86400}},
+	}
+	for _, stmt := range stmts {
+		if _, err := s.db.ExecContext(ctx, stmt.sql, stmt.args...); err != nil {
+			s.log.Debug("durable cleanup batch failed", slog.String("error", err.Error()))
+		}
+	}
 }
 
 // writeMutationReply commits the error mapping for a writeOnce call:

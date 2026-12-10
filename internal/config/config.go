@@ -34,8 +34,11 @@ type Config struct {
 }
 
 // DefaultStorageBudgetBytes bounds total retained save payload bytes
-// when PORTEMON_STORAGE_BUDGET_BYTES is not supplied.
-const DefaultStorageBudgetBytes int64 = 2147483648
+// when PORTEMON_STORAGE_BUDGET_BYTES is not supplied. It is sized
+// for the small shared host: operators must set the budget from
+// measured filesystem capacity including snapshots and restore
+// headroom (see docs/deployment.md).
+const DefaultStorageBudgetBytes int64 = 512 << 20
 
 var knownKeys = map[string]bool{
 	"PORTEMON_MODE":                 true,

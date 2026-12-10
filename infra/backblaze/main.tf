@@ -1,7 +1,8 @@
 # Independent backup root: one private Backblaze B2 bucket for
-# encrypted restic backups. This stack is deliberately separate from
-# the OCI roots: its local state is exported to the operator's
-# recovery kit, and recovery from this bucket needs no OCI access.
+# encrypted restic backups. This stack is deliberately separate
+# from host provisioning: its local state is exported to the
+# operator's recovery kit, and recovery from this bucket needs no
+# access to the application host.
 
 terraform {
   required_version = "1.17.3"

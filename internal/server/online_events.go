@@ -1,9 +1,7 @@
 package server
 
 import (
-	"bytes"
 	"crypto/sha256"
-	"encoding/json/jsontext"
 	"errors"
 	"net/http"
 	"strconv"
@@ -32,14 +30,10 @@ type storedReceipt struct {
 	account string
 }
 
-// receiptHash digests the canonical form of the request body so a
-// retry whose JSON object members arrive in a different order
-// still matches the original request.
+// receiptHash digests the exact request bytes, matching the
+// durable write-once owner: the same key with different bytes is
+// a conflict even when the JSON value is equivalent.
 func receiptHash(rawBody []byte) [32]byte {
-	value := jsontext.Value(bytes.Clone(rawBody))
-	if err := value.Canonicalize(); err == nil {
-		return sha256.Sum256(value)
-	}
 	return sha256.Sum256(rawBody)
 }
 
@@ -50,6 +44,9 @@ func (m *onlineManager) purgeReceiptsLocked(now time.Time) {
 			m.receiptBytes -= len(receipt.reply.body)
 			if m.receiptCounts[receipt.account] > 0 {
 				m.receiptCounts[receipt.account]--
+			}
+			if m.receiptCounts[receipt.account] == 0 {
+				delete(m.receiptCounts, receipt.account)
 			}
 		}
 	}
@@ -113,17 +110,34 @@ func (m *onlineManager) withReceipt(p principal, method, path, key string, rawBo
 		m.mu.Unlock()
 		return onlineReply{}, newAPIError(http.StatusServiceUnavailable, "online_full", "receipt capacity reached", true)
 	}
+	// Reserve worst-case receipt bytes before any side effect: a
+	// successful mutation whose reply cannot be retained is a
+	// correctness failure, so capacity exhaustion refuses here,
+	// before the callback runs.
+	if m.receiptBytes+m.receiptReserved+maxReceiptBodyBytes > maxReceiptBytes {
+		m.mu.Unlock()
+		return onlineReply{}, newAPIError(http.StatusServiceUnavailable, "online_full", "receipt capacity reached", true)
+	}
+	m.receiptReserved += maxReceiptBodyBytes
 	m.mu.Unlock()
+	releaseReservation := func() {
+		m.mu.Lock()
+		m.receiptReserved -= maxReceiptBodyBytes
+		m.mu.Unlock()
+	}
 
 	reply, err := fn()
 	if err != nil {
+		releaseReservation()
 		return onlineReply{}, err
 	}
 	if len(reply.body) > maxReceiptBodyBytes {
-		return reply, nil
+		releaseReservation()
+		return onlineReply{}, unavailableError()
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.receiptReserved -= maxReceiptBodyBytes
 	m.purgeReceiptsLocked(m.now())
 	if existing, ok := m.receipts[lookupKey]; ok {
 		hash := receiptHash(rawBody)
@@ -137,7 +151,7 @@ func (m *onlineManager) withReceipt(p principal, method, path, key string, rawBo
 	if m.receiptCounts[p.accountID] >= maxReceiptsPerAcct ||
 		len(m.receipts) >= maxReceipts ||
 		m.receiptBytes+len(reply.body) > maxReceiptBytes {
-		return reply, nil
+		return onlineReply{}, newAPIError(http.StatusServiceUnavailable, "online_full", "receipt capacity reached", true)
 	}
 	hash := receiptHash(rawBody)
 	storedBody := make([]byte, len(reply.body))

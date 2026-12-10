@@ -506,8 +506,10 @@ func expectedTopology(format string) []contractParticipantView {
 		return []contractParticipantView{{Seat: 0, Side: side(0), Battlers: []int{0, 2}}, {Seat: 1, Side: side(1), Battlers: []int{1, 3}}}
 	case "multi":
 		return []contractParticipantView{
-			{Seat: 0, Side: side(0), Battlers: []int{0}}, {Seat: 1, Side: side(1), Battlers: []int{1}},
-			{Seat: 2, Side: side(0), Battlers: []int{2}}, {Seat: 3, Side: side(1), Battlers: []int{3}},
+			{Seat: 0, Side: side(0), Battlers: []int{0}},
+			{Seat: 1, Side: side(1), Battlers: []int{1}},
+			{Seat: 2, Side: side(0), Battlers: []int{2}},
+			{Seat: 3, Side: side(1), Battlers: []int{3}},
 		}
 	case "trade":
 		return []contractParticipantView{{Seat: 0, Battlers: []int{}}, {Seat: 1, Battlers: []int{}}}
@@ -517,10 +519,14 @@ func expectedTopology(format string) []contractParticipantView {
 
 func TestRecruitmentFacilityMatrixOverHTTP(t *testing.T) {
 	h, accounts := createAccountsBatched(t, startSvc(t, t.TempDir(), nil), [][2]string{
-		{"UnionA", "union-a-phone"}, {"UnionB", "union-b-phone"},
-		{"WifiA", "wifi-a-phone"}, {"WifiB", "wifi-b-phone"},
-		{"ColA", "col-a-phone"}, {"ColB", "col-b-phone"},
-		{"ColC", "col-c-phone"}, {"ColD", "col-d-phone"},
+		{"UnionA", "union-a-phone"},
+		{"UnionB", "union-b-phone"},
+		{"WifiA", "wifi-a-phone"},
+		{"WifiB", "wifi-b-phone"},
+		{"ColA", "col-a-phone"},
+		{"ColB", "col-b-phone"},
+		{"ColC", "col-c-phone"},
+		{"ColD", "col-d-phone"},
 	})
 	player := func(i int, trainer string) *onlinePlayer {
 		return &onlinePlayer{acct: accounts[i], playthrough: uuidpkg.New().String(), extraSave: uuidpkg.New().String(), trainer: trainer}

@@ -58,11 +58,13 @@ func recoverTrades(ctx context.Context, db *sql.DB, currentEpoch string) error {
 }
 
 // runTradeExpiryPass is the periodic maintenance pass: negotiated
-// rounds past their deadline abort as expired, and terminal rounds
-// whose settlement deadline passed close their session. The caller
-// holds identityMu; the pass is bounded per tick.
+// rounds past their deadline abort as expired, terminal rounds
+// whose settlement deadline passed close their session, and live
+// trade reservations are reconciled against the durable ledger.
+// The caller holds identityMu; the pass is bounded per tick.
 func (s *Server) runTradeExpiryPass() {
-	ctx := context.Background()
+	ctx, cancel := s.cleanupContext()
+	defer cancel()
 	now := s.now()
 	nowUnix := now.Unix()
 
@@ -115,6 +117,54 @@ func (s *Server) runTradeExpiryPass() {
 						s.publishTradeDecided(browse, trade)
 					}
 				}
+			}
+		}
+	}
+
+	// Reconcile the few live trade reservations against the
+	// ledger: a committed row whose projection was missed marks
+	// settling here instead of wedging the session, and a
+	// reservation whose definitive absence is proven releases
+	// its exact round. Reads use the bounded cleanup context.
+	s.tradeMu.Lock()
+	liveBrowses := make([]*tradeBrowse, 0, len(s.tradeBrowses))
+	for _, browse := range s.tradeBrowses {
+		liveBrowses = append(liveBrowses, browse)
+	}
+	s.tradeMu.Unlock()
+	for _, browse := range liveBrowses {
+		browse.mu.Lock()
+		activeID := browse.activeTradeID
+		reservation := cloneReservation(browse.reservation)
+		browse.mu.Unlock()
+		candidate := ""
+		if activeID != nil {
+			candidate = *activeID
+		} else if reservation != nil {
+			candidate = reservation.OperationID
+		}
+		if candidate == "" {
+			continue
+		}
+		trade, loadErr := s.loadTrade(ctx, candidate)
+		if loadErr == nil {
+			s.reconcileTradeProjection(trade)
+			continue
+		}
+		if errors.Is(loadErr, sql.ErrNoRows) && reservation != nil && reservation.OperationID == candidate {
+			// The gate is held throughout this pass, so no create
+			// for this session can commit between this definitive
+			// absence and the release.
+			if releaseErr := s.releaseSessionReservation(*reservation); releaseErr == nil {
+				browse.mu.Lock()
+				if browse.activeTradeID != nil && *browse.activeTradeID == candidate {
+					browse.activeTradeID = nil
+					browse.reservation = nil
+					browse.roundTerminal = false
+					browse.terminalState = ""
+					browse.settleDeadline = time.Time{}
+				}
+				browse.mu.Unlock()
 			}
 		}
 	}

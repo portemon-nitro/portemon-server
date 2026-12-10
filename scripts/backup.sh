@@ -1,21 +1,23 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Backup workflow: one consistent snapshot, uploaded independently to
-# two encrypted restic repositories (OCI Object Storage and Backblaze
-# B2), plus retention maintenance and local status reporting.
+# Backup workflow: one consistent snapshot uploaded to one
+# encrypted restic repository in Backblaze B2, independent of the
+# host, plus retention maintenance and local status reporting.
 #
 # Modes:
-#   run       snapshot once, attempt both destinations, record status
-#   maintain  retention/check per repository under the stable group
-#   status    print per-destination JSON; nonzero when stale or failed
+#   run       snapshot once, upload to B2, record status
+#   maintain  retention/check for the B2 repository
+#   status    print the B2 status record as JSON; nonzero when
+#             stale or failed
 #
-# Non-secret configuration (repository URLs, expected repository IDs,
-# regions, credential file locations) is read from the file named by
-# PORTEMON_BACKUP_CONFIG (default /etc/portemon/backup-config).
-# Credential files hold the key ID, secret key, and repository
-# password separately. Secrets are loaded only inside per-target
-# restic invocations and are never passed to the snapshot subprocess.
+# Non-secret configuration (repository URL, expected repository ID,
+# region, credential file locations) is read from the file named by
+# PORTEMON_BACKUP_CONFIG (default /etc/portemon/backup-config) and
+# parsed strictly: exactly the documented b2_* keys. Credential
+# files hold the key ID, secret key, and repository password
+# separately. Secrets are loaded only inside restic invocations
+# and are never passed to the snapshot subprocess.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -40,16 +42,17 @@ esac
 
 DATA_DIR="${PORTEMON_DATA_DIR:-}"
 [ -n "$DATA_DIR" ] || fail "PORTEMON_DATA_DIR is required"
-CONFIG_FILE="${PORTEMON_BACKUP_CONFIG:-${BACKUP_CONFIG:-${PORTEMON_BACKUP_CONFIG_FILE:-/etc/portemon/backup-config}}}"
+CONFIG_FILE="${PORTEMON_BACKUP_CONFIG:-/etc/portemon/backup-config}"
 STAGING_DIR="$DATA_DIR/backup-staging"
 RUNS_DIR="$STAGING_DIR/runs"
 STATUS_DIR="$STAGING_DIR/status"
 LOCK_FILE="$STAGING_DIR/.backup-workflow.lock"
-SNAPSHOT_USER="${PORTEMON_BACKUP_USER:-${BACKUP_USER:-portemon}}"
+RESTIC_CACHE_DIR="$STAGING_DIR/restic-cache"
+SNAPSHOT_USER="${PORTEMON_BACKUP_USER:-portemon}"
 APP_MODE="${PORTEMON_MODE:-production}"
 RESTIC_BIN="${RESTIC_BIN:-restic}"
 
-SERVER_BIN="${PORTEMON_SERVER_BIN:-${SERVER_BIN:-${PORTEMON_BIN:-}}}"
+SERVER_BIN="${PORTEMON_SERVER_BIN:-}"
 if [ -z "$SERVER_BIN" ]; then
   if [ -x /opt/portemon/current/portemon-server ]; then
     SERVER_BIN=/opt/portemon/current/portemon-server
@@ -64,21 +67,11 @@ now_rfc3339() {
   date -u +%Y-%m-%dT%H:%M:%SZ
 }
 
-run_mount_guard() {
-  if [ -x "$SCRIPT_DIR/require-data-volume.sh" ]; then
-    "$SCRIPT_DIR/require-data-volume.sh"
-  elif [ -x /usr/local/lib/portemon/require-data-volume.sh ]; then
-    /usr/local/lib/portemon/require-data-volume.sh
-  else
-    fail "data volume guard not found"
-  fi
-}
-
 declare -A CFG=()
 
 load_config() {
   [ -f "$CONFIG_FILE" ] || fail "backup config not found: $CONFIG_FILE"
-  local line key value target rest
+  local line key value
   while IFS= read -r line || [ -n "$line" ]; do
     line="${line%$'\r'}"
     case "$line" in
@@ -86,25 +79,27 @@ load_config() {
     esac
     case "$line" in
     *=*) ;;
-    *) continue ;;
+    *) fail "backup config line is not key=value: $line" ;;
     esac
     key="${line%%=*}"
     value="${line#*=}"
-    target="${key%%_*}"
-    rest="${key#*_}"
-    CFG["$target.$rest"]="$value"
+    case "$key" in
+    b2_repository | b2_repository_id | b2_region | b2_key_id_file | b2_secret_key_file | b2_password_file)
+      CFG["${key#b2_}"]="$value"
+      ;;
+    *)
+      fail "backup config has unknown key: $key"
+      ;;
+    esac
   done <"$CONFIG_FILE"
-  local t
-  for t in oci b2; do
-    local suffix
-    for suffix in repository repository_id region key_id_file secret_key_file password_file; do
-      [ -n "${CFG["$t.$suffix"]:-}" ] || fail "backup config is missing $t.$suffix"
-    done
+  local suffix
+  for suffix in repository repository_id region key_id_file secret_key_file password_file; do
+    [ -n "${CFG[$suffix]:-}" ] || fail "backup config is missing b2_$suffix"
   done
 }
 
 cfg_get() {
-  printf '%s' "${CFG["$1.$2"]:-}"
+  printf '%s' "${CFG[$1]:-}"
 }
 
 resolve_cred_file() {
@@ -134,14 +129,14 @@ print("" if value is None else value)
 ' "$file" "$field"
 }
 
-# write_status_record PATH TARGET ATTEMPT SUCCESS CREATED SNAP_ID OUTCOME ERROR_CODE SERVICE_ID
+# write_status_record PATH ATTEMPT SUCCESS CREATED SNAP_ID OUTCOME ERROR_CODE SERVICE_ID
 write_status_record() {
   mkdir -p "$STATUS_DIR"
   python3 -c '
 import json, os, sys
-path, target, attempt, success, created, snap_id, outcome, error_code, service_id = sys.argv[1:10]
+path, attempt, success, created, snap_id, outcome, error_code, service_id = sys.argv[1:9]
 record = {
-    "target": target,
+    "target": "b2",
     "last_attempt_at": attempt or None,
     "last_success_at": success or None,
     "snapshot_created_at": created or None,
@@ -197,32 +192,33 @@ print("" if value is None else value)
 run_restic() {
   local seconds="$1" repo="$2" password_file="$3" key_id="$4" secret_key="$5"
   shift 5
+  mkdir -p "$RESTIC_CACHE_DIR"
   timeout "$seconds" env \
     "RESTIC_REPOSITORY=$repo" \
     "RESTIC_PASSWORD_FILE=$password_file" \
+    "RESTIC_CACHE_DIR=$RESTIC_CACHE_DIR" \
     "AWS_ACCESS_KEY_ID=$key_id" \
     "AWS_SECRET_ACCESS_KEY=$secret_key" \
     "$RESTIC_BIN" -r "$repo" "$@"
 }
 
-# load_target_credentials TARGET; sets KEY_ID SECRET_KEY PASSWORD_FILE, or returns 11.
-load_target_credentials() {
-  local target="$1"
-  PASSWORD_FILE="$(resolve_cred_file "$(cfg_get "$target" password_file)")"
+# Sets KEY_ID SECRET_KEY PASSWORD_FILE, or returns 11.
+load_credentials() {
+  PASSWORD_FILE="$(resolve_cred_file "$(cfg_get password_file)")"
   local key_file secret_file
-  key_file="$(resolve_cred_file "$(cfg_get "$target" key_id_file)")"
-  secret_file="$(resolve_cred_file "$(cfg_get "$target" secret_key_file)")"
+  key_file="$(resolve_cred_file "$(cfg_get key_id_file)")"
+  secret_file="$(resolve_cred_file "$(cfg_get secret_key_file)")"
   KEY_ID="$(cat "$key_file" 2>/dev/null)" || return 11
   SECRET_KEY="$(cat "$secret_file" 2>/dev/null)" || return 11
   [ -f "$PASSWORD_FILE" ] || return 11
   return 0
 }
 
-# verify_repository_identity TARGET REPO; 0 ok, 10 mismatch, 11 check failed.
+# verify_repository_identity REPO; 0 ok, 10 mismatch, 11 check failed.
 verify_repository_identity() {
-  local target="$1" repo="$2"
+  local repo="$1"
   local expected config_out actual
-  expected="$(cfg_get "$target" repository_id)"
+  expected="$(cfg_get repository_id)"
   config_out="$(run_restic 120 "$repo" "$PASSWORD_FILE" "$KEY_ID" "$SECRET_KEY" cat config 2>/dev/null)" || return 11
   actual="$(printf '%s' "$config_out" | python3 -c 'import json, sys; print(json.load(sys.stdin).get("id", ""))' 2>/dev/null)" || return 11
   [ -n "$actual" ] || return 11
@@ -230,14 +226,14 @@ verify_repository_identity() {
   return 0
 }
 
-# upload_target TARGET RUN_DIR HOST; prints the restic snapshot ID.
+# upload_snapshot RUN_DIR HOST; prints the restic snapshot ID.
 # Returns 10 identity mismatch, 11 repository check failed, 12 upload failed.
-upload_target() {
-  local target="$1" run_dir="$2" host="$3"
+upload_snapshot() {
+  local run_dir="$1" host="$2"
   local repo
-  repo="$(cfg_get "$target" repository)"
-  load_target_credentials "$target" || return 11
-  verify_repository_identity "$target" "$repo" || return $?
+  repo="$(cfg_get repository)"
+  load_credentials || return 11
+  verify_repository_identity "$repo" || return $?
   local out_file
   out_file="$(mktemp "$STAGING_DIR/.restic-backup.XXXXXX")" || return 12
   if ! run_restic 600 "$repo" "$PASSWORD_FILE" "$KEY_ID" "$SECRET_KEY" \
@@ -277,8 +273,8 @@ error_code_for() {
 }
 
 prune_local_runs() {
-  # A recorded restore may reference staging under the data directory;
-  # keep everything while an operation is in flight.
+  # A recorded restore may reference staging under the data
+  # directory; keep everything while an operation is in flight.
   [ -e "$DATA_DIR/.restore-in-progress" ] && return 0
   shopt -s nullglob
   local dirs=() entry
@@ -296,14 +292,12 @@ prune_local_runs() {
 }
 
 derive_service_id() {
-  local target service
-  for target in oci b2; do
-    service="$(read_status_field "$STATUS_DIR/$target.json" service_id)"
-    if [ -n "$service" ]; then
-      printf '%s' "$service"
-      return 0
-    fi
-  done
+  local service
+  service="$(read_status_field "$STATUS_DIR/b2.json" service_id)"
+  if [ -n "$service" ]; then
+    printf '%s' "$service"
+    return 0
+  fi
   shopt -s nullglob
   local manifests=("$RUNS_DIR"/*/manifest.json)
   shopt -u nullglob
@@ -318,12 +312,12 @@ derive_service_id() {
   return 1
 }
 
-maintain_target() {
-  local target="$1" host="$2"
+maintain_repository() {
+  local host="$1"
   local repo
-  repo="$(cfg_get "$target" repository)"
-  load_target_credentials "$target" || return 11
-  verify_repository_identity "$target" "$repo" || return $?
+  repo="$(cfg_get repository)"
+  load_credentials || return 11
+  verify_repository_identity "$repo" || return $?
   run_restic 1800 "$repo" "$PASSWORD_FILE" "$KEY_ID" "$SECRET_KEY" \
     forget --host "$host" --tag application --group-by host,tags \
     --keep-hourly 24 --keep-daily 7 --keep-weekly 4 --prune >/dev/null 2>&1 || return 12
@@ -336,44 +330,37 @@ maintain_target() {
 }
 
 print_status() {
-  python3 - "$STATUS_DIR" <<'PY'
-import json, os, sys
+  python3 - "$STATUS_DIR/b2.json" <<'PY'
+import json, sys
 
-status_dir = sys.argv[1]
-
-def load(target):
-    path = os.path.join(status_dir, target + ".json")
-    record = {
-        "target": target,
-        "last_attempt_at": None,
-        "last_success_at": None,
-        "snapshot_created_at": None,
-        "restic_snapshot_id": None,
-        "outcome": "never_run",
-        "error_code": "",
-        "service_id": None,
-    }
-    try:
-        with open(path) as handle:
-            stored = json.load(handle)
-    except (OSError, json.JSONDecodeError):
-        return record
-    if isinstance(stored, dict):
-        for key in record:
-            if key in stored:
-                record[key] = stored[key]
-        record["target"] = target
-    return record
-
-print(json.dumps({"oci": load("oci"), "b2": load("b2")}))
+record = {
+    "target": "b2",
+    "last_attempt_at": None,
+    "last_success_at": None,
+    "snapshot_created_at": None,
+    "restic_snapshot_id": None,
+    "outcome": "never_run",
+    "error_code": "",
+    "service_id": None,
+}
+try:
+    with open(sys.argv[1]) as handle:
+        stored = json.load(handle)
+except (OSError, json.JSONDecodeError):
+    stored = None
+if isinstance(stored, dict):
+    for key in record:
+        if key in stored:
+            record[key] = stored[key]
+    record["target"] = "b2"
+print(json.dumps({"b2": record}))
 PY
 }
 
 status_is_stale() {
-  python3 - "$STATUS_DIR" <<'PY'
-import datetime, json, os, sys
+  python3 - "$STATUS_DIR/b2.json" <<'PY'
+import datetime, json, sys
 
-status_dir = sys.argv[1]
 now = datetime.datetime.now(datetime.timezone.utc)
 threshold = now - datetime.timedelta(hours=3)
 
@@ -385,28 +372,18 @@ def parse(value):
     except ValueError:
         return None
 
-def load(target):
-    path = os.path.join(status_dir, target + ".json")
-    try:
-        with open(path) as handle:
-            obj = json.load(handle)
-    except (OSError, json.JSONDecodeError):
-        return {}
-    return obj if isinstance(obj, dict) else {}
-
-stale = False
-for target in ("oci", "b2"):
-    record = load(target)
-    success = parse(record.get("last_success_at"))
-    if success is None or success < threshold:
-        stale = True
-    if record.get("outcome") != "success":
-        stale = True
+try:
+    with open(sys.argv[1]) as handle:
+        record = json.load(handle)
+except (OSError, json.JSONDecodeError):
+    record = {}
+if not isinstance(record, dict):
+    record = {}
+success = parse(record.get("last_success_at"))
+stale = success is None or success < threshold or record.get("outcome") != "success"
 sys.exit(1 if stale else 0)
 PY
 }
-
-run_mount_guard
 
 case "$MODE" in
 status)
@@ -427,22 +404,17 @@ run)
   operation_id="$(date -u +%Y%m%dT%H%M%SZ)-$$-${RANDOM:-0}"
   run_dir="$RUNS_DIR/$operation_id"
 
-  # Previous per-target success facts, preserved across failures.
-  declare -A PREV_SUCCESS=() PREV_CREATED=() PREV_SNAP=() PREV_SERVICE=()
-  for t in oci b2; do
-    PREV_SUCCESS[$t]="$(read_status_field "$STATUS_DIR/$t.json" last_success_at)"
-    PREV_CREATED[$t]="$(read_status_field "$STATUS_DIR/$t.json" snapshot_created_at)"
-    PREV_SNAP[$t]="$(read_status_field "$STATUS_DIR/$t.json" restic_snapshot_id)"
-    PREV_SERVICE[$t]="$(read_status_field "$STATUS_DIR/$t.json" service_id)"
-  done
+  # Previous success facts, preserved across failures.
+  prev_success="$(read_status_field "$STATUS_DIR/b2.json" last_success_at)"
+  prev_created="$(read_status_field "$STATUS_DIR/b2.json" snapshot_created_at)"
+  prev_snap="$(read_status_field "$STATUS_DIR/b2.json" restic_snapshot_id)"
+  prev_service="$(read_status_field "$STATUS_DIR/b2.json" service_id)"
 
   attempt_at="$(now_rfc3339)"
   if ! snapshot_as_service_user "$run_dir"; then
-    for t in oci b2; do
-      write_status_record "$STATUS_DIR/$t.json" "$t" "$attempt_at" \
-        "${PREV_SUCCESS[$t]}" "${PREV_CREATED[$t]}" "${PREV_SNAP[$t]}" \
-        "error" "snapshot_failed" "${PREV_SERVICE[$t]}"
-    done
+    write_status_record "$STATUS_DIR/b2.json" "$attempt_at" \
+      "$prev_success" "$prev_created" "$prev_snap" \
+      "error" "snapshot_failed" "$prev_service"
     fail "snapshot step failed; no destination was updated as successful"
   fi
 
@@ -450,33 +422,28 @@ run)
   service_id="$(manifest_field "$manifest_path" service_id 2>/dev/null || true)"
   snapshot_created="$(manifest_field "$manifest_path" created_at 2>/dev/null || true)"
   if [ -z "$service_id" ]; then
-    for t in oci b2; do
-      write_status_record "$STATUS_DIR/$t.json" "$t" "$attempt_at" \
-        "${PREV_SUCCESS[$t]}" "${PREV_CREATED[$t]}" "${PREV_SNAP[$t]}" \
-        "error" "snapshot_failed" "${PREV_SERVICE[$t]}"
-    done
+    write_status_record "$STATUS_DIR/b2.json" "$attempt_at" \
+      "$prev_success" "$prev_created" "$prev_snap" \
+      "error" "snapshot_failed" "$prev_service"
     fail "snapshot manifest could not be read"
   fi
   host="portemon-$service_id"
 
-  overall=0
-  for t in oci b2; do
-    target_attempt="$(now_rfc3339)"
-    snap_id="$(upload_target "$t" "$run_dir" "$host")" && rc=0 || rc=$?
-    if [ "$rc" -eq 0 ] && [ -n "$snap_id" ]; then
-      write_status_record "$STATUS_DIR/$t.json" "$t" "$target_attempt" \
-        "$(now_rfc3339)" "$snapshot_created" "$snap_id" \
-        "success" "" "$service_id"
-    else
-      overall=1
-      write_status_record "$STATUS_DIR/$t.json" "$t" "$target_attempt" \
-        "${PREV_SUCCESS[$t]}" "${PREV_CREATED[$t]}" "${PREV_SNAP[$t]}" \
-        "error" "$(error_code_for "$rc")" "$service_id"
-    fi
-  done
+  target_attempt="$(now_rfc3339)"
+  snap_id="$(upload_snapshot "$run_dir" "$host")" && rc=0 || rc=$?
+  if [ "$rc" -eq 0 ] && [ -n "$snap_id" ]; then
+    write_status_record "$STATUS_DIR/b2.json" "$target_attempt" \
+      "$(now_rfc3339)" "$snapshot_created" "$snap_id" \
+      "success" "" "$service_id"
+  else
+    write_status_record "$STATUS_DIR/b2.json" "$target_attempt" \
+      "$prev_success" "$prev_created" "$prev_snap" \
+      "error" "$(error_code_for "$rc")" "$service_id"
+    prune_local_runs
+    exit 1
+  fi
 
   prune_local_runs
-  exit "$overall"
   ;;
 maintain)
   command -v "$RESTIC_BIN" >/dev/null 2>&1 || fail "restic binary not found: $RESTIC_BIN"
@@ -485,10 +452,6 @@ maintain)
   service_id="$(derive_service_id || true)"
   [ -n "$service_id" ] || fail "cannot derive the service identity for the retention group"
   host="portemon-$service_id"
-  overall=0
-  for t in oci b2; do
-    maintain_target "$t" "$host" || overall=1
-  done
-  exit "$overall"
+  maintain_repository "$host"
   ;;
 esac

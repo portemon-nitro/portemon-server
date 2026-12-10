@@ -343,6 +343,14 @@ func (s *Server) revokeDevice(w http.ResponseWriter, r *http.Request, deviceID s
 	var resultErr error
 	s.identityMu.Lock()
 	writeErr := store.Write(r.Context(), s.db, func(tx *sql.Tx) error {
+		// The caller's own credential must still be valid inside
+		// this transaction; a stale principal cannot revoke.
+		if typed, raw := deviceValidityErr(requireDeviceValidTx(r.Context(), tx, p, s.meta.RecoveryEpoch)); raw != nil {
+			return raw
+		} else if typed != nil {
+			resultErr = typed
+			return resultErr
+		}
 		var owner string
 		err := tx.QueryRowContext(r.Context(),
 			"SELECT account_id FROM devices WHERE id = ?", deviceID).Scan(&owner)

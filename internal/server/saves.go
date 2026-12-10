@@ -12,6 +12,7 @@ import (
 	"math"
 	"net/http"
 	"strconv"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -281,7 +282,38 @@ func tradeHistoryConflictError(head tradeHead) *apiError {
 	return errConflict
 }
 
-func checkQuotasTx(ctx context.Context, tx *sql.Tx, accountID string, budget int64) error {
+// physicalReserveBytes is kept free on the data filesystem for
+// WAL growth, small terminal transactions, and recovery work.
+// It is a floor, not a disk-size assumption: logical budgets
+// must still be sized against the measured filesystem.
+const physicalReserveBytes = 32 << 20
+
+func spaceWithinReserve(freeBytes, reserveBytes int64) bool {
+	return freeBytes >= reserveBytes
+}
+
+func (s *Server) checkPhysicalReserve() error {
+	if s == nil || s.cfg.DataDir == "" {
+		return nil
+	}
+	var stat syscall.Statfs_t
+	if err := syscall.Statfs(s.cfg.DataDir, &stat); err != nil {
+		return err
+	}
+	free := int64(stat.Bavail) * int64(stat.Bsize)
+	if !spaceWithinReserve(free, physicalReserveBytes) {
+		return quotaError("storage reserve reached")
+	}
+	return nil
+}
+
+func (s *Server) checkQuotasTx(ctx context.Context, tx *sql.Tx, accountID string, budget int64) error {
+	// Physical admission: never let logical charges consume the
+	// reserve needed for WAL, terminal transactions, and
+	// recovery on a small shared filesystem.
+	if err := s.checkPhysicalReserve(); err != nil {
+		return err
+	}
 	var accountBytes sql.NullInt64
 	if err := tx.QueryRowContext(ctx,
 		"SELECT COALESCE(SUM(length(payload)), 0) FROM save_versions WHERE account_id = ?", accountID).Scan(&accountBytes); err != nil {
@@ -473,7 +505,7 @@ func (s *Server) putSave(w http.ResponseWriter, r *http.Request, saveID string) 
 					return execErr
 				}
 			}
-			return checkQuotasTx(ctx, tx, p.accountID, budget)
+			return s.checkQuotasTx(ctx, tx, p.accountID, budget)
 		}
 		if errors.Is(headErr, sql.ErrNoRows) {
 			if env.baseRevision != 0 {
@@ -740,6 +772,18 @@ func (s *Server) getSave(w http.ResponseWriter, r *http.Request, saveID string) 
 	if !canonicalUUID(saveID) {
 		s.writeError(w, r, invalidRequest("save_id must be a canonical UUID"))
 		return
+	}
+	// Bound concurrent large-response encodes and deliveries:
+	// admission is held from load through the response write.
+	if s.downloadSem != nil {
+		select {
+		case s.downloadSem <- struct{}{}:
+			defer func() { <-s.downloadSem }()
+		default:
+			w.Header().Set("Retry-After", "5")
+			s.writeError(w, r, newAPIError(http.StatusServiceUnavailable, "download_busy", "too many downloads are in flight", true))
+			return
+		}
 	}
 	values := r.URL.Query()
 	_, hasRevision := values["revision"]

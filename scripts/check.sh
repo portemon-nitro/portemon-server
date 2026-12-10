@@ -29,13 +29,10 @@ SHELL_FILES=(
   scripts/check-ops.sh
   scripts/build-release.sh
   scripts/deploy.sh
-  scripts/require-data-volume.sh
-  scripts/initialize-data-volume.sh
   scripts/backup.sh
   scripts/restore.sh
   scripts/hooks/pre-commit
   deploy/remote-deploy.sh
-  tests/ops/volume_test.sh
   tests/ops/deploy_test.sh
   tests/ops/backup_test.sh
 )
@@ -46,6 +43,18 @@ go mod verify
 
 step "go vet"
 go vet ./...
+
+step "gofmt/gofumpt check (non-mutating)"
+go_fmt_diff="$(go tool gofumpt -l cmd internal)"
+if [ -n "$go_fmt_diff" ]; then
+  printf '%s\n' "$go_fmt_diff"
+  fail "Go sources are not gofumpt-formatted (run mise run fmt)"
+fi
+goimports_diff="$(go tool goimports -local github.com/portemon-nitro/portemon-server -l cmd internal)"
+if [ -n "$goimports_diff" ]; then
+  printf '%s\n' "$goimports_diff"
+  fail "Go sources are not goimports-formatted (run mise run fmt)"
+fi
 
 step "staticcheck"
 go tool staticcheck ./...
@@ -92,11 +101,11 @@ go test -run='^$' -fuzz='^FuzzTradeOfferEnvelope$' -fuzztime=10s ./internal/serv
 go test -run='^$' -fuzz='^FuzzTradePartyEnvelope$' -fuzztime=10s ./internal/server/
 go test -run='^$' -fuzz='^FuzzTradeManifest$' -fuzztime=10s ./internal/server/
 
-step "infrastructure checks (terraform, tflint, mock plan, caddy)"
-require_tools terraform tflint caddy
+step "infrastructure checks (terraform, tflint, mock plan)"
+require_tools terraform tflint
 "$SCRIPT_DIR/check-infra.sh"
 
-step "operational checks (mount guard, deploy failure paths)"
+step "operational checks (deploy and backup behavior)"
 "$SCRIPT_DIR/check-ops.sh"
 
 printf '\nall checks passed\n'

@@ -238,7 +238,7 @@ func (s *Server) approvePairing(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	failureKeys := []string{"approve:device:" + p.deviceID, "approve:ip:" + clientKey(r)}
-	if allowed, retry := s.limiter.approveAllowed(failureKeys); !allowed {
+	if allowed, retry := s.limiter.reserveApproveAttempt(failureKeys); !allowed {
 		s.writeRateLimited(w, r, retry)
 		return
 	}
@@ -247,6 +247,15 @@ func (s *Server) approvePairing(w http.ResponseWriter, r *http.Request) {
 	var pairingID, deviceName string
 	var resultErr error
 	writeErr := store.Write(r.Context(), s.db, func(tx *sql.Tx) error {
+		// A credential revoked or recovered after request-start
+		// authentication cannot approve: validity is rechecked
+		// inside this transaction, before any state changes.
+		if typed, raw := deviceValidityErr(requireDeviceValidTx(r.Context(), tx, p, s.meta.RecoveryEpoch)); raw != nil {
+			return raw
+		} else if typed != nil {
+			resultErr = typed
+			return resultErr
+		}
 		var state string
 		var expiresAt int64
 		var issuedEpoch string
@@ -283,7 +292,6 @@ func (s *Server) approvePairing(w http.ResponseWriter, r *http.Request) {
 	})
 	if writeErr != nil {
 		if resultErr != nil {
-			s.limiter.recordApproveFailure(failureKeys)
 			s.writeError(w, r, resultErr)
 		} else {
 			s.log.Error("approve pairing failed", slog.String("request_id", requestIDFrom(r)), slog.String("error", writeErr.Error()))

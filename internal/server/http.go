@@ -221,6 +221,12 @@ func (r *responseRecorder) Write(p []byte) (int, error) {
 	return r.ResponseWriter.Write(p)
 }
 
+// Unwrap exposes the underlying writer so http.ResponseController
+// deadlines reach the real connection through this recorder.
+func (r *responseRecorder) Unwrap() http.ResponseWriter {
+	return r.ResponseWriter
+}
+
 // logPath keeps friend codes and playthrough IDs out of request logs.
 func logPath(path string) string {
 	if strings.HasPrefix(path, "/v1/friends/") {

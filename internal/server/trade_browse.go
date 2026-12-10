@@ -2,7 +2,6 @@ package server
 
 import (
 	"bytes"
-	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
@@ -75,24 +74,70 @@ type tradeCursorState struct {
 	partyRevision int64
 }
 
+type partyReceiptRecord struct {
+	hash   [32]byte
+	status int
+	body   []byte
+}
+
 // tradeBrowse is the private per-session browse record. member
 // bindings are the exact frozen seat bindings captured at first
 // use; all exported views are detached copies.
 type tradeBrowse struct {
-	mu             sync.Mutex
-	sessionID      string
-	contract       sessionContract
-	members        [2]seatBinding
-	binding        sessionBinding
-	submitted      [2]*partySnapshot
-	staged         [2]*partySnapshot
-	nextRevision   [2]int64
-	cursors        [2]*tradeCursorState
-	activeTradeID  *string
-	reservation    *sessionReservation
-	roundTerminal  bool
-	terminalState  string
-	settleDeadline time.Time
+	mu                sync.Mutex
+	sessionID         string
+	contract          sessionContract
+	members           [2]seatBinding
+	binding           sessionBinding
+	submitted         [2]*partySnapshot
+	staged            [2]*partySnapshot
+	nextRevision      [2]int64
+	cursors           [2]*tradeCursorState
+	activeTradeID     *string
+	reservation       *sessionReservation
+	roundTerminal     bool
+	terminalState     string
+	settleDeadline    time.Time
+	partyReceipts     map[string]partyReceiptRecord
+	partyReceiptOrder []string
+}
+
+const maxPartyReceipts = 64
+
+// lookupPartyReceipt returns the stored ack for an exact party
+// retry, a conflict for the same key with different bytes, or
+// neither. The caller must not hold b.mu.
+func (b *tradeBrowse) lookupPartyReceipt(key string, hash [32]byte) ([]byte, int, *apiError) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.partyReceipts == nil {
+		return nil, 0, nil
+	}
+	rec, ok := b.partyReceipts[key]
+	if !ok {
+		return nil, 0, nil
+	}
+	if rec.hash != hash {
+		return nil, 0, conflictError("idempotency_conflict", "idempotency key was used with different request bytes")
+	}
+	return append([]byte(nil), rec.body...), rec.status, nil
+}
+
+func (b *tradeBrowse) storePartyReceipt(key string, hash [32]byte, status int, body []byte) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.partyReceipts == nil {
+		b.partyReceipts = map[string]partyReceiptRecord{}
+	}
+	if _, exists := b.partyReceipts[key]; !exists {
+		for len(b.partyReceipts) >= maxPartyReceipts && len(b.partyReceiptOrder) > 0 {
+			oldest := b.partyReceiptOrder[0]
+			b.partyReceiptOrder = b.partyReceiptOrder[1:]
+			delete(b.partyReceipts, oldest)
+		}
+		b.partyReceiptOrder = append(b.partyReceiptOrder, key)
+	}
+	b.partyReceipts[key] = partyReceiptRecord{hash: hash, status: status, body: append([]byte(nil), body...)}
 }
 
 func (b *tradeBrowse) phaseLocked() string {
@@ -535,17 +580,24 @@ type tradePartyAckWire struct {
 }
 
 func (s *Server) putTradeParty(w http.ResponseWriter, r *http.Request, sessionID string) {
+	// Authenticate before acquiring a shared upload slot or
+	// reading the body: unauthenticated slow senders must not
+	// occupy admission. Identity is revalidated under the gate
+	// before any mutation below.
+	if _, ok := s.requireAuth(w, r); !ok {
+		return
+	}
+	key := r.Header.Get("Idempotency-Key")
+	if !canonicalUUID(key) {
+		s.writeError(w, r, invalidRequest("Idempotency-Key must be a canonical UUID"))
+		return
+	}
 	select {
 	case s.uploadSem <- struct{}{}:
 		defer func() { <-s.uploadSem }()
 	default:
 		w.Header().Set("Retry-After", "5")
 		s.writeError(w, r, newAPIError(http.StatusServiceUnavailable, "upload_busy", "too many uploads are in flight", true))
-		return
-	}
-	key := r.Header.Get("Idempotency-Key")
-	if !canonicalUUID(key) {
-		s.writeError(w, r, invalidRequest("Idempotency-Key must be a canonical UUID"))
 		return
 	}
 	rawBody, err := readRawBody(w, r, maxPartyBodyLimit)
@@ -564,6 +616,9 @@ func (s *Server) putTradeParty(w http.ResponseWriter, r *http.Request, sessionID
 		return
 	}
 	s.identityMu.Lock()
+	partyHash := sha256.Sum256(rawBody)
+	var partyBrowse *tradeBrowse
+	var partyKey string
 	out := func() onlineOutcome {
 		p, gateErr, retry := s.gateCheck(r, true)
 		if gateErr != nil {
@@ -577,6 +632,17 @@ func (s *Server) putTradeParty(w http.ResponseWriter, r *http.Request, sessionID
 		browse, createErr := s.getOrCreateBrowse(sessionID, binding)
 		if createErr != nil {
 			return onlineOutcome{err: createErr}
+		}
+		partyBrowse = browse
+		partyKey = p.accountID + "|" + p.deviceID + "|" + strconv.Itoa(seat) + "|" + key
+		// Exact party retries replay their stored ack across
+		// phase changes (including the settlement barrier) with
+		// no re-execution; the same key with different bytes
+		// conflicts.
+		if replayBody, replayStatus, conflict := browse.lookupPartyReceipt(partyKey, partyHash); conflict != nil {
+			return onlineOutcome{err: conflict}
+		} else if replayBody != nil {
+			return onlineOutcome{status: replayStatus, body: replayBody}
 		}
 		candidate := &partySnapshot{
 			schema:       parsed.schema,
@@ -720,6 +786,9 @@ func (s *Server) putTradeParty(w http.ResponseWriter, r *http.Request, sessionID
 		}
 		return onlineOutcome{status: http.StatusOK, body: body}
 	}()
+	if out.err == nil && out.status == http.StatusOK && partyBrowse != nil && partyKey != "" {
+		partyBrowse.storePartyReceipt(partyKey, partyHash, out.status, out.body)
+	}
 	s.identityMu.Unlock()
 	s.finishOnline(w, r, out)
 }
@@ -938,7 +1007,9 @@ func (s *Server) closeTradeSession(work closeWork) bool {
 		browse.mu.Unlock()
 	}
 	for _, tradeID := range candidates {
-		trade, err := s.loadTrade(context.Background(), tradeID)
+		ctx, cancel := s.cleanupContext()
+		trade, err := s.loadTrade(ctx, tradeID)
+		cancel()
 		if err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				continue
@@ -968,8 +1039,10 @@ func (s *Server) closeTradeSession(work closeWork) bool {
 }
 
 func (s *Server) abortTradeForClose(tradeID string) error {
+	ctx, cancel := s.cleanupContext()
+	defer cancel()
 	now := s.now().Unix()
-	return store.Write(context.Background(), s.db, func(tx *sql.Tx) error {
-		return abortTradeTx(context.Background(), tx, tradeID, "session_closed", now)
+	return store.Write(ctx, s.db, func(tx *sql.Tx) error {
+		return abortTradeTx(ctx, tx, tradeID, "session_closed", now)
 	})
 }

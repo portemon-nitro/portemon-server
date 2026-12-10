@@ -439,34 +439,43 @@ func TestOnlineEventsQueueResponseByteCap(t *testing.T) {
 		t.Fatal(err)
 	}
 	headBefore := ownLastEventSeq(t, h, alice)
-	// Fat events near the per-event bound fill bytes quickly.
-	fat := []byte(`{"blob":"` + strings.Repeat("y", 32<<10) + `"}`)
-	for i := 0; i < 12; i++ {
+	// Fat events near the per-event bound fill the queue byte
+	// budget (sized against the live constants) without evicting
+	// the cursor, and the poll page cap splits delivery.
+	fat := []byte(`{"blob":"` + strings.Repeat("y", 16<<10) + `"}`)
+	const fatCount = 6
+	for i := 0; i < fatCount; i++ {
 		if err := h.srv.publishSessionEvent(binding, &reservation, "synthetic_tick", fat); err != nil {
 			t.Fatalf("publish fat event %d: %v", i, err)
 		}
 	}
 	status, _, data := onlineDo(t, h, http.MethodGet, pollEventsPath(alice.presenceID, headBefore, 0), nil, readHeaders(alice.acct.DeviceToken))
 	expectStatus(t, "poll fat queue", status, http.StatusOK, data)
-	if len(data) > (256<<10)+4096 {
-		t.Fatalf("poll response = %d bytes, want within the 256 KiB cap envelope", len(data))
+	if len(data) > maxPollPageBytes+4096 {
+		t.Fatalf("poll response = %d bytes, want within the page cap envelope", len(data))
 	}
 	var resp onlineEventsResponse
 	decodeInto(t, data, &resp)
-	if len(resp.Events) == 0 {
-		t.Fatal("fat queue poll returned no events")
-	}
-	if len(resp.Events) >= 12 {
-		// Stopping short of the full queue is the cap working;
-		// returning everything within the byte cap is also fine
-		// only when the encoded page truly fits, checked above.
-		if len(data) > 256<<10 {
-			t.Fatalf("full fat queue returned in %d bytes over the cap", len(data))
+	fatSeen := 0
+	for _, ev := range resp.Events {
+		if ev.Type == "synthetic_tick" {
+			fatSeen++
 		}
+	}
+	if fatSeen == 0 || fatSeen >= fatCount {
+		t.Fatalf("first fat page carried %d of %d fat events, want a proper subset", fatSeen, fatCount)
 	}
 	// The remainder is reachable from the next cursor.
 	rest := pollEventsOnce(t, h, alice, resp.NextAfter, 0)
-	_ = rest
+	restFat := 0
+	for _, ev := range rest.Events {
+		if ev.Type == "synthetic_tick" {
+			restFat++
+		}
+	}
+	if fatSeen+restFat != fatCount {
+		t.Fatalf("fat events across pages = %d+%d, want %d", fatSeen, restFat, fatCount)
+	}
 }
 
 func TestOnlineReceiptReplayAndCapacity(t *testing.T) {
@@ -542,15 +551,14 @@ func TestOnlinePresenceJoinReplayAfterLeaveDoesNotResurrect(t *testing.T) {
 	h := startSvc(t, t.TempDir(), nil)
 	alice := newOnlinePlayer(t, h, "Alice", "alice-phone", "Ally")
 	key := randomKey(t)
-	status, data, joined := joinPresenceRaw(t, h, alice, alice.acct.DeviceToken,
-		"union_room", alice.playthrough, "0", key, defaultBattleAdvertisement())
+	joinBytes := joinBody("union_room", alice.playthrough, "0", alice.trainer, defaultBattleAdvertisement())
+	status, data, joined := joinPresenceExact(t, h, alice.acct.DeviceToken, joinBytes, key)
 	expectStatus(t, "join before leave replay check", status, http.StatusCreated, data)
 	alice.presenceID = joined.PresenceID
 	status, data = leavePresence(t, h, alice, alice.presenceID)
 	expectStatus(t, "leave before replay check", status, http.StatusNoContent, data)
 
-	status, data, _ = joinPresenceRaw(t, h, alice, alice.acct.DeviceToken,
-		"union_room", alice.playthrough, "0", key, defaultBattleAdvertisement())
+	status, data, _ = joinPresenceExact(t, h, alice.acct.DeviceToken, joinBytes, key)
 	if status == http.StatusCreated {
 		t.Fatalf("replayed join resurrected a left presence: %s", data)
 	}

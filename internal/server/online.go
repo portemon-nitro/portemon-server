@@ -21,13 +21,13 @@ import (
 // sessions live only in memory; durable account, friend, save, and
 // trade state stays in SQLite under its existing owners.
 const (
-	maxLivePresences    = 256
-	maxGroups           = 128
-	maxSessions         = 128
-	maxPendingRequests  = 512
-	maxClosedPresences  = 256
-	maxClosedSessions   = 128
-	maxReceipts         = 8192
+	maxLivePresences    = 128
+	maxGroups           = 64
+	maxSessions         = 64
+	maxPendingRequests  = 256
+	maxClosedPresences  = 128
+	maxClosedSessions   = 64
+	maxReceipts         = 4096
 	maxReceiptBytes     = 8 << 20
 	maxReceiptsPerAcct  = 128
 	maxReceiptBodyBytes = 64 << 10
@@ -39,10 +39,10 @@ const (
 	groupLifetime      = 10 * time.Minute
 	sessionIdleTimeout = 10 * time.Minute
 
-	maxQueuedEvents  = 512
-	maxQueuedBytes   = 512 << 10
+	maxQueuedEvents  = 256
+	maxQueuedBytes   = 128 << 10
 	maxEventBytes    = 64 << 10
-	maxPollPageBytes = 256 << 10
+	maxPollPageBytes = 64 << 10
 	maxPendingPerDst = 8
 	maxPendingPerGrp = 8
 )
@@ -175,9 +175,10 @@ type onlineManager struct {
 
 	consumedGroups map[string]consumedGroup
 
-	receipts      map[receiptKey]*storedReceipt
-	receiptBytes  int
-	receiptCounts map[string]int
+	receipts        map[receiptKey]*storedReceipt
+	receiptBytes    int
+	receiptReserved int
+	receiptCounts   map[string]int
 
 	pollByDevice map[string]uint64
 	pollCounter  uint64
@@ -346,9 +347,14 @@ func (s *Server) gateCheckClass(r *http.Request, needEpoch, battle bool) (princi
 		epochErr.Details["recovery_epoch"] = s.meta.RecoveryEpoch
 		return principal{}, epochErr, 0
 	}
-	allowed, retry := s.normalAllowedErr(p)
+	// Exactly one bucket is consumed: battle commands never touch
+	// the ordinary command allowance, and vice versa.
+	var allowed bool
+	var retry int
 	if battle {
 		allowed, retry = s.battleAllowedErr(p)
+	} else {
+		allowed, retry = s.normalAllowedErr(p)
 	}
 	if !allowed {
 		return principal{}, rateLimitedError(), retry
@@ -404,6 +410,9 @@ func (m *onlineManager) appendEventLocked(p *presence, typ string, payload []byt
 	for len(p.events) > maxQueuedEvents || p.bytes > maxQueuedBytes {
 		oldest := p.events[0]
 		p.bytes -= len(oldest.payload) + len(oldest.typ) + 32
+		// Clear the evicted slot so its payload is not retained
+		// by the backing array after reslicing.
+		p.events[0] = storedEvent{}
 		p.events = p.events[1:]
 		if len(p.events) == 0 {
 			break
@@ -946,6 +955,14 @@ func (s *Server) publishSessionEvent(binding sessionBinding, reservation *sessio
 	if sess == nil || sess.state == "closed" {
 		return fail(notFoundError())
 	}
+	// Battle publications require an active session: expiry that
+	// sweeps this session closing at the publication boundary
+	// wins before any competing event is appended. (Trade
+	// publications are exempt: their durable row already won at
+	// SQL, so the event can only restate the recorded outcome.)
+	if sess.contract.Kind == "battle" && sess.state != "active" {
+		return fail(conflictError("session_busy", "session is closing"))
+	}
 	if !contractsEqual(binding.Contract, sess.contract) || !sameSeatIdentities(binding.Members, sess.bindings) ||
 		binding.CallerSeat < 0 || binding.CallerSeat >= len(sess.bindings) {
 		return fail(conflictError("contract_conflict", "session binding does not match the frozen session"))
@@ -1133,6 +1150,7 @@ func (s *Server) onlineMaintenanceLoop() {
 			s.dispatchCloseWorks(works)
 			s.runBattleMaintenance()
 			s.runTradeExpiryPass()
+			s.runDurableCleanup()
 			s.identityMu.Unlock()
 		}
 	}
