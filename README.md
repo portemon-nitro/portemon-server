@@ -17,6 +17,14 @@ mise run serve       # serve it on 127.0.0.1:8080
 curl http://127.0.0.1:8080/v1/info
 ```
 
+## Deployment
+
+The OCI host stack, verified release builds, and the manual deploy
+path are documented in [docs/deployment.md](docs/deployment.md).
+The code and its credential-free checks (`mise run check-infra`,
+`mise run check-ops`, `mise run release`) are ready; the live
+deployment itself is pending the recovered cloud account and a
+selected domain, as recorded in that runbook's checklist.
 
 ## License
 

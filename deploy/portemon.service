@@ -1,0 +1,27 @@
+[Unit]
+Description=Portémon coordination server
+After=network-online.target
+Wants=network-online.target
+RequiresMountsFor=/var/lib/portemon
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+User=portemon
+Group=portemon
+EnvironmentFile=/etc/portemon/server.env
+ExecStartPre=/usr/local/lib/portemon/require-data-volume.sh
+ExecStart=/opt/portemon/current/portemon-server serve
+Restart=on-failure
+RestartSec=2s
+TimeoutStopSec=30s
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+ReadWritePaths=/var/lib/portemon
+
+[Install]
+WantedBy=multi-user.target

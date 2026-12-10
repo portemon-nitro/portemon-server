@@ -25,7 +25,16 @@ SHELL_FILES=(
   scripts/bootstrap.sh
   scripts/check.sh
   scripts/lib.sh
+  scripts/check-infra.sh
+  scripts/check-ops.sh
+  scripts/build-release.sh
+  scripts/deploy.sh
+  scripts/require-data-volume.sh
+  scripts/initialize-data-volume.sh
   scripts/hooks/pre-commit
+  deploy/remote-deploy.sh
+  tests/ops/volume_test.sh
+  tests/ops/deploy_test.sh
 )
 
 step "module tidiness and verification"
@@ -75,5 +84,12 @@ go tool govulncheck ./...
 
 step "bounded fuzzing"
 go test -run='^$' -fuzz='^FuzzDecodeEnvelope$' -fuzztime=10s ./internal/server/
+
+step "infrastructure checks (terraform, tflint, mock plan, caddy)"
+require_tools terraform tflint caddy
+"$SCRIPT_DIR/check-infra.sh"
+
+step "operational checks (mount guard, deploy failure paths)"
+"$SCRIPT_DIR/check-ops.sh"
 
 printf '\nall checks passed\n'

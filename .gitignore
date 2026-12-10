@@ -53,6 +53,15 @@ dist/
 *.tfplan
 crash.log
 crash.*.log
+# Local backend configuration and deployment runtime output
+# (examples and committed lockfiles stay tracked)
+*.tfbackend
+*.tfvars.json
+!*.tfvars.example
+!*.tfbackend.example
+!*.tfvars.json.example
+!**/.terraform.lock.hcl
+runtime-config.json
 
 # Agent scratch
 .agents/tmp/
