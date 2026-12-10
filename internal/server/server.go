@@ -43,6 +43,10 @@ type Server struct {
 	limiter    *rateLimiter
 	uploadSem  chan struct{}
 
+	now     func() time.Time
+	online  *onlineManager
+	rootCtx context.Context
+
 	cancel     context.CancelFunc
 	shutdownMu sync.Mutex
 	serving    bool
@@ -94,7 +98,10 @@ func New(cfg config.Config, db *sql.DB, log *slog.Logger, build BuildInfo) (*Ser
 		extraRoutes: map[string]http.HandlerFunc{},
 		serveDone:   make(chan struct{}),
 		cancel:      rootCancel,
+		rootCtx:     rootCtx,
+		now:         time.Now,
 	}
+	s.online = newOnlineManager(s)
 	s.httpSrv = &http.Server{
 		Handler:           http.HandlerFunc(s.dispatch),
 		ReadHeaderTimeout: 5 * time.Second,
@@ -104,6 +111,7 @@ func New(cfg config.Config, db *sql.DB, log *slog.Logger, build BuildInfo) (*Ser
 			return rootCtx
 		},
 	}
+	go s.onlineMaintenanceLoop()
 	return s, nil
 }
 
@@ -173,6 +181,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	if cancel != nil {
 		cancel()
 	}
+	s.closeOnlineSessionsOnShutdown()
 	err := s.httpSrv.Shutdown(ctx)
 	if err != nil {
 		if closeErr := s.httpSrv.Close(); closeErr != nil {
@@ -181,4 +190,26 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		return fmt.Errorf("server: shutdown: %w", err)
 	}
 	return nil
+}
+
+// closeOnlineSessionsOnShutdown marks every active session closing
+// for server shutdown and finalizes those proven to hold no
+// operation reservation. Polls are already canceled through the
+// root context.
+func (s *Server) closeOnlineSessionsOnShutdown() {
+	if s.online == nil {
+		return
+	}
+	s.identityMu.Lock()
+	defer s.identityMu.Unlock()
+	m := s.online
+	m.mu.Lock()
+	var works []closeWork
+	for _, sess := range m.sessions {
+		if sess.state == "active" {
+			works = append(works, m.closeSessionLocked(sess, "server_shutdown"))
+		}
+	}
+	m.mu.Unlock()
+	s.dispatchCloseWorks(works)
 }

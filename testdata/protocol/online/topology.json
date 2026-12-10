@@ -1,0 +1,32 @@
+{
+  "single": [
+    {"seat": 0, "side": 0, "battlers": [0]},
+    {"seat": 1, "side": 1, "battlers": [1]}
+  ],
+  "double": [
+    {"seat": 0, "side": 0, "battlers": [0, 2]},
+    {"seat": 1, "side": 1, "battlers": [1, 3]}
+  ],
+  "mix": [
+    {"seat": 0, "side": 0, "battlers": [0]},
+    {"seat": 1, "side": 1, "battlers": [1]}
+  ],
+  "flat_single": [
+    {"seat": 0, "side": 0, "battlers": [0]},
+    {"seat": 1, "side": 1, "battlers": [1]}
+  ],
+  "flat_double": [
+    {"seat": 0, "side": 0, "battlers": [0, 2]},
+    {"seat": 1, "side": 1, "battlers": [1, 3]}
+  ],
+  "multi": [
+    {"seat": 0, "side": 0, "battlers": [0]},
+    {"seat": 1, "side": 1, "battlers": [1]},
+    {"seat": 2, "side": 0, "battlers": [2]},
+    {"seat": 3, "side": 1, "battlers": [3]}
+  ],
+  "trade": [
+    {"seat": 0, "side": null, "battlers": []},
+    {"seat": 1, "side": null, "battlers": []}
+  ]
+}

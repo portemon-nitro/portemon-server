@@ -231,6 +231,11 @@ func (s *Server) recoverAccount(w http.ResponseWriter, r *http.Request) {
 			deviceID, *req.AccountID, *req.DeviceName, deviceHash, s.meta.RecoveryEpoch, now)
 		return execErr
 	})
+	// Recovery revokes every old device in this transaction;
+	// close any presence bound to them under the same gate.
+	if writeErr == nil {
+		s.dispatchCloseWorks(s.invalidateAccountLocked(*req.AccountID, ""))
+	}
 	s.identityMu.Unlock()
 	if writeErr != nil {
 		if resultErr != nil {
@@ -357,6 +362,11 @@ func (s *Server) revokeDevice(w http.ResponseWriter, r *http.Request, deviceID s
 			"UPDATE devices SET revoked_at = COALESCE(revoked_at, ?) WHERE id = ?", now, deviceID)
 		return execErr
 	})
+	// A revoked device's live presence closes under the same gate
+	// as the durable revocation.
+	if writeErr == nil {
+		s.dispatchCloseWorks(s.invalidateAccountLocked(p.accountID, deviceID))
+	}
 	s.identityMu.Unlock()
 	if writeErr != nil {
 		if resultErr != nil {

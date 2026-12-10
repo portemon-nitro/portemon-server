@@ -1,0 +1,48 @@
+{
+  "pair": [
+    {
+      "engine": {"id": "synthetic-engine", "version": "1"},
+      "capabilities": {"hardcore": "required", "voice": "supported"},
+      "accepted_rulesets": ["gen4-wifi-double-free", "mutual-x"]
+    },
+    {
+      "engine": {"id": "synthetic-engine", "version": "1"},
+      "capabilities": {"hardcore": "active", "voice": "active"},
+      "accepted_rulesets": ["mutual-x", "gen4-wifi-double-free"]
+    }
+  ],
+  "four": [
+    {
+      "engine": {"id": "synthetic-engine", "version": "1"},
+      "capabilities": {"hardcore": "required", "voice": "supported"},
+      "accepted_rulesets": ["gen4-wifi-double-free", "mutual-x"]
+    },
+    {
+      "engine": {"id": "synthetic-engine", "version": "1"},
+      "capabilities": {"hardcore": "active", "voice": "active"},
+      "accepted_rulesets": ["mutual-x", "gen4-wifi-double-free"]
+    },
+    {
+      "engine": {"id": "synthetic-engine", "version": "1"},
+      "capabilities": {"hardcore": "supported", "voice": "supported"},
+      "accepted_rulesets": ["gen4-wifi-double-free"]
+    },
+    {
+      "engine": {"id": "synthetic-engine", "version": "1"},
+      "capabilities": {"hardcore": "active"},
+      "accepted_rulesets": ["gen4-wifi-double-free", "extra-x"]
+    }
+  ],
+  "trade_pair": [
+    {
+      "engine": null,
+      "capabilities": {"hardcore": "required"},
+      "accepted_rulesets": ["gen4-trade-v1"]
+    },
+    {
+      "engine": {"id": "other-engine", "version": "9"},
+      "capabilities": {"hardcore": "active"},
+      "accepted_rulesets": ["gen4-trade-v1", "mutual-x"]
+    }
+  ]
+}

@@ -47,6 +47,7 @@ type infoResponse struct {
 	RecoveryEpoch   string    `json:"recovery_epoch"`
 	BootID          string    `json:"boot_id"`
 	Build           buildBody `json:"build"`
+	Features        []string  `json:"features"`
 }
 
 // dispatch is the single request boundary: request ID, deadline,
@@ -121,6 +122,7 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request) {
 				Commit:    s.build.Commit,
 				SourceURL: s.build.SourceURL,
 			},
+			Features: []string{"presence", "facilities", "recruitment", "negotiation", "events"},
 		})
 	default:
 		s.writeError(rec, r, notFoundError())
@@ -343,6 +345,155 @@ func (s *Server) routeFeature(w http.ResponseWriter, r *http.Request) bool {
 			return true
 		}
 		s.listVersions(w, r, rest[1])
+		return true
+	case len(rest) == 1 && rest[0] == "presences":
+		if r.Method != http.MethodPost {
+			s.methodNotAllowed(w, r, http.MethodPost)
+			return true
+		}
+		s.createPresence(w, r)
+		return true
+	case len(rest) == 1 && rest[0] == "presence":
+		if r.Method != http.MethodGet {
+			s.methodNotAllowed(w, r, http.MethodGet)
+			return true
+		}
+		s.getOwnPresence(w, r)
+		return true
+	case len(rest) == 2 && rest[0] == "presences":
+		switch r.Method {
+		case http.MethodGet:
+			s.getPresenceSnapshot(w, r, rest[1])
+		case http.MethodDelete:
+			s.deletePresence(w, r, rest[1])
+		default:
+			s.methodNotAllowed(w, r, "GET, DELETE")
+		}
+		return true
+	case len(rest) == 3 && rest[0] == "presences" && rest[2] == "advertisement":
+		if r.Method != http.MethodPut {
+			s.methodNotAllowed(w, r, http.MethodPut)
+			return true
+		}
+		s.putAdvertisement(w, r, rest[1])
+		return true
+	case len(rest) == 3 && rest[0] == "presences" && rest[2] == "participants":
+		if r.Method != http.MethodGet {
+			s.methodNotAllowed(w, r, http.MethodGet)
+			return true
+		}
+		s.listParticipants(w, r, rest[1])
+		return true
+	case len(rest) == 3 && rest[0] == "presences" && rest[2] == "friends":
+		if r.Method != http.MethodGet {
+			s.methodNotAllowed(w, r, http.MethodGet)
+			return true
+		}
+		s.listOnlineFriends(w, r, rest[1])
+		return true
+	case len(rest) == 3 && rest[0] == "presences" && rest[2] == "friend-code-shares":
+		if r.Method != http.MethodPost {
+			s.methodNotAllowed(w, r, http.MethodPost)
+			return true
+		}
+		s.shareFriendCode(w, r, rest[1])
+		return true
+	case len(rest) == 3 && rest[0] == "presences" && rest[2] == "groups":
+		switch r.Method {
+		case http.MethodPost:
+			s.createGroup(w, r, rest[1])
+		case http.MethodGet:
+			s.listFacilityGroups(w, r, rest[1])
+		default:
+			s.methodNotAllowed(w, r, "POST, GET")
+		}
+		return true
+	case len(rest) == 3 && rest[0] == "presences" && rest[2] == "requests":
+		if r.Method != http.MethodGet {
+			s.methodNotAllowed(w, r, http.MethodGet)
+			return true
+		}
+		s.listRequests(w, r, rest[1])
+		return true
+	case len(rest) == 3 && rest[0] == "presences" && rest[2] == "events":
+		if r.Method != http.MethodGet {
+			s.methodNotAllowed(w, r, http.MethodGet)
+			return true
+		}
+		s.pollEvents(w, r, rest[1])
+		return true
+	case len(rest) == 2 && rest[0] == "groups":
+		if r.Method != http.MethodGet {
+			s.methodNotAllowed(w, r, http.MethodGet)
+			return true
+		}
+		s.getGroup(w, r, rest[1])
+		return true
+	case len(rest) == 4 && rest[0] == "groups" && rest[2] == "members":
+		if r.Method != http.MethodDelete {
+			s.methodNotAllowed(w, r, http.MethodDelete)
+			return true
+		}
+		s.deleteGroupMember(w, r, rest[1], rest[3])
+		return true
+	case len(rest) == 3 && rest[0] == "groups" && rest[2] == "invitations":
+		if r.Method != http.MethodPost {
+			s.methodNotAllowed(w, r, http.MethodPost)
+			return true
+		}
+		s.createInvitation(w, r, rest[1])
+		return true
+	case len(rest) == 3 && rest[0] == "groups" && rest[2] == "applications":
+		if r.Method != http.MethodPost {
+			s.methodNotAllowed(w, r, http.MethodPost)
+			return true
+		}
+		s.createApplication(w, r, rest[1])
+		return true
+	case len(rest) == 3 && rest[0] == "groups" && rest[2] == "renegotiate":
+		if r.Method != http.MethodPost {
+			s.methodNotAllowed(w, r, http.MethodPost)
+			return true
+		}
+		s.renegotiateGroup(w, r, rest[1])
+		return true
+	case len(rest) == 3 && rest[0] == "groups" && rest[2] == "ack":
+		if r.Method != http.MethodPost {
+			s.methodNotAllowed(w, r, http.MethodPost)
+			return true
+		}
+		s.ackGroup(w, r, rest[1])
+		return true
+	case len(rest) == 3 && rest[0] == "groups" && rest[2] == "start":
+		if r.Method != http.MethodPost {
+			s.methodNotAllowed(w, r, http.MethodPost)
+			return true
+		}
+		s.startGroup(w, r, rest[1])
+		return true
+	case len(rest) == 3 && rest[0] == "requests" && rest[2] == "reply":
+		if r.Method != http.MethodPost {
+			s.methodNotAllowed(w, r, http.MethodPost)
+			return true
+		}
+		s.replyRequest(w, r, rest[1])
+		return true
+	case len(rest) == 2 && rest[0] == "requests":
+		if r.Method != http.MethodDelete {
+			s.methodNotAllowed(w, r, http.MethodDelete)
+			return true
+		}
+		s.deleteRequest(w, r, rest[1])
+		return true
+	case len(rest) == 2 && rest[0] == "sessions":
+		switch r.Method {
+		case http.MethodGet:
+			s.getSession(w, r, rest[1])
+		case http.MethodDelete:
+			s.deleteSession(w, r, rest[1])
+		default:
+			s.methodNotAllowed(w, r, "GET, DELETE")
+		}
 		return true
 	case len(rest) == 3 && rest[0] == "playthroughs" && rest[2] == "online-state":
 		if r.Method != http.MethodGet {

@@ -99,3 +99,42 @@ entered; a display name appears only when registration is mutual.
 Friendship is account-wide across saves and devices; adding a
 playthrough changes nothing about the roster. This account-wide graph
 is a deliberate product adaptation, not a claim about retail behavior.
+
+## Online facilities
+
+Entering a facility is an explicit opt-in from the client: no
+presence exists during ordinary offline field play, and the client
+must not poll while online features are disabled. Admission binds
+one account, device, playthrough, and facility in one presence; the
+client maps its local save to the account-owned playthrough UUID
+exactly as for sync, while trainer name, avatar, and game
+identifiers stay playthrough presentation. Cloud saves remain
+optional and independent: a presence can be created for an unsynced
+playthrough identity, but the client must not replace its live
+playthrough while online, and the server trade-sequence and
+pending-trade guards still apply.
+
+The client runs one long poll for its bound presence concurrently
+with commands and uploads - the general transport described above
+must support that concurrency, cancellation, and late-result
+isolation - and refetches discovery views whenever a bare
+`presence_changed` invalidation arrives. Remote avatars in the
+Union Room are placed and animated locally from the public
+participant profiles; the server transmits no coordinates, sprite
+assets, or chat. Pal Pad projection is account-wide: the friend
+roster and club rows come from the durable mutual registrations,
+friend codes are shared only by an explicit targeted command or
+manually outside the game, and a code is never a credential.
+
+Facility menus, party selection, regulation choices, and the
+client-side validation behind each acknowledgement are client work
+that server fixtures do not prove. The server agrees only the
+structural contract: format and controller topology, engine
+identity for battles, the simple capability status intersection,
+and the leader-ordered common ruleset. Temporary roster projections
+(such as mixed-format party rules) are client-owned and never
+mutate durable saves. A session ending - by completion, leaving,
+expiry, revocation, or lost event history - returns participants to
+their facility; durable outcomes already committed are queried
+through their own account-authorized routes, never reconstructed
+from a lost session.

@@ -160,6 +160,7 @@ func (s *Server) putFriend(w http.ResponseWriter, r *http.Request, rawCode strin
 	now := time.Now().Unix()
 	var entry friendEntryResponse
 	var resultErr error
+	var targetAccountID string
 	s.identityMu.Lock()
 	writeErr := store.Write(r.Context(), s.db, func(tx *sql.Tx) error {
 		if !deviceStillValid(r.Context(), tx, p, s.meta.RecoveryEpoch) {
@@ -176,6 +177,7 @@ func (s *Server) putFriend(w http.ResponseWriter, r *http.Request, rawCode strin
 		if err != nil {
 			return err
 		}
+		targetAccountID = targetID
 		if targetID == p.accountID {
 			resultErr = conflictError("self_friend", "an account cannot register itself")
 			return resultErr
@@ -220,6 +222,10 @@ func (s *Server) putFriend(w http.ResponseWriter, r *http.Request, rawCode strin
 		}
 		return nil
 	})
+	// Wake club views of both accounts under the same gate.
+	if writeErr == nil && targetAccountID != "" {
+		s.dispatchCloseWorks(s.invalidateFriendPairLocked(p.accountID, targetAccountID, true))
+	}
 	s.identityMu.Unlock()
 	if writeErr != nil {
 		if resultErr != nil {
@@ -250,6 +256,7 @@ func (s *Server) deleteFriend(w http.ResponseWriter, r *http.Request, rawCode st
 		return
 	}
 	var resultErr error
+	var targetAccountID string
 	s.identityMu.Lock()
 	writeErr := store.Write(r.Context(), s.db, func(tx *sql.Tx) error {
 		if !deviceStillValid(r.Context(), tx, p, s.meta.RecoveryEpoch) {
@@ -262,6 +269,7 @@ func (s *Server) deleteFriend(w http.ResponseWriter, r *http.Request, rawCode st
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
+		targetAccountID = targetID
 		if err != nil {
 			return err
 		}
@@ -270,6 +278,11 @@ func (s *Server) deleteFriend(w http.ResponseWriter, r *http.Request, rawCode st
 			p.accountID, targetID)
 		return execErr
 	})
+	// Cancel pair Wi-Fi work and wake both club views under the
+	// same gate as the durable removal.
+	if writeErr == nil && targetAccountID != "" {
+		s.dispatchCloseWorks(s.invalidateFriendPairLocked(p.accountID, targetAccountID, false))
+	}
 	s.identityMu.Unlock()
 	if writeErr != nil {
 		if resultErr != nil {

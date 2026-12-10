@@ -145,6 +145,147 @@ sequence return 409 `trade_history_conflict` or `trade_pending` and the
 client must reconcile before adopting stored bytes. Timestamps never
 decide conflicts.
 
+## Online presence and facilities
+
+Presence is boot-scoped and optional: entering a facility never
+creates cloud save bytes, and ordinary offline play and save sync are
+unaffected. One account has at most one live presence across
+devices, playthroughs, and facilities. A second admission returns
+409 `account_online` without revealing the live presence; the bound
+device discovers its own binding with `GET /v1/presence`, another
+device sees only `presence: null` with `account_online: true`.
+Switching facility or playthrough requires an explicit leave and a
+fresh admission. A presence lease lasts 120 seconds from the last
+valid poll or live command for its bound device and never revives
+after expiry. All ephemeral mutations require the recovery-epoch
+header and a UUID `Idempotency-Key`; replaying a join with the same
+key and body returns the original live presence, while replaying it
+after the presence closed returns 409 `presence_expired`.
+
+Profiles are `{game_id,trainer_name,avatar_id}` and advertisements
+are `{engine:{id,version},capabilities:{name:state},accepted_rulesets}`;
+identifiers use `[A-Za-z0-9][A-Za-z0-9._:@/-]*` (at most 96
+characters), trainer names are 1-32 Unicode scalars without
+controls, capability states are `supported|active|required` (at most
+128), and accepted rulesets are 1-16 distinct identifiers. Public
+participant views carry only `{participant_id,plaza_slot,profile,
+status,advertisement,group_id}`, never account, device, playthrough,
+or friend-code data.
+
+| Method and path | Auth | Success |
+| --- | --- | --- |
+| `POST /v1/presences` `{facility,playthrough_id,trade_seq,profile,advertisement}` | Bearer + epoch + key | 201 `{presence_id,boot_id,facility,plaza_id}` |
+| `GET /v1/presence` | Bearer | 200 `{boot_id,presence,account_online}` |
+| `GET /v1/presences/{id}` | bound device | 200 own snapshot with `presence`, `own_binding`, `boot_id`, `last_event_seq`, `group_id`, `session_id`, `playthrough_id` |
+| `PUT /v1/presences/{id}/advertisement` `{advertisement}` | Bearer + epoch + key | 200 `{presence_id,group_revision}` |
+| `DELETE /v1/presences/{id}` | bound device + epoch + key | 204; retryable for the known retained own id |
+| `GET /v1/presences/{id}/participants?after&limit` | bound device | 200 `{participants,next_after}` (Union shard or Colosseum; Wi-Fi Club returns 409) |
+| `GET /v1/presences/{id}/friends?after&limit` | bound device | 200 `{friends:[{friend_code,display_name,participant}],next_after}` (Wi-Fi Club only) |
+| `POST /v1/presences/{id}/friend-code-shares` `{recipient_id}` | Bearer + epoch + key | 204; targeted `friend_code_shared` event, at most 5 per minute per account |
+| `GET /v1/presences/{id}/events?after&wait` | bound device | 200 `{events,next_after,boot_id}`; one poll per device, `wait` 0-20 seconds |
+
+The Union Room is a public plaza of at most 16 seats: joins take the
+oldest non-full shard and its lowest free slot, empty shards are
+destroyed, rosters never cross shards, and slot numbers are not
+identities. The Wi-Fi Club roster lists only current mutual friend
+registrations, sorted by friend code, with a participant only while
+that friend is in the club. The Colosseum lists public presences in
+the facility. Discovery is invalidated with a bare
+`presence_changed` event; the client refetches the current view
+under fresh authorization. Lists use lexical UUID cursors (`after`
+exclusive, `limit` 1-20, default 10); an invalid limit or cursor is
+400.
+
+| Facility | Kind | Formats | Controllers | Admission |
+| --- | --- | --- | --- | --- |
+| `union_room` | trade | `trade` | 2 | targeted invite |
+| `union_room` | battle | `single` | 2 | targeted invite |
+| `wifi_club` | trade | `trade` | 2 | mutual invite or application |
+| `wifi_club` | battle | `single`, `double` | 2 | mutual invite or application |
+| `colosseum` | battle | `single`, `double`, `mix`, `flat_single`, `flat_double` | 2 | public application or targeted invite |
+| `colosseum` | battle | `multi` | 4 | public application or targeted invite |
+
+Ruleset identifiers are opaque client-chosen labels (conventionally
+`gen4-trade-v1`, `gen4-union-single`, `gen4-wifi-<format>-<regulation>`,
+and `gen4-colosseum-<format>-<regulation>`) and are not validated
+against a registry. Invalid facility/kind/format combinations are
+400.
+
+## Recruitment, negotiation, and sessions
+
+A group fixes facility, kind, and format at creation; the leader is
+seat 0 and open seats fill at the lowest vacant index. Invitations
+and applications expire after 60 seconds, groups have an absolute
+ten-minute preparation deadline, at most 8 pending requests may
+target one presence and 8 may be outstanding per group, and one
+presence belongs to at most one group or session. Group revision
+(a decimal string) increments on membership, advertisement, and
+renegotiation changes, not on acknowledgements, requests, or polls.
+
+| Method and path | Auth | Success |
+| --- | --- | --- |
+| `POST /v1/presences/{id}/groups` `{kind,format,visibility,target_id}` | Bearer + epoch + key | 201 `{group_id,revision}` |
+| `GET /v1/presences/{id}/groups?after&limit` | bound device | 200 `{groups:[{group_id,leader,kind,format,member_count,capacity,revision}],next_after}` (eligible recruiting public groups) |
+| `POST /v1/groups/{id}/invitations` `{recipient_id,revision}` | leader + epoch + key | 201 `{request_id,expires_at}` |
+| `POST /v1/groups/{id}/applications` `{revision}` | Bearer + epoch + key | 201 `{request_id,expires_at}` |
+| `GET /v1/presences/{id}/requests` | bound device | 200 `{incoming:[...],outgoing:[...]}` with compact `{participant_id,profile,status}` projections |
+| `POST /v1/requests/{id}/reply` `{accept}` | exact recipient + epoch + key | 200 `{request_id,group_id,accepted}` |
+| `DELETE /v1/requests/{id}` | sender + epoch + key | 204 |
+| `GET /v1/groups/{id}` | admitted member | 200 snapshot with `members`, `acks`, `rejections`, `candidate`, `negotiation_error` |
+| `DELETE /v1/groups/{id}/members/{participant_id}` | self or leader + epoch + key | 204; leader self-departure disbands |
+| `POST /v1/groups/{id}/renegotiate` `{revision}` | leader + epoch + key | 200 `{group_id,revision}` |
+| `POST /v1/groups/{id}/ack` `{revision,contract_id,accept,reason}` | member + epoch + key | 200 `{group_id,revision}`; `reason` null on accept, 1-256 bytes on reject |
+| `POST /v1/groups/{id}/start` `{revision,contract_id}` | leader + epoch + key | 201 `{session_id,contract_id}`; a lost response replays the same session |
+| `GET /v1/sessions/{id}` | exact bound member | 200 `{session_id,boot_id,state,contract,operation_id,close_reason}` |
+| `DELETE /v1/sessions/{id}` | bound member + epoch + key | 204 |
+
+Negotiation is unanimous over the full group of detached
+advertisements. Battles require identical explicit engine id and
+version; trade carries `engine: null`. A capability marked
+`required` by anyone must be present in every advertisement and is
+then selected `required`; a capability present everywhere is
+selected (`active`) only when someone marks it `active` or
+`required`, and all-`supported` means off. The selected ruleset is
+the first entry in the leader's accepted list present in every
+list. Failures surface in the group snapshot as
+`negotiation_error {code,capability}` (`negotiation_incompatible`
+names the lexically first missing required capability; disjoint
+rulesets are `no_common_ruleset`). Membership or advertisement
+changes and renegotiation regenerate the candidate and clear
+acknowledgements and rejections; rejection records a bounded
+reason and blocks start without substituting another ruleset. The
+frozen contract is `{id,revision,facility,kind,format,engine,
+ruleset,capabilities,participants}` with participants ordered by
+seat as `{seat,participant_id,side,battlers}`: two-controller
+single/mix/flat formats map seats to sides 0/1 with lanes `[0]` and
+`[1]`; double/flat_double use `[0,2]` and `[1,3]`; multi seats
+0,2 are side 0 (lanes `[0]`, `[2]`) and seats 1,3 are side 1
+(`[1]`, `[3]`); trade has side null and empty battlers. Ending a
+session returns participants to their facility; presence outlives
+sessions, and a rematch needs a new group.
+
+## Events
+
+`GET /v1/presences/{id}/events?after&wait` is the single ordered
+per-presence stream. Event sequences are canonical decimal strings
+starting at 0; `after` is required and a future cursor is 400, a
+cursor behind the retained window is 410 `event_cursor_expired`,
+and losing live activity history closes that activity while the
+presence survives. Queues retain at most 512 events and 512 KiB per
+presence with events of at most 64 KiB, and one page is at most
+256 KiB, stopping before the cap with `next_after` at the last
+returned sequence. Events are `{seq,type,payload}` with these
+types `presence_changed` (empty payload), `group_changed`,
+`session_started`, `session_closed`, `presence_closed`,
+`friend_code_shared`, and `operation_reserved`. No event carries a
+roster, private identifiers, or another account's friend code
+except an explicitly targeted share to its intended recipient.
+Only one poll per device may be in flight (409
+`poll_in_progress`); the poll runs concurrently with commands, holds
+no lock across its wait, and re-authenticates before copying its
+page, so revocation or friend removal mid-poll cannot deliver a
+stale authorized view. Shutdown cancels waits.
+
 ## Rate limits
 
 Credential issuance, recovery, and pairing creation share 5 per minute
@@ -171,4 +312,10 @@ after ten idle minutes.
 `save_deleted` (409 or 410), `trade_pending` (409),
 `trade_history_conflict` (409), `revision_conflict` (409),
 `idempotency_conflict` (409), `quota_exceeded` (409), and
-`upload_busy` (503, retryable).
+`upload_busy` (503, retryable), `account_online` (409),
+`presence_expired` (409), `presence_busy` (409), `group_full` (409),
+`group_revision_conflict` (409), `invite_expired` (409),
+`contract_conflict` (409), `session_busy` (409),
+`negotiation_incompatible` (409), `no_common_ruleset` (409),
+`poll_in_progress` (409), `event_cursor_expired` (410), and
+`online_full` (503, retryable).

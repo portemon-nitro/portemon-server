@@ -1,0 +1,15 @@
+{
+  "facility": "union_room",
+  "playthrough_id": "00000000-0000-4000-8000-000000000001",
+  "trade_seq": "0",
+  "profile": {
+    "game_id": "heartgold",
+    "trainer_name": "Synthetic",
+    "avatar_id": "avatar-01"
+  },
+  "advertisement": {
+    "engine": {"id": "synthetic-engine", "version": "1"},
+    "capabilities": {"voice": "supported"},
+    "accepted_rulesets": ["gen4-union-single"]
+  }
+}
