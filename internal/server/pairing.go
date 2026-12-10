@@ -106,6 +106,14 @@ func (s *Server) createPairing(w http.ResponseWriter, r *http.Request) {
 	var code string
 	var resultErr error
 	writeErr := store.Write(r.Context(), s.db, func(tx *sql.Tx) error {
+		if err := s.checkPhysicalReserveFor(metadataGrowthHeadroom); err != nil {
+			if typed, raw := deviceValidityErr(err); raw != nil {
+				return raw
+			} else {
+				resultErr = typed
+				return resultErr
+			}
+		}
 		var live int
 		if err := tx.QueryRowContext(r.Context(),
 			"SELECT COUNT(*) FROM pairings WHERE state IN ('pending', 'approved') AND expires_at > ? AND issued_epoch = ?",
@@ -237,7 +245,7 @@ func (s *Server) approvePairing(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, invalidRequest("code must be eight digits"))
 		return
 	}
-	failureKeys := []string{"approve:device:" + p.deviceID, "approve:ip:" + clientKey(r)}
+	failureKeys := []string{"approve:device:" + p.deviceID, "approve:ip:" + s.clientKey(r)}
 	if allowed, retry := s.limiter.reserveApproveAttempt(failureKeys); !allowed {
 		s.writeRateLimited(w, r, retry)
 		return
@@ -371,6 +379,14 @@ func (s *Server) claimPairing(w http.ResponseWriter, r *http.Request, pairingID 
 		}
 		accountID = row.approvedAccount.String
 		deviceName := row.deviceName
+		if err := s.checkPhysicalReserveFor(metadataGrowthHeadroom); err != nil {
+			if typed, raw := deviceValidityErr(err); raw != nil {
+				return raw
+			} else {
+				resultErr = typed
+				return resultErr
+			}
+		}
 		if _, execErr := tx.ExecContext(r.Context(),
 			"UPDATE pairings SET state = 'consumed' WHERE id = ? AND state = 'approved'", pairingID); execErr != nil {
 			return execErr

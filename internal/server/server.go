@@ -44,10 +44,14 @@ type Server struct {
 	uploadSem   chan struct{}
 	downloadSem chan struct{}
 
-	now     func() time.Time
-	online  *onlineManager
-	battles *battleManager
-	rootCtx context.Context
+	now func() time.Time
+	// freeSpace reports bytes available on the data filesystem;
+	// nil uses statfs. In-package tests override it as the narrow
+	// capacity seam for low-space admission tests.
+	freeSpace func() (int64, error)
+	online    *onlineManager
+	battles   *battleManager
+	rootCtx   context.Context
 
 	tradeMu      sync.Mutex
 	tradeBrowses map[string]*tradeBrowse
@@ -153,6 +157,18 @@ func (s *Server) cleanupContext() (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.WithoutCancel(base), 5*time.Second)
 }
 
+// lockIdentity acquires the identity gate and returns its unlock
+// as an idempotent function. Scope it with defer around the
+// mutation-only closure so a panic cannot strand the gate, while
+// still releasing explicitly before response transmission.
+func (s *Server) lockIdentity() func() {
+	s.identityMu.Lock()
+	var once sync.Once
+	return func() {
+		once.Do(func() { s.identityMu.Unlock() })
+	}
+}
+
 // Serve serves on listener until ctx is canceled or Shutdown is
 // called, then drains in-flight handlers and joins the maintenance
 // worker before returning. The borrowed database may be closed by
@@ -199,15 +215,20 @@ func (s *Server) Serve(ctx context.Context, listener net.Listener) error {
 	// httpSrv.Serve returns as soon as the listener closes, which
 	// can precede handler drain. Always join the single shutdown
 	// owner so Serve never returns while handlers or maintenance
-	// still run.
+	// still run, and propagate its actual result: only a
+	// successful drain proves the caller may relinquish the
+	// borrowed database and service lock as a clean stop.
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-	_ = s.Shutdown(shutdownCtx)
+	shutdownErr := s.Shutdown(shutdownCtx)
 	shutdownCancel()
 	s.shutdownMu.Lock()
 	s.serving = false
 	s.shutdownMu.Unlock()
 	close(s.serveDone)
 
+	if shutdownErr != nil {
+		return fmt.Errorf("server: shutdown: %w", shutdownErr)
+	}
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil
 	}
@@ -265,7 +286,10 @@ func (s *Server) doShutdown(ctx context.Context) error {
 	if s.cancel != nil {
 		s.cancel()
 	}
-	s.closeOnlineSessionsOnShutdown(ctx)
+	// Drain admitted handlers first, bounded by the one shared
+	// shutdown budget (never a fresh timeout per session or pass).
+	// On expiry the listener/connections are force-closed and the
+	// failure is reported — never disguised as a clean drain.
 	err := s.httpSrv.Shutdown(ctx)
 	if err != nil {
 		if closeErr := s.httpSrv.Close(); closeErr != nil {
@@ -274,6 +298,7 @@ func (s *Server) doShutdown(ctx context.Context) error {
 			err = fmt.Errorf("server: shutdown: %w", err)
 		}
 	}
+	s.closeOnlineSessionsOnShutdown(ctx)
 	s.shutdownMu.Lock()
 	maintenanceDone := s.maintenanceDone
 	s.shutdownMu.Unlock()
@@ -289,33 +314,33 @@ func (s *Server) doShutdown(ctx context.Context) error {
 	return err
 }
 
-// closeOnlineSessionsOnShutdown marks every active session closing
-// for server shutdown and finalizes those proven to hold no
-// operation reservation. Polls are already canceled through the
-// root context. The gate acquisition itself is bounded by ctx.
+// closeOnlineSessionsOnShutdown best-effort marks active
+// sessions closing for server shutdown. It never blocks on the
+// identity gate: if the gate is held (a handler or maintenance
+// pass is finishing under the same budget), ephemeral closure is
+// skipped and the already-existing durable restart recovery
+// owns any interrupted round. No goroutine is ever spawned to
+// acquire the gate, so no lock ownership can outlive this call.
+// Marking is in-memory only (no dispatch, no database work): the
+// process owns no live traffic by the time this runs.
 func (s *Server) closeOnlineSessionsOnShutdown(ctx context.Context) {
 	if s.online == nil {
 		return
 	}
-	acquired := make(chan struct{})
-	go func() {
-		s.identityMu.Lock()
-		close(acquired)
-	}()
-	select {
-	case <-acquired:
-	case <-ctx.Done():
+	if ctx.Err() != nil {
+		return
+	}
+	if !s.identityMu.TryLock() {
+		s.log.Debug("shutdown session closure skipped; gate busy, restart recovery applies")
 		return
 	}
 	defer s.identityMu.Unlock()
 	m := s.online
 	m.mu.Lock()
-	var works []closeWork
 	for _, sess := range m.sessions {
 		if sess.state == "active" {
-			works = append(works, m.closeSessionLocked(sess, "server_shutdown"))
+			_ = m.closeSessionLocked(sess, "server_shutdown")
 		}
 	}
 	m.mu.Unlock()
-	s.dispatchCloseWorks(works)
 }

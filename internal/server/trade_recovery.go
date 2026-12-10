@@ -112,20 +112,43 @@ func (s *Server) runTradeExpiryPass() {
 		} else {
 			for _, entry := range expired {
 				if trade, loadErr := s.loadTrade(ctx, entry.id); loadErr == nil {
-					s.markBrowseTerminal(entry.sessionID, entry.id, "aborted")
-					if browse, ok := s.browseForSession(entry.sessionID); ok {
-						s.publishTradeDecided(browse, trade)
-					}
+					s.projectAndNotifyTrade(trade)
 				}
 			}
 		}
 	}
 
-	// Reconcile the few live trade reservations against the
-	// ledger: a committed row whose projection was missed marks
-	// settling here instead of wedging the session, and a
-	// reservation whose definitive absence is proven releases
-	// its exact round. Reads use the bounded cleanup context.
+	// Reconcile live trade reservations against the ledger. The
+	// candidate set is the union of browse projections and the
+	// session manager's detached exact reservations: the
+	// reservation-only fault (session reserved, durable row and
+	// browse publication both missing) is visible only in the
+	// latter. A matching row restores/notifies through the single
+	// projection transition; a reservation whose definitive
+	// absence is proven releases its exact round and clears any
+	// matching browse state, even if no active ID was ever
+	// published. Uncertain reads retain the fence. The gate is
+	// held throughout this pass, so no create for these sessions
+	// can commit between an absence proof and its release.
+	// Reads use the bounded cleanup context.
+	type tradeCandidate struct {
+		sessionID   string
+		reservation *sessionReservation
+	}
+	candidates := map[string]*tradeCandidate{}
+	addCandidate := func(sessionID, operationID string, reservation *sessionReservation) {
+		if operationID == "" {
+			return
+		}
+		candidate, ok := candidates[operationID]
+		if !ok {
+			candidate = &tradeCandidate{sessionID: sessionID}
+			candidates[operationID] = candidate
+		}
+		if candidate.reservation == nil && reservation != nil {
+			candidate.reservation = cloneReservation(reservation)
+		}
+	}
 	s.tradeMu.Lock()
 	liveBrowses := make([]*tradeBrowse, 0, len(s.tradeBrowses))
 	for _, browse := range s.tradeBrowses {
@@ -137,35 +160,48 @@ func (s *Server) runTradeExpiryPass() {
 		activeID := browse.activeTradeID
 		reservation := cloneReservation(browse.reservation)
 		browse.mu.Unlock()
-		candidate := ""
 		if activeID != nil {
-			candidate = *activeID
+			addCandidate(browse.sessionID, *activeID, reservation)
 		} else if reservation != nil {
-			candidate = reservation.OperationID
+			addCandidate(browse.sessionID, reservation.OperationID, reservation)
 		}
-		if candidate == "" {
-			continue
-		}
-		trade, loadErr := s.loadTrade(ctx, candidate)
-		if loadErr == nil {
-			s.reconcileTradeProjection(trade)
-			continue
-		}
-		if errors.Is(loadErr, sql.ErrNoRows) && reservation != nil && reservation.OperationID == candidate {
-			// The gate is held throughout this pass, so no create
-			// for this session can commit between this definitive
-			// absence and the release.
-			if releaseErr := s.releaseSessionReservation(*reservation); releaseErr == nil {
-				browse.mu.Lock()
-				if browse.activeTradeID != nil && *browse.activeTradeID == candidate {
-					browse.activeTradeID = nil
-					browse.reservation = nil
-					browse.roundTerminal = false
-					browse.terminalState = ""
-					browse.settleDeadline = time.Time{}
-				}
-				browse.mu.Unlock()
+	}
+	for _, reservation := range s.detachedTradeReservations() {
+		addCandidate(reservation.SessionID, reservation.OperationID, reservation)
+	}
+	for operationID, candidate := range candidates {
+		if s.rootCtx != nil {
+			select {
+			case <-s.rootCtx.Done():
+				return
+			default:
 			}
+		}
+		trade, loadErr := s.loadTrade(ctx, operationID)
+		if loadErr == nil {
+			s.projectAndNotifyTrade(trade)
+			continue
+		}
+		if !errors.Is(loadErr, sql.ErrNoRows) {
+			continue // uncertain read: retain the fence
+		}
+		if candidate.reservation != nil {
+			if releaseErr := s.releaseSessionReservation(*candidate.reservation); releaseErr != nil {
+				s.log.Debug("trade reservation release skipped", slog.String("error", releaseErr.Error()))
+			}
+		}
+		if browse, ok := s.browseForSession(candidate.sessionID); ok {
+			browse.mu.Lock()
+			matches := (browse.activeTradeID != nil && *browse.activeTradeID == operationID) ||
+				(browse.reservation != nil && browse.reservation.OperationID == operationID)
+			if matches {
+				browse.activeTradeID = nil
+				browse.reservation = nil
+				browse.roundTerminal = false
+				browse.terminalState = ""
+				browse.settleDeadline = time.Time{}
+			}
+			browse.mu.Unlock()
 		}
 	}
 

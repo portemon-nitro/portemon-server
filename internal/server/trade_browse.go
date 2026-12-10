@@ -74,70 +74,26 @@ type tradeCursorState struct {
 	partyRevision int64
 }
 
-type partyReceiptRecord struct {
-	hash   [32]byte
-	status int
-	body   []byte
-}
-
 // tradeBrowse is the private per-session browse record. member
 // bindings are the exact frozen seat bindings captured at first
-// use; all exported views are detached copies.
+// use; all exported views are detached copies. Party-ack retry
+// retention lives in the shared receipt owner (withReceipt),
+// not here.
 type tradeBrowse struct {
-	mu                sync.Mutex
-	sessionID         string
-	contract          sessionContract
-	members           [2]seatBinding
-	binding           sessionBinding
-	submitted         [2]*partySnapshot
-	staged            [2]*partySnapshot
-	nextRevision      [2]int64
-	cursors           [2]*tradeCursorState
-	activeTradeID     *string
-	reservation       *sessionReservation
-	roundTerminal     bool
-	terminalState     string
-	settleDeadline    time.Time
-	partyReceipts     map[string]partyReceiptRecord
-	partyReceiptOrder []string
-}
-
-const maxPartyReceipts = 64
-
-// lookupPartyReceipt returns the stored ack for an exact party
-// retry, a conflict for the same key with different bytes, or
-// neither. The caller must not hold b.mu.
-func (b *tradeBrowse) lookupPartyReceipt(key string, hash [32]byte) ([]byte, int, *apiError) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.partyReceipts == nil {
-		return nil, 0, nil
-	}
-	rec, ok := b.partyReceipts[key]
-	if !ok {
-		return nil, 0, nil
-	}
-	if rec.hash != hash {
-		return nil, 0, conflictError("idempotency_conflict", "idempotency key was used with different request bytes")
-	}
-	return append([]byte(nil), rec.body...), rec.status, nil
-}
-
-func (b *tradeBrowse) storePartyReceipt(key string, hash [32]byte, status int, body []byte) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.partyReceipts == nil {
-		b.partyReceipts = map[string]partyReceiptRecord{}
-	}
-	if _, exists := b.partyReceipts[key]; !exists {
-		for len(b.partyReceipts) >= maxPartyReceipts && len(b.partyReceiptOrder) > 0 {
-			oldest := b.partyReceiptOrder[0]
-			b.partyReceiptOrder = b.partyReceiptOrder[1:]
-			delete(b.partyReceipts, oldest)
-		}
-		b.partyReceiptOrder = append(b.partyReceiptOrder, key)
-	}
-	b.partyReceipts[key] = partyReceiptRecord{hash: hash, status: status, body: append([]byte(nil), body...)}
+	mu             sync.Mutex
+	sessionID      string
+	contract       sessionContract
+	members        [2]seatBinding
+	binding        sessionBinding
+	submitted      [2]*partySnapshot
+	staged         [2]*partySnapshot
+	nextRevision   [2]int64
+	cursors        [2]*tradeCursorState
+	activeTradeID  *string
+	reservation    *sessionReservation
+	roundTerminal  bool
+	terminalState  string
+	settleDeadline time.Time
 }
 
 func (b *tradeBrowse) phaseLocked() string {
@@ -303,7 +259,8 @@ type tradeStateWire struct {
 }
 
 func (s *Server) tradeBrowseState(w http.ResponseWriter, r *http.Request, sessionID string) {
-	s.identityMu.Lock()
+	unlock := s.lockIdentity()
+	defer unlock()
 	out := func() onlineOutcome {
 		p, gateErr, retry := s.gateCheck(r, false)
 		if gateErr != nil {
@@ -361,7 +318,7 @@ func (s *Server) tradeBrowseState(w http.ResponseWriter, r *http.Request, sessio
 		}
 		return onlineOutcome{status: http.StatusOK, body: body}
 	}()
-	s.identityMu.Unlock()
+	unlock()
 	s.finishOnline(w, r, out)
 }
 
@@ -387,7 +344,14 @@ func (s *Server) readTradeParty(w http.ResponseWriter, r *http.Request, sessionI
 		s.writeError(w, r, invalidRequest("seat must be 0 or 1"))
 		return
 	}
-	s.identityMu.Lock()
+	// Party reads return full record bytes: share the bounded
+	// download admission with the other large responses.
+	if !s.acquireDownloadSlot(w, r) {
+		return
+	}
+	defer s.releaseDownloadSlot()
+	unlock := s.lockIdentity()
+	defer unlock()
 	out := func() onlineOutcome {
 		p, gateErr, retry := s.gateCheck(r, false)
 		if gateErr != nil {
@@ -435,7 +399,7 @@ func (s *Server) readTradeParty(w http.ResponseWriter, r *http.Request, sessionI
 		}
 		return onlineOutcome{status: http.StatusOK, body: body}
 	}()
-	s.identityMu.Unlock()
+	unlock()
 	s.finishOnline(w, r, out)
 }
 
@@ -615,10 +579,8 @@ func (s *Server) putTradeParty(w http.ResponseWriter, r *http.Request, sessionID
 		s.writeError(w, r, parseErr)
 		return
 	}
-	s.identityMu.Lock()
-	partyHash := sha256.Sum256(rawBody)
-	var partyBrowse *tradeBrowse
-	var partyKey string
+	unlock := s.lockIdentity()
+	defer unlock()
 	out := func() onlineOutcome {
 		p, gateErr, retry := s.gateCheck(r, true)
 		if gateErr != nil {
@@ -633,163 +595,174 @@ func (s *Server) putTradeParty(w http.ResponseWriter, r *http.Request, sessionID
 		if createErr != nil {
 			return onlineOutcome{err: createErr}
 		}
-		partyBrowse = browse
-		partyKey = p.accountID + "|" + p.deviceID + "|" + strconv.Itoa(seat) + "|" + key
-		// Exact party retries replay their stored ack across
-		// phase changes (including the settlement barrier) with
-		// no re-execution; the same key with different bytes
-		// conflicts.
-		if replayBody, replayStatus, conflict := browse.lookupPartyReceipt(partyKey, partyHash); conflict != nil {
-			return onlineOutcome{err: conflict}
-		} else if replayBody != nil {
-			return onlineOutcome{status: replayStatus, body: replayBody}
+		// The party ack replays through the shared C05 receipt
+		// owner (ten-minute boot-scoped retention, admission
+		// reserved before any effect), verified against the
+		// current bound session above. Before mutation, prove
+		// the actual compact ack fits the receipt reservation:
+		// encode the worst-case ack (longest revision text and
+		// longest phase name) and compare with the bound.
+		worstAck, encErr := encodeOnline(tradePartyAckWire{
+			PartyRevision: "9223372036854775807", Phase: "party_setup",
+		})
+		if encErr != nil || len(worstAck) > maxReceiptBodyBytes {
+			return onlineOutcome{err: unavailableError()}
 		}
-		candidate := &partySnapshot{
-			schema:       parsed.schema,
-			records:      parsed.records,
-			tradeSeq:     parsed.tradeSeq,
-			localSaveSHA: parsed.localSaveSHA,
-		}
-		ctx := r.Context()
-		member := binding.Members[seat]
+		reply, receiptErr := s.online.withReceipt(p, http.MethodPut, r.URL.Path, key, rawBody, func() (onlineReply, error) {
+			inner := func() onlineOutcome {
+				candidate := &partySnapshot{
+					schema:       parsed.schema,
+					records:      parsed.records,
+					tradeSeq:     parsed.tradeSeq,
+					localSaveSHA: parsed.localSaveSHA,
+				}
+				ctx := r.Context()
+				member := binding.Members[seat]
 
-		browse.mu.Lock()
-		activeID := browse.activeTradeID
-		roundTerminal := browse.roundTerminal
-		ownSubmitted := cloneSnapshot(browse.submitted[seat])
-		ownStaged := cloneSnapshot(browse.staged[seat])
-		phase := browse.phaseLocked()
-		browse.mu.Unlock()
+				browse.mu.Lock()
+				activeID := browse.activeTradeID
+				roundTerminal := browse.roundTerminal
+				ownSubmitted := cloneSnapshot(browse.submitted[seat])
+				ownStaged := cloneSnapshot(browse.staged[seat])
+				phase := browse.phaseLocked()
+				browse.mu.Unlock()
 
-		if parsed.settledTradeID == nil {
-			if activeID != nil {
-				return onlineOutcome{err: conflictError("trade_conflict", "party is frozen during an active round")}
-			}
-			if ownSubmitted != nil {
-				if candidate.sameContent(ownSubmitted) &&
-					(parsed.expectedRevision == 0 || parsed.expectedRevision == ownSubmitted.revision) {
+				if parsed.settledTradeID == nil {
+					if activeID != nil {
+						return onlineOutcome{err: conflictError("trade_conflict", "party is frozen during an active round")}
+					}
+					if ownSubmitted != nil {
+						if candidate.sameContent(ownSubmitted) &&
+							(parsed.expectedRevision == 0 || parsed.expectedRevision == ownSubmitted.revision) {
+							body, encErr := encodeOnline(tradePartyAckWire{
+								PartyRevision: strconv.FormatInt(ownSubmitted.revision, 10), Phase: phase,
+							})
+							if encErr != nil {
+								return onlineOutcome{err: encErr}
+							}
+							return onlineOutcome{status: http.StatusOK, body: body}
+						}
+						return onlineOutcome{err: conflictError("party_conflict", "party snapshot already submitted for this round")}
+					}
+					if parsed.expectedRevision != 0 {
+						return onlineOutcome{err: revisionConflictError()}
+					}
+					if ensureErr := s.ensureOnlinePlaythrough(ctx, p, member.PlaythroughID, parsed.tradeSeq); ensureErr != nil {
+						return onlineOutcome{err: ensureErr}
+					}
+					browse.mu.Lock()
+					if browse.submitted[seat] != nil || browse.activeTradeID != nil {
+						browse.mu.Unlock()
+						return onlineOutcome{err: conflictError("party_conflict", "party snapshot already submitted for this round")}
+					}
+					candidate.revision = browse.nextRevision[seat]
+					browse.nextRevision[seat]++
+					if candidate.revision == 0 || candidate.revision < 0 {
+						browse.mu.Unlock()
+						return onlineOutcome{err: revisionConflictError()}
+					}
+					browse.submitted[seat] = cloneSnapshot(candidate)
+					bothVisible := browse.submitted[0] != nil && browse.submitted[1] != nil
+					newPhase := browse.phaseLocked()
+					browse.mu.Unlock()
+					if bothVisible {
+						payload, _ := encodeOnline(struct {
+							SessionID string   `json:"session_id"`
+							Revisions []string `json:"revisions"`
+						}{SessionID: sessionID, Revisions: submittedRevisionStrings(browse)})
+						s.publishTradeEvent(browse, nil, "trade_parties_ready", payload)
+					}
 					body, encErr := encodeOnline(tradePartyAckWire{
-						PartyRevision: strconv.FormatInt(ownSubmitted.revision, 10), Phase: phase,
+						PartyRevision: strconv.FormatInt(candidate.revision, 10), Phase: newPhase,
 					})
 					if encErr != nil {
 						return onlineOutcome{err: encErr}
 					}
 					return onlineOutcome{status: http.StatusOK, body: body}
 				}
-				return onlineOutcome{err: conflictError("party_conflict", "party snapshot already submitted for this round")}
-			}
-			if parsed.expectedRevision != 0 {
-				return onlineOutcome{err: revisionConflictError()}
-			}
-			if ensureErr := s.ensureOnlinePlaythrough(ctx, p, member.PlaythroughID, parsed.tradeSeq); ensureErr != nil {
-				return onlineOutcome{err: ensureErr}
-			}
-			browse.mu.Lock()
-			if browse.submitted[seat] != nil || browse.activeTradeID != nil {
-				browse.mu.Unlock()
-				return onlineOutcome{err: conflictError("party_conflict", "party snapshot already submitted for this round")}
-			}
-			candidate.revision = browse.nextRevision[seat]
-			browse.nextRevision[seat]++
-			if candidate.revision == 0 || candidate.revision < 0 {
-				browse.mu.Unlock()
-				return onlineOutcome{err: revisionConflictError()}
-			}
-			browse.submitted[seat] = cloneSnapshot(candidate)
-			bothVisible := browse.submitted[0] != nil && browse.submitted[1] != nil
-			newPhase := browse.phaseLocked()
-			browse.mu.Unlock()
-			if bothVisible {
-				payload, _ := encodeOnline(struct {
-					SessionID string   `json:"session_id"`
-					Revisions []string `json:"revisions"`
-				}{SessionID: sessionID, Revisions: submittedRevisionStrings(browse)})
-				s.publishTradeEvent(browse, nil, "trade_parties_ready", payload)
-			}
-			body, encErr := encodeOnline(tradePartyAckWire{
-				PartyRevision: strconv.FormatInt(candidate.revision, 10), Phase: newPhase,
-			})
-			if encErr != nil {
-				return onlineOutcome{err: encErr}
-			}
-			return onlineOutcome{status: http.StatusOK, body: body}
-		}
 
-		// Settlement refresh for a terminal round.
-		if activeID == nil || *activeID != *parsed.settledTradeID || !roundTerminal {
-			return onlineOutcome{err: conflictError("trade_conflict", "settled_trade_id does not name the settling round")}
-		}
-		if ownSubmitted == nil || parsed.expectedRevision != ownSubmitted.revision {
-			return onlineOutcome{err: revisionConflictError()}
-		}
-		if ownStaged != nil {
-			if candidate.sameContent(ownStaged) {
+				// Settlement refresh for a terminal round.
+				if activeID == nil || *activeID != *parsed.settledTradeID || !roundTerminal {
+					return onlineOutcome{err: conflictError("trade_conflict", "settled_trade_id does not name the settling round")}
+				}
+				if ownSubmitted == nil || parsed.expectedRevision != ownSubmitted.revision {
+					return onlineOutcome{err: revisionConflictError()}
+				}
+				if ownStaged != nil {
+					if candidate.sameContent(ownStaged) {
+						if err := s.settleTradeBrowse(browse); err != nil {
+							return onlineOutcome{err: err}
+						}
+						browse.mu.Lock()
+						settledPhase := browse.phaseLocked()
+						rev := ownStaged.revision
+						browse.mu.Unlock()
+						body, encErr := encodeOnline(tradePartyAckWire{
+							PartyRevision: strconv.FormatInt(rev, 10), Phase: settledPhase,
+						})
+						if encErr != nil {
+							return onlineOutcome{err: encErr}
+						}
+						return onlineOutcome{status: http.StatusOK, body: body}
+					}
+					return onlineOutcome{err: conflictError("party_conflict", "a different refreshed party was already staged")}
+				}
+				if ensureErr := s.ensureOnlinePlaythrough(ctx, p, member.PlaythroughID, parsed.tradeSeq); ensureErr != nil {
+					return onlineOutcome{err: ensureErr}
+				}
+				trade, loadErr := s.loadTrade(ctx, *parsed.settledTradeID)
+				if loadErr != nil {
+					return onlineOutcome{err: tradeOutcomeUnknownError(*parsed.settledTradeID)}
+				}
+				own, _ := trade.participantByAccount(p.accountID)
+				if own == nil || !tradeIsTerminal(trade.state) {
+					return onlineOutcome{err: conflictError("trade_conflict", "round is not terminally settled")}
+				}
+				if trade.state == "committed" {
+					if own.appliedAt == nil || own.resultingTradeSeq == nil || *own.resultingTradeSeq != parsed.tradeSeq {
+						return onlineOutcome{err: conflictError("trade_pending", "committed round refresh requires the applied receipt at the resulting sequence")}
+					}
+				} else if parsed.tradeSeq != own.expectedTradeSeq {
+					return onlineOutcome{err: conflictError("trade_pending", "aborted round refresh requires the unchanged trade sequence")}
+				}
+				browse.mu.Lock()
+				if browse.staged[seat] != nil {
+					browse.mu.Unlock()
+					return onlineOutcome{err: conflictError("party_conflict", "refreshed party already staged")}
+				}
+				if browse.activeTradeID == nil || *browse.activeTradeID != *parsed.settledTradeID {
+					browse.mu.Unlock()
+					return onlineOutcome{err: conflictError("trade_conflict", "round changed during refresh")}
+				}
+				candidate.revision = browse.nextRevision[seat]
+				browse.nextRevision[seat]++
+				browse.staged[seat] = cloneSnapshot(candidate)
+				browse.mu.Unlock()
 				if err := s.settleTradeBrowse(browse); err != nil {
 					return onlineOutcome{err: err}
 				}
 				browse.mu.Lock()
-				settledPhase := browse.phaseLocked()
-				rev := ownStaged.revision
+				finalPhase := browse.phaseLocked()
 				browse.mu.Unlock()
 				body, encErr := encodeOnline(tradePartyAckWire{
-					PartyRevision: strconv.FormatInt(rev, 10), Phase: settledPhase,
+					PartyRevision: strconv.FormatInt(candidate.revision, 10), Phase: finalPhase,
 				})
 				if encErr != nil {
 					return onlineOutcome{err: encErr}
 				}
 				return onlineOutcome{status: http.StatusOK, body: body}
+			}()
+			if inner.err != nil {
+				return onlineReply{}, inner.err
 			}
-			return onlineOutcome{err: conflictError("party_conflict", "a different refreshed party was already staged")}
-		}
-		if ensureErr := s.ensureOnlinePlaythrough(ctx, p, member.PlaythroughID, parsed.tradeSeq); ensureErr != nil {
-			return onlineOutcome{err: ensureErr}
-		}
-		trade, loadErr := s.loadTrade(ctx, *parsed.settledTradeID)
-		if loadErr != nil {
-			return onlineOutcome{err: tradeOutcomeUnknownError(*parsed.settledTradeID)}
-		}
-		own, _ := trade.participantByAccount(p.accountID)
-		if own == nil || !tradeIsTerminal(trade.state) {
-			return onlineOutcome{err: conflictError("trade_conflict", "round is not terminally settled")}
-		}
-		if trade.state == "committed" {
-			if own.appliedAt == nil || own.resultingTradeSeq == nil || *own.resultingTradeSeq != parsed.tradeSeq {
-				return onlineOutcome{err: conflictError("trade_pending", "committed round refresh requires the applied receipt at the resulting sequence")}
-			}
-		} else if parsed.tradeSeq != own.expectedTradeSeq {
-			return onlineOutcome{err: conflictError("trade_pending", "aborted round refresh requires the unchanged trade sequence")}
-		}
-		browse.mu.Lock()
-		if browse.staged[seat] != nil {
-			browse.mu.Unlock()
-			return onlineOutcome{err: conflictError("party_conflict", "refreshed party already staged")}
-		}
-		if browse.activeTradeID == nil || *browse.activeTradeID != *parsed.settledTradeID {
-			browse.mu.Unlock()
-			return onlineOutcome{err: conflictError("trade_conflict", "round changed during refresh")}
-		}
-		candidate.revision = browse.nextRevision[seat]
-		browse.nextRevision[seat]++
-		browse.staged[seat] = cloneSnapshot(candidate)
-		browse.mu.Unlock()
-		if err := s.settleTradeBrowse(browse); err != nil {
-			return onlineOutcome{err: err}
-		}
-		browse.mu.Lock()
-		finalPhase := browse.phaseLocked()
-		browse.mu.Unlock()
-		body, encErr := encodeOnline(tradePartyAckWire{
-			PartyRevision: strconv.FormatInt(candidate.revision, 10), Phase: finalPhase,
+			return onlineReply{status: inner.status, body: inner.body}, nil
 		})
-		if encErr != nil {
-			return onlineOutcome{err: encErr}
+		if receiptErr != nil {
+			return onlineOutcome{err: receiptErr}
 		}
-		return onlineOutcome{status: http.StatusOK, body: body}
+		return onlineOutcome{status: reply.status, body: reply.body}
 	}()
-	if out.err == nil && out.status == http.StatusOK && partyBrowse != nil && partyKey != "" {
-		partyBrowse.storePartyReceipt(partyKey, partyHash, out.status, out.body)
-	}
-	s.identityMu.Unlock()
+	unlock()
 	s.finishOnline(w, r, out)
 }
 
@@ -894,7 +867,8 @@ func (s *Server) putTradeCursor(w http.ResponseWriter, r *http.Request, sessionI
 		}
 		slot = &v
 	}
-	s.identityMu.Lock()
+	unlock := s.lockIdentity()
+	defer unlock()
 	out := func() onlineOutcome {
 		p, gateErr, retry := s.gateCheck(r, true)
 		if gateErr != nil {
@@ -973,7 +947,7 @@ func (s *Server) putTradeCursor(w http.ResponseWriter, r *http.Request, sessionI
 		s.publishTradeEvent(browse, reservation, "trade_cursor", payload)
 		return onlineOutcome{status: http.StatusNoContent}
 	}()
-	s.identityMu.Unlock()
+	unlock()
 	s.finishOnline(w, r, out)
 }
 

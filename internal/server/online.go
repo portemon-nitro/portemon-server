@@ -1148,9 +1148,26 @@ func (s *Server) onlineMaintenanceLoop() {
 			}
 			m.mu.Unlock()
 			s.dispatchCloseWorks(works)
-			s.runBattleMaintenance()
-			s.runTradeExpiryPass()
-			s.runDurableCleanup()
+			// Between bounded passes, honor shutdown promptly so the
+			// maintenance join is not held by a stale tick: root
+			// cancellation (checked here) ends the pass early.
+			cleanupDone := func() bool {
+				select {
+				case <-s.rootCtx.Done():
+					return true
+				default:
+					return false
+				}
+			}
+			if !cleanupDone() {
+				s.runBattleMaintenance()
+			}
+			if !cleanupDone() {
+				s.runTradeExpiryPass()
+			}
+			if !cleanupDone() {
+				s.runDurableCleanup()
+			}
 			s.identityMu.Unlock()
 		}
 	}
@@ -1299,7 +1316,8 @@ func (s *Server) createPresence(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.identityMu.Lock()
+	unlock := s.lockIdentity()
+	defer unlock()
 	out := func() onlineOutcome {
 		p, gateErr, retry := s.gateCheck(r, true)
 		if gateErr != nil {
@@ -1400,12 +1418,13 @@ func (s *Server) createPresence(w http.ResponseWriter, r *http.Request) {
 		}
 		return onlineOutcome{status: reply.status, body: reply.body}
 	}()
-	s.identityMu.Unlock()
+	unlock()
 	s.finishOnline(w, r, out)
 }
 
 func (s *Server) getOwnPresence(w http.ResponseWriter, r *http.Request) {
-	s.identityMu.Lock()
+	unlock := s.lockIdentity()
+	defer unlock()
 	out := func() onlineOutcome {
 		p, gateErr, retry := s.gateCheck(r, false)
 		if gateErr != nil {
@@ -1436,12 +1455,13 @@ func (s *Server) getOwnPresence(w http.ResponseWriter, r *http.Request) {
 		}
 		return onlineOutcome{status: http.StatusOK, body: body}
 	}()
-	s.identityMu.Unlock()
+	unlock()
 	s.finishOnline(w, r, out)
 }
 
 func (s *Server) getPresenceSnapshot(w http.ResponseWriter, r *http.Request, presenceID string) {
-	s.identityMu.Lock()
+	unlock := s.lockIdentity()
+	defer unlock()
 	out := func() onlineOutcome {
 		p, gateErr, retry := s.gateCheck(r, false)
 		if gateErr != nil {
@@ -1481,7 +1501,7 @@ func (s *Server) getPresenceSnapshot(w http.ResponseWriter, r *http.Request, pre
 		}
 		return onlineOutcome{status: http.StatusOK, body: body}
 	}()
-	s.identityMu.Unlock()
+	unlock()
 	s.finishOnline(w, r, out)
 }
 
@@ -1513,7 +1533,8 @@ func (s *Server) putAdvertisement(w http.ResponseWriter, r *http.Request, presen
 		s.writeError(w, r, err)
 		return
 	}
-	s.identityMu.Lock()
+	unlock := s.lockIdentity()
+	defer unlock()
 	out := func() onlineOutcome {
 		p, gateErr, retry := s.gateCheck(r, true)
 		if gateErr != nil {
@@ -1566,7 +1587,7 @@ func (s *Server) putAdvertisement(w http.ResponseWriter, r *http.Request, presen
 		}
 		return onlineOutcome{status: reply.status, body: reply.body}
 	}()
-	s.identityMu.Unlock()
+	unlock()
 	s.finishOnline(w, r, out)
 }
 
@@ -1575,7 +1596,8 @@ func (s *Server) deletePresence(w http.ResponseWriter, r *http.Request, presence
 		s.writeError(w, r, invalidRequest("DELETE requests must not carry a body"))
 		return
 	}
-	s.identityMu.Lock()
+	unlock := s.lockIdentity()
+	defer unlock()
 	out := func() onlineOutcome {
 		p, gateErr, retry := s.gateCheck(r, true)
 		if gateErr != nil {
@@ -1625,6 +1647,6 @@ func (s *Server) deletePresence(w http.ResponseWriter, r *http.Request, presence
 		}
 		return onlineOutcome{status: reply.status, body: reply.body}
 	}()
-	s.identityMu.Unlock()
+	unlock()
 	s.finishOnline(w, r, out)
 }

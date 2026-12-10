@@ -180,8 +180,9 @@ func tradeHeadTx(ctx context.Context, tx *sql.Tx, accountID, playthroughID strin
 }
 
 // ensurePlaythroughTx creates an absent playthrough identity at
-// trade head zero when the account identity cap permits it.
-func ensurePlaythroughTx(ctx context.Context, tx *sql.Tx, accountID, playthroughID string) error {
+// trade head zero when the account identity cap permits it. New
+// rows are persistent growth, so they pass physical admission.
+func (s *Server) ensurePlaythroughTx(ctx context.Context, tx *sql.Tx, accountID, playthroughID string) error {
 	var count int
 	if err := tx.QueryRowContext(ctx,
 		"SELECT COUNT(*) FROM playthroughs WHERE account_id = ?", accountID).Scan(&count); err != nil {
@@ -198,6 +199,9 @@ func ensurePlaythroughTx(ctx context.Context, tx *sql.Tx, accountID, playthrough
 	}
 	if count >= maxPlaythroughIDs {
 		return quotaError("playthrough identity limit reached")
+	}
+	if err := s.checkPhysicalReserveFor(metadataGrowthHeadroom); err != nil {
+		return err
 	}
 	_, err := tx.ExecContext(ctx,
 		"INSERT INTO playthroughs (account_id, playthrough_id, trade_seq, active_trade_id) VALUES (?, ?, 0, NULL)",
@@ -244,7 +248,7 @@ func (s *Server) ensureOnlinePlaythrough(ctx context.Context, p principal, playt
 				errConflict.Details["trade_seq"] = "0"
 				return errConflict
 			}
-			return ensurePlaythroughTx(ctx, tx, p.accountID, playthroughID)
+			return s.ensurePlaythroughTx(ctx, tx, p.accountID, playthroughID)
 		}
 		if headErr != nil {
 			return headErr
@@ -285,23 +289,75 @@ func tradeHistoryConflictError(head tradeHead) *apiError {
 // physicalReserveBytes is kept free on the data filesystem for
 // WAL growth, small terminal transactions, and recovery work.
 // It is a floor, not a disk-size assumption: logical budgets
-// must still be sized against the measured filesystem.
+// must still be sized against the measured filesystem, and
+// backup staging/cache/restore headroom is budgeted outside the
+// application (see docs/deployment.md and docs/backup-and-recovery.md).
 const physicalReserveBytes = 32 << 20
+
+// emergencyReserveBytes is the smaller floor account recovery
+// (which revokes every old device and issues one new row) may
+// dip into. Essential revocation and terminal trade transitions
+// are never reserve-gated at all.
+const emergencyReserveBytes = 4 << 20
+
+// metadataGrowthHeadroom is the conservative worst-case growth
+// of one small identity/metadata row set (account+device,
+// pairing, friend edge, playthrough) including index and WAL
+// slack, charged on top of the reserve for discretionary growth.
+const metadataGrowthHeadroom = 1 << 20
 
 func spaceWithinReserve(freeBytes, reserveBytes int64) bool {
 	return freeBytes >= reserveBytes
 }
 
-func (s *Server) checkPhysicalReserve() error {
-	if s == nil || s.cfg.DataDir == "" {
-		return nil
+func (s *Server) physicalFreeBytes() (int64, error) {
+	if s.freeSpace != nil {
+		return s.freeSpace()
 	}
 	var stat syscall.Statfs_t
 	if err := syscall.Statfs(s.cfg.DataDir, &stat); err != nil {
+		return 0, err
+	}
+	return int64(stat.Bavail) * int64(stat.Bsize), nil
+}
+
+// checkPhysicalReserveFor refuses discretionary persistent growth
+// unless the data filesystem holds the reserve plus the given
+// worst-case growth headroom for this operation. It is the common
+// admission predicate for new accounts/devices/pairings, friend
+// edges, playthrough identities, save versions, and trade
+// reservations/offers.
+func (s *Server) checkPhysicalReserveFor(headroom int64) error {
+	if s == nil || (s.freeSpace == nil && s.cfg.DataDir == "") {
+		return nil
+	}
+	free, err := s.physicalFreeBytes()
+	if err != nil {
 		return err
 	}
-	free := int64(stat.Bavail) * int64(stat.Bsize)
-	if !spaceWithinReserve(free, physicalReserveBytes) {
+	if !spaceWithinReserve(free, physicalReserveBytes+headroom) {
+		return quotaError("storage reserve reached")
+	}
+	return nil
+}
+
+func (s *Server) checkPhysicalReserve() error {
+	return s.checkPhysicalReserveFor(0)
+}
+
+// checkEmergencyReserve applies only the small emergency floor.
+// Account recovery uses it deliberately: replacing credentials
+// must stay possible below the discretionary reserve, but never
+// on a filesystem with effectively nothing left.
+func (s *Server) checkEmergencyReserve() error {
+	if s == nil || (s.freeSpace == nil && s.cfg.DataDir == "") {
+		return nil
+	}
+	free, err := s.physicalFreeBytes()
+	if err != nil {
+		return err
+	}
+	if !spaceWithinReserve(free, emergencyReserveBytes) {
 		return quotaError("storage reserve reached")
 	}
 	return nil
@@ -464,7 +520,14 @@ func (s *Server) putSave(w http.ResponseWriter, r *http.Request, saveID string) 
 	budget := storageBudget(s.cfg.StorageBudgetBytes)
 	reply, writeErr := s.writeOnce(r.Context(), p, http.MethodPut, r.URL.Path, key, rawBody, func(tx *sql.Tx) (mutationReply, error) {
 		ctx := r.Context()
-		if err := ensurePlaythroughTx(ctx, tx, p.accountID, saveID); err != nil {
+		// A new version grows the files by up to the payload;
+		// charge that worst case against the reserve before any
+		// insert (the in-transaction quota check below re-checks
+		// against the live filesystem as the WAL grows).
+		if err := s.checkPhysicalReserveFor(int64(len(env.payload))); err != nil {
+			return mutationReply{}, err
+		}
+		if err := s.ensurePlaythroughTx(ctx, tx, p.accountID, saveID); err != nil {
 			return mutationReply{}, err
 		}
 		head, err := tradeHeadTx(ctx, tx, p.accountID, saveID)
@@ -761,6 +824,31 @@ func (s *Server) onlineState(ctx context.Context, accountID, playthroughID strin
 	return out, true, nil
 }
 
+// acquireDownloadSlot takes one shared large-response admission
+// slot for the expensive authenticated reads (save downloads,
+// trade outcome/history, battle report/team, party reads). The
+// slot is held from before the load through response delivery;
+// contention refuses before any expensive work starts.
+func (s *Server) acquireDownloadSlot(w http.ResponseWriter, r *http.Request) bool {
+	if s.downloadSem == nil {
+		return true
+	}
+	select {
+	case s.downloadSem <- struct{}{}:
+		return true
+	default:
+		w.Header().Set("Retry-After", "5")
+		s.writeError(w, r, newAPIError(http.StatusServiceUnavailable, "download_busy", "too many downloads are in flight", true))
+		return false
+	}
+}
+
+func (s *Server) releaseDownloadSlot() {
+	if s.downloadSem != nil {
+		<-s.downloadSem
+	}
+}
+
 func (s *Server) getSave(w http.ResponseWriter, r *http.Request, saveID string) {
 	p, ok := s.requireAuth(w, r)
 	if !ok {
@@ -775,16 +863,10 @@ func (s *Server) getSave(w http.ResponseWriter, r *http.Request, saveID string) 
 	}
 	// Bound concurrent large-response encodes and deliveries:
 	// admission is held from load through the response write.
-	if s.downloadSem != nil {
-		select {
-		case s.downloadSem <- struct{}{}:
-			defer func() { <-s.downloadSem }()
-		default:
-			w.Header().Set("Retry-After", "5")
-			s.writeError(w, r, newAPIError(http.StatusServiceUnavailable, "download_busy", "too many downloads are in flight", true))
-			return
-		}
+	if !s.acquireDownloadSlot(w, r) {
+		return
 	}
+	defer s.releaseDownloadSlot()
 	values := r.URL.Query()
 	_, hasRevision := values["revision"]
 	var requestedRevision int64

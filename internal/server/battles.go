@@ -833,7 +833,8 @@ func (s *Server) createBattle(w http.ResponseWriter, r *http.Request, sessionID 
 		s.writeError(w, r, invalidRequest("revision must be a canonical decimal string"))
 		return
 	}
-	s.identityMu.Lock()
+	unlock := s.lockIdentity()
+	defer unlock()
 	out := func() onlineOutcome {
 		p, gateErr, retry := s.gateCheckBattle(r, true)
 		if gateErr != nil {
@@ -859,7 +860,7 @@ func (s *Server) createBattle(w http.ResponseWriter, r *http.Request, sessionID 
 		}
 		return onlineOutcome{status: reply.status, body: reply.body}
 	}()
-	s.identityMu.Unlock()
+	unlock()
 	s.finishOnline(w, r, out)
 }
 
@@ -1024,7 +1025,8 @@ func (s *Server) putBattleSetup(w http.ResponseWriter, r *http.Request, battleID
 		SHA256:      *req.SHA256,
 		Diagnostics: diagnostics,
 	}
-	s.identityMu.Lock()
+	unlock := s.lockIdentity()
+	defer unlock()
 	out := func() onlineOutcome {
 		p, gateErr, retry := s.gateCheckBattle(r, true)
 		if gateErr != nil {
@@ -1040,14 +1042,15 @@ func (s *Server) putBattleSetup(w http.ResponseWriter, r *http.Request, battleID
 		}
 		return onlineOutcome{status: http.StatusOK, body: body}
 	}()
-	s.identityMu.Unlock()
+	unlock()
 	s.finishOnline(w, r, out)
 }
 
 // --- snapshot and team reads ---
 
 func (s *Server) getBattleSnapshot(w http.ResponseWriter, r *http.Request, battleID string) {
-	s.identityMu.Lock()
+	unlock := s.lockIdentity()
+	defer unlock()
 	out := func() onlineOutcome {
 		p, gateErr, retry := s.gateCheckBattle(r, false)
 		if gateErr != nil {
@@ -1067,7 +1070,7 @@ func (s *Server) getBattleSnapshot(w http.ResponseWriter, r *http.Request, battl
 		}
 		return onlineOutcome{status: http.StatusOK, body: body}
 	}()
-	s.identityMu.Unlock()
+	unlock()
 	s.finishOnline(w, r, out)
 }
 
@@ -1079,7 +1082,12 @@ type battleTeamResponseWire struct {
 }
 
 func (s *Server) getBattleTeam(w http.ResponseWriter, r *http.Request, battleID, seatText string) {
-	s.identityMu.Lock()
+	if !s.acquireDownloadSlot(w, r) {
+		return
+	}
+	defer s.releaseDownloadSlot()
+	unlock := s.lockIdentity()
+	defer unlock()
 	out := func() onlineOutcome {
 		p, gateErr, retry := s.gateCheckBattle(r, false)
 		if gateErr != nil {
@@ -1121,7 +1129,7 @@ func (s *Server) getBattleTeam(w http.ResponseWriter, r *http.Request, battleID,
 		}
 		return onlineOutcome{status: http.StatusOK, body: body}
 	}()
-	s.identityMu.Unlock()
+	unlock()
 	s.finishOnline(w, r, out)
 }
 
@@ -1357,7 +1365,8 @@ func (s *Server) postBattleBoundary(w http.ResponseWriter, r *http.Request, batt
 			Next:        next,
 		},
 	}
-	s.identityMu.Lock()
+	unlock := s.lockIdentity()
+	defer unlock()
 	out := func() onlineOutcome {
 		p, gateErr, retry := s.gateCheckBattle(r, true)
 		if gateErr != nil {
@@ -1400,7 +1409,7 @@ func (s *Server) postBattleBoundary(w http.ResponseWriter, r *http.Request, batt
 		}
 		return onlineOutcome{status: http.StatusOK, body: body}
 	}()
-	s.identityMu.Unlock()
+	unlock()
 	s.finishOnline(w, r, out)
 }
 
@@ -1578,7 +1587,8 @@ func (s *Server) postBattleChoices(w http.ResponseWriter, r *http.Request, battl
 		ChoicesBase64: *req.ChoicesBase64,
 		SHA256:        *req.SHA256,
 	}
-	s.identityMu.Lock()
+	unlock := s.lockIdentity()
+	defer unlock()
 	out := func() onlineOutcome {
 		p, gateErr, retry := s.gateCheckBattle(r, true)
 		if gateErr != nil {
@@ -1594,7 +1604,7 @@ func (s *Server) postBattleChoices(w http.ResponseWriter, r *http.Request, battl
 		}
 		return onlineOutcome{status: http.StatusOK, body: body}
 	}()
-	s.identityMu.Unlock()
+	unlock()
 	s.finishOnline(w, r, out)
 }
 
@@ -1641,7 +1651,8 @@ func (s *Server) postBattleForfeit(w http.ResponseWriter, r *http.Request, battl
 		s.writeError(w, r, err)
 		return
 	}
-	s.identityMu.Lock()
+	unlock := s.lockIdentity()
+	defer unlock()
 	out := func() onlineOutcome {
 		p, gateErr, retry := s.gateCheckBattle(r, true)
 		if gateErr != nil {
@@ -1687,7 +1698,7 @@ func (s *Server) postBattleForfeit(w http.ResponseWriter, r *http.Request, battl
 		}
 		return onlineOutcome{status: http.StatusOK, body: body}
 	}()
-	s.identityMu.Unlock()
+	unlock()
 	s.finishOnline(w, r, out)
 }
 
@@ -1713,7 +1724,8 @@ func (s *Server) postBattleAbort(w http.ResponseWriter, r *http.Request, battleI
 		return
 	}
 	reason := *req.Reason
-	s.identityMu.Lock()
+	unlock := s.lockIdentity()
+	defer unlock()
 	out := func() onlineOutcome {
 		p, gateErr, retry := s.gateCheckBattle(r, true)
 		if gateErr != nil {
@@ -1729,6 +1741,6 @@ func (s *Server) postBattleAbort(w http.ResponseWriter, r *http.Request, battleI
 		}
 		return onlineOutcome{status: http.StatusOK, body: body}
 	}()
-	s.identityMu.Unlock()
+	unlock()
 	s.finishOnline(w, r, out)
 }

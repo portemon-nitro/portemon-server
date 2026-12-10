@@ -1,0 +1,164 @@
+package server
+
+import (
+	"context"
+	"net/http"
+	"testing"
+	"time"
+
+	uuidpkg "github.com/portemon-nitro/portemon-server/internal/uuid"
+)
+
+func lockedTradeExpiryPass(t *testing.T, h *svcHandle) {
+	t.Helper()
+	h.srv.identityMu.Lock()
+	defer h.srv.identityMu.Unlock()
+	h.srv.runTradeExpiryPass()
+}
+
+// The reservation-only fault: create reserved the session
+// operation but the durable row (and the browse publication) never
+// landed. Maintenance enumerates the authoritative session
+// reservation, proves absence in the ledger, and releases exactly
+// that reservation — no create retry or session abandonment needed.
+func TestTradeMaintenanceReleasesReservationOnlyState(t *testing.T) {
+	h := startSvc(t, t.TempDir(), nil)
+	alice, _, frozen, _, _ := startTradeClients(t, h, "union_room")
+
+	tradeID := uuidpkg.New().String()
+	pAlice := principalOf(t, h, alice.acct.DeviceToken)
+	if _, err := h.srv.reserveSessionOperation(pAlice, frozen.sessionID, frozen.contractID, frozen.revision, tradeID); err != nil {
+		t.Fatalf("reserve operation: %v", err)
+	}
+	browse, ok := h.srv.browseForSession(frozen.sessionID)
+	if !ok {
+		t.Fatal("no browse for session")
+	}
+	browse.mu.Lock()
+	activeNil := browse.activeTradeID == nil
+	reservationNil := browse.reservation == nil
+	browse.mu.Unlock()
+	if !activeNil || !reservationNil {
+		t.Fatalf("precondition: browse active/reservation present = (%v, %v), want both nil", activeNil, reservationNil)
+	}
+
+	// Presence heartbeat traffic alone must not be required to
+	// free the session; one maintenance pass resolves it.
+	lockedTradeExpiryPass(t, h)
+
+	if _, found := h.srv.sessionReservationFor(frozen.sessionID, tradeID); found {
+		t.Fatal("reservation-only state still fenced after maintenance proved absence")
+	}
+	// The next round starts normally with a fresh trade ID.
+	nextID := uuidpkg.New().String()
+	_, summary := mustCreateTrade(t, h, alice, frozen, nextID)
+	if summary.State != "negotiating" {
+		t.Fatalf("next round state = %q, want negotiating", summary.State)
+	}
+}
+
+// A matching durable row is restored by maintenance itself (no
+// intervening create retry), for both live and terminal rows. A
+// repaired terminal projection keeps the settlement deadline
+// derived from the recorded decision and notifies participants
+// exactly once; terminal confirm retries never extend it.
+func TestTradeMaintenanceRestoresMatchingRows(t *testing.T) {
+	h := startSvc(t, t.TempDir(), nil)
+	clock := installOnlineClock(h)
+	alice, bob, frozen, aliceClient, bobClient := startTradeClients(t, h, "union_room")
+
+	tradeID := uuidpkg.New().String()
+	_, summary := mustCreateTrade(t, h, alice, frozen, tradeID)
+	browse, ok := h.srv.browseForSession(frozen.sessionID)
+	if !ok {
+		t.Fatal("no browse for session")
+	}
+	// Lose the live projection only (the session reservation and
+	// submitted parties remain, as after a postcommit fault).
+	browse.mu.Lock()
+	browse.activeTradeID = nil
+	browse.reservation = nil
+	browse.mu.Unlock()
+	if state := mustTradeState(t, h, alice, frozen.sessionID); state.TradeID != nil {
+		t.Fatalf("state before maintenance = %+v, want no active trade", state)
+	}
+	lockedTradeExpiryPass(t, h)
+	state := mustTradeState(t, h, alice, frozen.sessionID)
+	if state.TradeID == nil || *state.TradeID != tradeID || state.Phase != "offering" {
+		t.Fatalf("state after maintenance = %+v, want offering %s", state, tradeID)
+	}
+
+	// Drive to commit, then lose the terminal projection.
+	summary = mustOfferTrade(t, h, alice.acct.DeviceToken, tradeID, "0", "1", 0, aliceClient.records()[0])
+	summary = mustOfferTrade(t, h, bob.acct.DeviceToken, tradeID, summary.Revision, "1", 0, bobClient.records()[0])
+	preparedSHA := *summary.ManifestSHA256
+	preparedRevision := summary.Revision
+	status, data, summary := confirmTradeRaw(t, h, alice.acct.DeviceToken, tradeID, preparedRevision, preparedSHA)
+	expectStatus(t, "first confirm", status, http.StatusOK, data)
+	status, data, summary = confirmTradeRaw(t, h, bob.acct.DeviceToken, tradeID, preparedRevision, preparedSHA)
+	expectStatus(t, "second confirm", status, http.StatusOK, data)
+	if summary.State != "committed" {
+		t.Fatalf("state = %q, want committed", summary.State)
+	}
+	var terminalAt int64
+	if err := h.db.QueryRowContext(context.Background(),
+		"SELECT terminal_at FROM trades WHERE id = ?", tradeID).Scan(&terminalAt); err != nil {
+		t.Fatal(err)
+	}
+	wantDeadline := time.Unix(terminalAt, 0).Add(tradeSettlementLifetime)
+
+	headBefore := ownLastEventSeq(t, h, alice)
+	browse.mu.Lock()
+	browse.activeTradeID = nil
+	browse.reservation = nil
+	browse.roundTerminal = false
+	browse.terminalState = ""
+	browse.settleDeadline = time.Time{}
+	browse.mu.Unlock()
+
+	lockedTradeExpiryPass(t, h)
+
+	state = mustTradeState(t, h, alice, frozen.sessionID)
+	if state.Phase != "settling" {
+		t.Fatalf("phase after terminal repair = %q, want settling", state.Phase)
+	}
+	browse.mu.Lock()
+	deadline := browse.settleDeadline
+	browse.mu.Unlock()
+	if !deadline.Equal(wantDeadline) {
+		t.Fatalf("settlement deadline = %v, want %v (five minutes from recorded decision)", deadline, wantDeadline)
+	}
+	// Exactly one repair notification reached Alice's stream.
+	events := pollEventsOnce(t, h, alice, headBefore, 0)
+	count := 0
+	for _, ev := range events.Events {
+		if ev.Type == "trade_decided" {
+			count++
+			if ev.Payload["state"] != "committed" {
+				t.Fatalf("repair event state = %v, want committed", ev.Payload["state"])
+			}
+		}
+	}
+	if count != 1 {
+		t.Fatalf("trade_decided repair events = %d, want exactly 1", count)
+	}
+	headAfter := ownLastEventSeq(t, h, alice)
+	lockedTradeExpiryPass(t, h)
+	events = pollEventsOnce(t, h, alice, headAfter, 0)
+	if ev := findEvent(events, "trade_decided"); ev != nil {
+		t.Fatalf("second maintenance pass re-notified: %+v", ev)
+	}
+
+	// A later terminal confirm retry returns the decision without
+	// extending the deadline or re-notifying.
+	clock.Advance(time.Minute)
+	status, data, _ = confirmTradeRaw(t, h, alice.acct.DeviceToken, tradeID, preparedRevision, preparedSHA)
+	expectStatus(t, "terminal confirm retry", status, http.StatusOK, data)
+	browse.mu.Lock()
+	deadlineAfterRetry := browse.settleDeadline
+	browse.mu.Unlock()
+	if !deadlineAfterRetry.Equal(wantDeadline) {
+		t.Fatalf("deadline after retry = %v, want unchanged %v", deadlineAfterRetry, wantDeadline)
+	}
+	assertTradeHeads(t, h, alice, bob, 1, 1, nil, nil)
+}

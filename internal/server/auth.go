@@ -355,8 +355,12 @@ func (l *rateLimiter) reserveApproveAttempt(keys []string) (bool, int) {
 }
 
 // clientKey identifies the admission peer. A forwarded address is
-// honored only from a loopback peer; IPv6 peers coalesce to their /64.
-func clientKey(r *http.Request) string {
+// honored only from a trusted peer: a loopback transport peer, or
+// an exact configured proxy IP/CIDR (PORTEMON_TRUSTED_PROXIES).
+// Arbitrary direct clients cannot spoof it, and an unconfigured
+// private-network peer is not trusted by default. IPv6 peers
+// coalesce to their /64.
+func (s *Server) clientKey(r *http.Request) string {
 	host := r.RemoteAddr
 	if h, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
 		host = h
@@ -365,7 +369,7 @@ func clientKey(r *http.Request) string {
 	if err != nil {
 		return "unknown"
 	}
-	if addr.IsLoopback() {
+	if s.peerTrusted(addr) {
 		if forwarded := r.Header.Get("X-Forwarded-For"); forwarded != "" {
 			first, _, _ := strings.Cut(forwarded, ",")
 			if parsed, parseErr := netip.ParseAddr(strings.TrimSpace(first)); parseErr == nil {
@@ -382,4 +386,17 @@ func clientKey(r *http.Request) string {
 		raw[i] = 0
 	}
 	return netip.AddrFrom16(raw).String()
+}
+
+func (s *Server) peerTrusted(addr netip.Addr) bool {
+	if addr.IsLoopback() {
+		return true
+	}
+	peer := addr.Unmap()
+	for _, proxy := range s.cfg.TrustedProxies {
+		if proxy.Contains(peer) {
+			return true
+		}
+	}
+	return false
 }

@@ -155,7 +155,15 @@ func reportExpiredError() *apiError {
 }
 
 func (s *Server) getBattleReport(w http.ResponseWriter, r *http.Request, battleID string) {
-	s.identityMu.Lock()
+	// The report can be large: hold shared download admission from
+	// load/encode through delivery (the gateCheckBattle bucket
+	// still governs request rate inside).
+	if !s.acquireDownloadSlot(w, r) {
+		return
+	}
+	defer s.releaseDownloadSlot()
+	unlock := s.lockIdentity()
+	defer unlock()
 	out := func() onlineOutcome {
 		p, gateErr, retry := s.gateCheckBattle(r, false)
 		if gateErr != nil {
@@ -190,6 +198,6 @@ func (s *Server) getBattleReport(w http.ResponseWriter, r *http.Request, battleI
 		}
 		return onlineOutcome{status: http.StatusOK, body: body}
 	}()
-	s.identityMu.Unlock()
+	unlock()
 	s.finishOnline(w, r, out)
 }

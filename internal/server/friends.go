@@ -117,7 +117,7 @@ func (s *Server) mutualFriends(ctx context.Context, accountID string) ([]friendI
 func (s *Server) friendRegistrationAllowed(w http.ResponseWriter, r *http.Request, p principal) bool {
 	allowed, retry := s.limiter.allowKeys([]rateKey{
 		{key: "friend-reg:account:" + p.accountID, burst: 10, perMinute: 10},
-		{key: "friend-reg:ip:" + clientKey(r), burst: 10, perMinute: 10},
+		{key: "friend-reg:ip:" + s.clientKey(r), burst: 10, perMinute: 10},
 	})
 	if !allowed {
 		s.writeRateLimited(w, r, retry)
@@ -182,7 +182,8 @@ func (s *Server) putFriend(w http.ResponseWriter, r *http.Request, rawCode strin
 	var entry friendEntryResponse
 	var resultErr error
 	var targetAccountID string
-	s.identityMu.Lock()
+	unlock := s.lockIdentity()
+	defer unlock()
 	writeErr := store.Write(r.Context(), s.db, func(tx *sql.Tx) error {
 		if typed, raw := deviceValidityErr(requireDeviceValidTx(r.Context(), tx, p, s.meta.RecoveryEpoch)); raw != nil {
 			return raw
@@ -221,6 +222,14 @@ func (s *Server) putFriend(w http.ResponseWriter, r *http.Request, rawCode strin
 				resultErr = conflictError("friend_limit", "friend registration limit reached")
 				return resultErr
 			}
+			if err := s.checkPhysicalReserveFor(metadataGrowthHeadroom); err != nil {
+				if typed, raw := deviceValidityErr(err); raw != nil {
+					return raw
+				} else {
+					resultErr = typed
+					return resultErr
+				}
+			}
 			if _, execErr := tx.ExecContext(r.Context(),
 				"INSERT INTO friend_registrations (account_id, friend_account_id, created_at) VALUES (?, ?, ?)",
 				p.accountID, targetID, now); execErr != nil {
@@ -249,7 +258,7 @@ func (s *Server) putFriend(w http.ResponseWriter, r *http.Request, rawCode strin
 	if writeErr == nil && targetAccountID != "" {
 		s.dispatchCloseWorks(s.invalidateFriendPairLocked(p.accountID, targetAccountID, true))
 	}
-	s.identityMu.Unlock()
+	unlock()
 	if writeErr != nil {
 		if resultErr != nil {
 			s.writeError(w, r, resultErr)
@@ -280,7 +289,8 @@ func (s *Server) deleteFriend(w http.ResponseWriter, r *http.Request, rawCode st
 	}
 	var resultErr error
 	var targetAccountID string
-	s.identityMu.Lock()
+	unlock := s.lockIdentity()
+	defer unlock()
 	writeErr := store.Write(r.Context(), s.db, func(tx *sql.Tx) error {
 		if typed, raw := deviceValidityErr(requireDeviceValidTx(r.Context(), tx, p, s.meta.RecoveryEpoch)); raw != nil {
 			return raw
@@ -308,7 +318,7 @@ func (s *Server) deleteFriend(w http.ResponseWriter, r *http.Request, rawCode st
 	if writeErr == nil && targetAccountID != "" {
 		s.dispatchCloseWorks(s.invalidateFriendPairLocked(p.accountID, targetAccountID, false))
 	}
-	s.identityMu.Unlock()
+	unlock()
 	if writeErr != nil {
 		if resultErr != nil {
 			s.writeError(w, r, resultErr)

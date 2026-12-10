@@ -498,88 +498,101 @@ func abortTradeTx(ctx context.Context, tx *sql.Tx, tradeID, reason string, now i
 	return clearTradeReservationsTx(ctx, tx, t)
 }
 
-// markBrowseTerminal records a durable terminal decision in the
-// live browse record (if the session is still here) and starts the
-// settlement deadline. Persistence already happened; this is only
-// projection state.
-func (s *Server) markBrowseTerminal(sessionID, tradeID, state string) {
-	browse, ok := s.browseForSession(sessionID)
-	if !ok {
-		return
+// settlementDeadlineFor derives the settlement deadline from the
+// recorded terminal decision: five minutes from the decision,
+// never extended by retries, heartbeats, or repair passes.
+func (s *Server) settlementDeadlineFor(t tradeRow) time.Time {
+	if t.terminalAt != nil {
+		return time.Unix(*t.terminalAt, 0).Add(tradeSettlementLifetime)
 	}
-	browse.mu.Lock()
-	defer browse.mu.Unlock()
-	if browse.activeTradeID == nil || *browse.activeTradeID != tradeID {
-		return
-	}
-	browse.roundTerminal = true
-	browse.terminalState = state
-	browse.settleDeadline = s.now().Add(tradeSettlementLifetime)
+	return s.now().Add(tradeSettlementLifetime)
 }
 
-// reconcileTradeProjection rebuilds the live browse projection
-// from one authoritative durable row. It is the single repair
-// path for postcommit faults: a known terminal row marks the
-// round settling once (stable deadline), a live row re-acquires
-// its exact active binding, and a row that no longer matches the
-// browse (settled and refreshed, or superseded) is left alone.
-// The caller holds identityMu and no browse lock.
-func (s *Server) reconcileTradeProjection(t tradeRow) {
+// reconcileTradeProjection is the single idempotent transition
+// from a durable trade row to the live browse projection. It is
+// used by create, offer, confirmation, abort, expiry, retries,
+// and maintenance repair: a terminal row marks the round
+// settling once with the stable recorded-decision deadline, a
+// live row (re)acquires its exact active binding, and a row that
+// no longer matches the browse (settled and refreshed, or
+// superseded) is left alone. It reports whether the projection
+// changed, so callers can notify participants exactly once when
+// a decision first becomes visible live. The caller holds
+// identityMu and no browse lock.
+func (s *Server) reconcileTradeProjection(t tradeRow) bool {
 	browse, ok := s.browseForSession(t.sessionID)
 	if !ok {
-		return
+		return false
 	}
-	state := t.effectiveState(s.meta.RecoveryEpoch)
-	if state == "indeterminate" {
-		return
+	if t.effectiveState(s.meta.RecoveryEpoch) == "indeterminate" {
+		return false
 	}
 	browse.mu.Lock()
-	if browse.activeTradeID != nil && *browse.activeTradeID == t.id {
-		if tradeIsTerminal(t.state) {
+	if browse.activeTradeID != nil {
+		if *browse.activeTradeID != t.id {
+			browse.mu.Unlock()
+			return false
+		}
+		changed := false
+		if tradeIsTerminal(t.state) && !browse.roundTerminal {
 			browse.roundTerminal = true
 			browse.terminalState = t.state
-			if browse.settleDeadline.IsZero() {
-				browse.settleDeadline = s.now().Add(tradeSettlementLifetime)
-			}
+			browse.settleDeadline = s.settlementDeadlineFor(t)
+			changed = true
 		}
 		browse.mu.Unlock()
-		return
+		return changed
 	}
-	if browse.activeTradeID != nil {
-		browse.mu.Unlock()
-		return
-	}
-	// Rebuild only the exact live binding: frozen members, the
-	// submitted party revisions the row froze, and the session
-	// reservation naming this trade.
-	matches := browse.submitted[0] != nil && browse.submitted[1] != nil
-	if matches {
+	// No active binding yet: evaluate exact-restore candidates
+	// under the browse lock, then act on copies outside it.
+	members := browse.members
+	submittedMatches := browse.submitted[0] != nil && browse.submitted[1] != nil
+	if submittedMatches {
 		for seat, participant := range t.participants {
-			member := browse.members[seat]
-			if member.AccountID != participant.accountID || member.DeviceID != participant.deviceID ||
-				member.PlaythroughID != participant.playthroughID ||
+			if members[seat].AccountID != participant.accountID || members[seat].DeviceID != participant.deviceID ||
+				members[seat].PlaythroughID != participant.playthroughID ||
 				browse.submitted[seat].revision != participant.partyRevision {
-				matches = false
+				submittedMatches = false
 				break
 			}
 		}
 	}
 	reservation := cloneReservation(browse.reservation)
 	browse.mu.Unlock()
-	if !matches {
-		return
+	if reservation == nil || reservation.OperationID != t.id {
+		if found, foundOK := s.sessionReservationFor(t.sessionID, t.id); foundOK {
+			reservation = found
+		}
 	}
 	if reservation == nil || reservation.OperationID != t.id {
-		if found, ok := s.sessionReservationFor(t.sessionID, t.id); ok {
-			reservation = found
-		} else {
-			return
+		return false
+	}
+	if !submittedMatches {
+		// Fall back to the reservation's frozen seat binding: it
+		// must name the same accounts/devices/playthroughs the
+		// durable row froze, seat for seat.
+		if len(reservation.Binding.Members) != 2 {
+			return false
+		}
+		bindingMatches := true
+		for seat, participant := range t.participants {
+			bound := reservation.Binding.Members[seat]
+			if bound.AccountID != participant.accountID || bound.DeviceID != participant.deviceID ||
+				bound.PlaythroughID != participant.playthroughID ||
+				members[seat].AccountID != participant.accountID || members[seat].DeviceID != participant.deviceID ||
+				members[seat].PlaythroughID != participant.playthroughID {
+				bindingMatches = false
+				break
+			}
+		}
+		if !bindingMatches {
+			return false
 		}
 	}
 	browse.mu.Lock()
 	defer browse.mu.Unlock()
 	if browse.activeTradeID != nil {
-		return
+		return false
 	}
 	id := t.id
 	browse.activeTradeID = &id
@@ -587,14 +600,45 @@ func (s *Server) reconcileTradeProjection(t tradeRow) {
 	if tradeIsTerminal(t.state) {
 		browse.roundTerminal = true
 		browse.terminalState = t.state
-		if browse.settleDeadline.IsZero() {
-			browse.settleDeadline = s.now().Add(tradeSettlementLifetime)
-		}
+		browse.settleDeadline = s.settlementDeadlineFor(t)
 	} else {
 		browse.roundTerminal = false
 		browse.terminalState = ""
 		browse.settleDeadline = time.Time{}
 	}
+	return true
+}
+
+// projectAndNotifyTrade reconciles one durable row and, when the
+// projection newly reveals a terminal decision live, publishes
+// trade_decided once so both seats can discover the outcome
+// without polling an undisclosed trade ID.
+func (s *Server) projectAndNotifyTrade(t tradeRow) {
+	if s.reconcileTradeProjection(t) && tradeIsTerminal(t.state) {
+		if browse, ok := s.browseForSession(t.sessionID); ok {
+			s.publishTradeDecided(browse, t)
+		}
+	}
+}
+
+// detachedTradeReservations copies the exact trade-operation
+// reservations currently held by live sessions. This is the
+// session manager's existing reservation authority, enumerated
+// for maintenance recovery; no separate index is maintained.
+func (s *Server) detachedTradeReservations() []*sessionReservation {
+	m := s.online
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []*sessionReservation
+	for _, sess := range m.sessions {
+		if sess.contract.Kind == "trade" && sess.reservation != nil {
+			out = append(out, cloneReservation(sess.reservation))
+		}
+	}
+	return out
 }
 
 // reconcileTradeByID loads one trade under a bounded cleanup
@@ -607,7 +651,7 @@ func (s *Server) reconcileTradeByID(tradeID string) error {
 	if err != nil {
 		return err
 	}
-	s.reconcileTradeProjection(t)
+	s.projectAndNotifyTrade(t)
 	return nil
 }
 
@@ -732,7 +776,8 @@ func (s *Server) createTrade(w http.ResponseWriter, r *http.Request, sessionID s
 		s.writeError(w, r, invalidRequest("Idempotency-Key must equal trade_id"))
 		return
 	}
-	s.identityMu.Lock()
+	unlock := s.lockIdentity()
+	defer unlock()
 	out := func() onlineOutcome {
 		p, gateErr, retry := s.gateCheck(r, true)
 		if gateErr != nil {
@@ -789,6 +834,9 @@ func (s *Server) createTrade(w http.ResponseWriter, r *http.Request, sessionID s
 		expiresAt := now + int64(tradeNegotiationLifetime/time.Second)
 		budget := storageBudget(s.cfg.StorageBudgetBytes)
 		writeErr := store.Write(ctx, s.db, func(tx *sql.Tx) error {
+			if err := s.checkPhysicalReserveFor(tradeManifestReservation); err != nil {
+				return err
+			}
 			var existingCount int
 			if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM trades WHERE id = ?", tradeID).Scan(&existingCount); err != nil {
 				return err
@@ -918,7 +966,7 @@ func (s *Server) createTrade(w http.ResponseWriter, r *http.Request, sessionID s
 		}
 		return onlineOutcome{status: http.StatusCreated, body: body}
 	}()
-	s.identityMu.Unlock()
+	unlock()
 	s.finishOnline(w, r, out)
 }
 
@@ -989,7 +1037,8 @@ func (s *Server) putTradeOffer(w http.ResponseWriter, r *http.Request, tradeID s
 		s.writeError(w, r, parseErr)
 		return
 	}
-	s.identityMu.Lock()
+	unlock := s.lockIdentity()
+	defer unlock()
 	out := func() onlineOutcome {
 		p, gateErr, retry := s.gateCheck(r, true)
 		if gateErr != nil {
@@ -1003,16 +1052,21 @@ func (s *Server) putTradeOffer(w http.ResponseWriter, r *http.Request, tradeID s
 		if trade.effectiveState(s.meta.RecoveryEpoch) == "indeterminate" {
 			return onlineOutcome{err: tradeIndeterminateError()}
 		}
-		if p.deviceID != own.deviceID {
+		// Exact terminal replay is account-authorized (a
+		// replacement device after pairing/recovery may replay
+		// the accepted bytes); every live mutation stays bound
+		// to the original device. Indeterminate rows refuse both.
+		exactReplay := own.offerRequestHash != nil && own.offerBaseRevision != nil &&
+			slices.Equal(own.offerRequestHash, parsed.requestHash[:]) &&
+			parsed.expectedRevision == *own.offerBaseRevision
+		if p.deviceID != own.deviceID && !(exactReplay && tradeIsTerminal(trade.state)) {
 			return onlineOutcome{err: wrongDeviceTradeError()}
 		}
 		// An exact replay of the last accepted offer is durable
 		// state, not live browse state: answer it before any
 		// snapshot or session checks so a lost response after
 		// settlement or closure still replays the summary.
-		if own.offerRequestHash != nil && own.offerBaseRevision != nil &&
-			slices.Equal(own.offerRequestHash, parsed.requestHash[:]) &&
-			parsed.expectedRevision == *own.offerBaseRevision {
+		if exactReplay {
 			body, encErr := s.tradeSummaryBody(trade, p.accountID)
 			if encErr != nil {
 				return onlineOutcome{err: encErr}
@@ -1094,6 +1148,9 @@ func (s *Server) putTradeOffer(w http.ResponseWriter, r *http.Request, tradeID s
 			if ownHead.activeTradeID == nil || *ownHead.activeTradeID != tradeID || ownHead.tradeSeq != ownNow.expectedTradeSeq {
 				return conflictError("trade_pending", "playthrough trade head has moved")
 			}
+			if err := s.checkPhysicalReserveFor(int64(len(record)) + tradeManifestReservation); err != nil {
+				return err
+			}
 			if _, execErr := tx.ExecContext(ctx,
 				`UPDATE trade_participants
 				 SET party_slot = ?, mon_schema = ?, mon_blob = ?, mon_sha256 = ?,
@@ -1166,8 +1223,7 @@ func (s *Server) putTradeOffer(w http.ResponseWriter, r *http.Request, tradeID s
 		}
 		if expiredAbort {
 			if expired, loadErr := s.loadTrade(ctx, tradeID); loadErr == nil {
-				s.markBrowseTerminal(expired.sessionID, tradeID, "aborted")
-				s.publishTradeDecided(browse, expired)
+				s.projectAndNotifyTrade(expired)
 			}
 			return onlineOutcome{err: conflictError("trade_expired", "trade negotiation has expired")}
 		}
@@ -1199,7 +1255,7 @@ func (s *Server) putTradeOffer(w http.ResponseWriter, r *http.Request, tradeID s
 		}
 		return onlineOutcome{status: http.StatusOK, body: body}
 	}()
-	s.identityMu.Unlock()
+	unlock()
 	s.finishOnline(w, r, out)
 }
 
@@ -1237,7 +1293,8 @@ func (s *Server) confirmTrade(w http.ResponseWriter, r *http.Request, tradeID st
 		s.writeError(w, r, invalidRequest("revision must be a canonical decimal string"))
 		return
 	}
-	s.identityMu.Lock()
+	unlock := s.lockIdentity()
+	defer unlock()
 	out := func() onlineOutcome {
 		p, gateErr, retry := s.gateCheck(r, true)
 		if gateErr != nil {
@@ -1251,14 +1308,20 @@ func (s *Server) confirmTrade(w http.ResponseWriter, r *http.Request, tradeID st
 		if trade.effectiveState(s.meta.RecoveryEpoch) == "indeterminate" {
 			return onlineOutcome{err: tradeIndeterminateError()}
 		}
-		if p.deviceID != own.deviceID {
+		// Exact terminal confirm replay is account-authorized
+		// independently of the live session and bound device;
+		// nonterminal confirmation requires the bound device.
+		terminalReplay := tradeIsTerminal(trade.state) &&
+			confirmReplayMatches(trade, requestRevision, *req.ManifestSHA256)
+		if p.deviceID != own.deviceID && !terminalReplay {
 			return onlineOutcome{err: wrongDeviceTradeError()}
 		}
 		if tradeIsTerminal(trade.state) {
-			if confirmReplayMatches(trade, requestRevision, *req.ManifestSHA256) {
-				// Repair a projection missed after commit, then
+			if terminalReplay {
+				// Repair a projection missed after commit (stable
+				// settlement deadline, one notification), then
 				// return the recorded decision unchanged.
-				s.markBrowseTerminal(trade.sessionID, tradeID, trade.state)
+				s.projectAndNotifyTrade(trade)
 				body, encErr := s.tradeSummaryBody(trade, p.accountID)
 				if encErr != nil {
 					return onlineOutcome{err: encErr}
@@ -1276,11 +1339,9 @@ func (s *Server) confirmTrade(w http.ResponseWriter, r *http.Request, tradeID st
 		}
 		browse, _ := s.browseForSession(trade.sessionID)
 		now := s.now().Unix()
-		committedNow := false
 		firstConfirm := false
 		expiredAbort := false
 		writeErr := store.Write(ctx, s.db, func(tx *sql.Tx) error {
-			committedNow = false
 			firstConfirm = false
 			expiredAbort = false
 			current, loadErr := loadTradeWith(ctx, tx, tradeID)
@@ -1370,7 +1431,6 @@ func (s *Server) confirmTrade(w http.ResponseWriter, r *http.Request, tradeID st
 			if affected != 1 {
 				return conflictError("trade_conflict", "trade revision has moved")
 			}
-			committedNow = true
 			return nil
 		})
 		if writeErr != nil {
@@ -1383,8 +1443,7 @@ func (s *Server) confirmTrade(w http.ResponseWriter, r *http.Request, tradeID st
 		}
 		if expiredAbort {
 			if expired, loadErr := s.loadTrade(ctx, tradeID); loadErr == nil && expired.state == "aborted" {
-				s.markBrowseTerminal(expired.sessionID, tradeID, "aborted")
-				s.publishTradeDecided(browse, expired)
+				s.projectAndNotifyTrade(expired)
 			}
 			return onlineOutcome{err: conflictError("trade_expired", "trade negotiation has expired")}
 		}
@@ -1407,19 +1466,17 @@ func (s *Server) confirmTrade(w http.ResponseWriter, r *http.Request, tradeID st
 			})
 			s.publishTradeEvent(browse, nil, "trade_confirmed", payload)
 		}
-		if committedNow {
-			s.markBrowseTerminal(updated.sessionID, tradeID, "committed")
-			s.publishTradeDecided(browse, updated)
-		} else if tradeIsTerminal(updated.state) {
-			s.reconcileTradeProjection(updated)
-		}
+		// The single projection transition publishes the decision
+		// exactly once when it first becomes visible live; retries
+		// neither re-notify nor move the settlement deadline.
+		s.projectAndNotifyTrade(updated)
 		body, encErr := s.tradeSummaryBody(updated, p.accountID)
 		if encErr != nil {
 			return onlineOutcome{err: encErr}
 		}
 		return onlineOutcome{status: http.StatusOK, body: body}
 	}()
-	s.identityMu.Unlock()
+	unlock()
 	s.finishOnline(w, r, out)
 }
 
@@ -1443,7 +1500,8 @@ func (s *Server) abortTrade(w http.ResponseWriter, r *http.Request, tradeID stri
 		s.writeError(w, r, invalidRequest("reason must be user_cancel"))
 		return
 	}
-	s.identityMu.Lock()
+	unlock := s.lockIdentity()
+	defer unlock()
 	out := func() onlineOutcome {
 		p, gateErr, retry := s.gateCheck(r, true)
 		if gateErr != nil {
@@ -1451,7 +1509,7 @@ func (s *Server) abortTrade(w http.ResponseWriter, r *http.Request, tradeID stri
 		}
 		return s.abortTradeOutcome(r, p, tradeID)
 	}()
-	s.identityMu.Unlock()
+	unlock()
 	s.finishOnline(w, r, out)
 }
 
@@ -1493,9 +1551,7 @@ func (s *Server) abortTradeOutcome(r *http.Request, p principal, tradeID string)
 		_ = s.reconcileTradeByID(tradeID)
 		return onlineOutcome{err: tradeOutcomeUnknownError(tradeID)}
 	}
-	browse, _ := s.browseForSession(updated.sessionID)
-	s.markBrowseTerminal(updated.sessionID, tradeID, "aborted")
-	s.publishTradeDecided(browse, updated)
+	s.projectAndNotifyTrade(updated)
 	body, encErr := s.tradeSummaryBody(updated, p.accountID)
 	if encErr != nil {
 		return onlineOutcome{err: encErr}
@@ -1514,6 +1570,18 @@ func (s *Server) readTradeOutcome(w http.ResponseWriter, r *http.Request, tradeI
 	if !ok {
 		return
 	}
+	// Outcome reads are recovery-critical but not free: they charge
+	// the ordinary authenticated read bucket and hold shared
+	// download admission from load through delivery, so a burst of
+	// outcome polls cannot starve live traffic. Durable outcomes
+	// stay queryable after the retry interval.
+	if !s.normalAllowed(w, r, p) {
+		return
+	}
+	if !s.acquireDownloadSlot(w, r) {
+		return
+	}
+	defer s.releaseDownloadSlot()
 	trade, _, _, loadAPI := s.loadTradeForCaller(r.Context(), tradeID, p.accountID)
 	if loadAPI != nil {
 		s.writeError(w, r, loadAPI)
@@ -1558,7 +1626,8 @@ func (s *Server) acknowledgeTradeApplication(w http.ResponseWriter, r *http.Requ
 		s.writeError(w, r, invalidRequest("trade_seq must be a canonical decimal string"))
 		return
 	}
-	s.identityMu.Lock()
+	unlock := s.lockIdentity()
+	defer unlock()
 	out := func() onlineOutcome {
 		p, gateErr, retry := s.gateCheck(r, true)
 		if gateErr != nil {
@@ -1634,7 +1703,7 @@ func (s *Server) acknowledgeTradeApplication(w http.ResponseWriter, r *http.Requ
 		}
 		return onlineOutcome{status: http.StatusOK, body: body}
 	}()
-	s.identityMu.Unlock()
+	unlock()
 	s.finishOnline(w, r, out)
 }
 
@@ -1652,6 +1721,13 @@ func (s *Server) listTradeHistory(w http.ResponseWriter, r *http.Request, playth
 	if !ok {
 		return
 	}
+	if !s.normalAllowed(w, r, p) {
+		return
+	}
+	if !s.acquireDownloadSlot(w, r) {
+		return
+	}
+	defer s.releaseDownloadSlot()
 	if !canonicalUUID(playthroughID) {
 		s.writeError(w, r, invalidRequest("playthrough_id must be a canonical UUID"))
 		return
@@ -1730,17 +1806,26 @@ func (s *Server) listTradeHistory(w http.ResponseWriter, r *http.Request, playth
 		v := active.String
 		out.ActiveTradeID = &v
 	}
-	measure := func(entries []tradeSummaryWire) int {
-		body, encErr := encodeReply(tradeHistoryWire{
+	// measure encodes a candidate page. A cursor is reserved in
+	// the measurement whenever further entries remain beyond the
+	// candidate, so the byte cap holds for the final body
+	// including next_after.
+	measure := func(entries []tradeSummaryWire, includeCursor bool) int {
+		page := tradeHistoryWire{
 			Trades: entries, CurrentTradeSeq: out.CurrentTradeSeq, ActiveTradeID: out.ActiveTradeID,
-		})
+		}
+		if includeCursor {
+			page.NextAfter = decimalStringPtr(9223372036854775807)
+		}
+		body, encErr := encodeReply(page)
 		if encErr != nil {
 			return int(maxOutcomeBodyLimit) + 1
 		}
 		return len(body)
 	}
 	hasMore := len(ids) > int(limit)
-	for _, id := range ids {
+	var lastIncludedSeq *int64
+	for idx, id := range ids {
 		if int64(len(out.Trades)) >= limit {
 			break
 		}
@@ -1752,24 +1837,24 @@ func (s *Server) listTradeHistory(w http.ResponseWriter, r *http.Request, playth
 		}
 		summary := buildTradeSummary(trade, p.accountID, s.meta.RecoveryEpoch)
 		candidate := append(slices.Clone(out.Trades), summary)
-		if len(out.Trades) > 0 && measure(candidate) > int(maxOutcomeBodyLimit) {
+		if len(out.Trades) > 0 && measure(candidate, idx < len(ids)-1) > int(maxOutcomeBodyLimit) {
 			hasMore = true
 			break
 		}
 		out.Trades = candidate
+		// The cursor comes from the checkpoint already loaded for
+		// this page; do not reload the last trade to rediscover it.
+		if own, _ := trade.participantByAccount(p.accountID); own != nil && own.resultingTradeSeq != nil {
+			seq := *own.resultingTradeSeq
+			lastIncludedSeq = &seq
+		}
 	}
 	if len(out.Trades) < len(ids) && int64(len(out.Trades)) < limit {
 		// Trimmed by the encoded-size bound.
 		hasMore = true
 	}
-	if hasMore && len(out.Trades) > 0 {
-		last := out.Trades[len(out.Trades)-1]
-		trade, loadErr := s.loadTrade(ctx, last.TradeID)
-		if loadErr == nil {
-			if own, _ := trade.participantByAccount(p.accountID); own != nil && own.resultingTradeSeq != nil {
-				out.NextAfter = decimalStringPtr(*own.resultingTradeSeq)
-			}
-		}
+	if hasMore && len(out.Trades) > 0 && lastIncludedSeq != nil {
+		out.NextAfter = decimalStringPtr(*lastIncludedSeq)
 	}
 	s.writeJSON(w, r, http.StatusOK, out)
 }

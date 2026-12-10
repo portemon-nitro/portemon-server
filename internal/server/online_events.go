@@ -120,7 +120,22 @@ func (m *onlineManager) withReceipt(p principal, method, path, key string, rawBo
 	}
 	m.receiptReserved += maxReceiptBodyBytes
 	m.mu.Unlock()
+	// The reservation is released on every exit path — error,
+	// success store, and panic alike: the deferred cleanup runs
+	// unless the success store below already released it.
+	reserved := true
+	defer func() {
+		if reserved {
+			m.mu.Lock()
+			m.receiptReserved -= maxReceiptBodyBytes
+			m.mu.Unlock()
+		}
+	}()
 	releaseReservation := func() {
+		if !reserved {
+			return
+		}
+		reserved = false
 		m.mu.Lock()
 		m.receiptReserved -= maxReceiptBodyBytes
 		m.mu.Unlock()
@@ -138,6 +153,7 @@ func (m *onlineManager) withReceipt(p principal, method, path, key string, rawBo
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.receiptReserved -= maxReceiptBodyBytes
+	reserved = false
 	m.purgeReceiptsLocked(m.now())
 	if existing, ok := m.receipts[lookupKey]; ok {
 		hash := receiptHash(rawBody)
@@ -247,10 +263,11 @@ func (s *Server) pollEvents(w http.ResponseWriter, r *http.Request, presenceID s
 	// Phase 1: current authorization, cursor validation, and
 	// waiter registration happen atomically under the gate and
 	// manager mutex. No lock is held across the wait.
-	s.identityMu.Lock()
+	unlock := s.lockIdentity()
+	defer unlock()
 	p, gateErr, retry := s.gateCheck(r, false)
 	if gateErr != nil {
-		s.identityMu.Unlock()
+		unlock()
 		w.Header().Set("Retry-After", strconv.Itoa(maxInt(retry, 0)))
 		s.writeError(w, r, gateErr)
 		return
@@ -261,28 +278,28 @@ func (s *Server) pollEvents(w http.ResponseWriter, r *http.Request, presenceID s
 	if future {
 		m.mu.Unlock()
 		s.dispatchCloseWorks(works)
-		s.identityMu.Unlock()
+		unlock()
 		s.writeError(w, r, invalidRequest("event cursor is ahead of the stream"))
 		return
 	}
 	if pres == nil {
 		m.mu.Unlock()
 		s.dispatchCloseWorks(works)
-		s.identityMu.Unlock()
+		unlock()
 		s.writeError(w, r, notFoundError())
 		return
 	}
 	if stranded {
 		m.mu.Unlock()
 		s.dispatchCloseWorks(append(works, closeWork...))
-		s.identityMu.Unlock()
+		unlock()
 		s.writeError(w, r, newAPIError(http.StatusGone, "event_cursor_expired", "event cursor has expired", false))
 		return
 	}
 	if _, busy := m.pollByDevice[p.deviceID]; busy {
 		m.mu.Unlock()
 		s.dispatchCloseWorks(works)
-		s.identityMu.Unlock()
+		unlock()
 		s.writeError(w, r, conflictError("poll_in_progress", "another poll is already in progress for this device"))
 		return
 	}
@@ -299,7 +316,7 @@ func (s *Server) pollEvents(w http.ResponseWriter, r *http.Request, presenceID s
 	hasEvents := pres.lastSeq > after
 	m.mu.Unlock()
 	s.dispatchCloseWorks(works)
-	s.identityMu.Unlock()
+	unlock()
 
 	freePermit := func() {
 		m.mu.Lock()
@@ -324,12 +341,13 @@ func (s *Server) pollEvents(w http.ResponseWriter, r *http.Request, presenceID s
 
 	// Phase 2: fresh authorization under the gate before any
 	// authorized data is copied out.
-	s.identityMu.Lock()
+	unlockPhase2 := s.lockIdentity()
+	defer unlockPhase2()
 	token, _ := bearerToken(r, "Bearer")
 	fresh, authErr := s.authenticate(r.Context(), token)
 	if authErr != nil {
 		freePermit()
-		s.identityMu.Unlock()
+		unlockPhase2()
 		var apiErr *apiError
 		if errors.As(authErr, &apiErr) {
 			s.writeError(w, r, apiErr)
@@ -345,7 +363,7 @@ func (s *Server) pollEvents(w http.ResponseWriter, r *http.Request, presenceID s
 		m.mu.Unlock()
 		s.dispatchCloseWorks(works)
 		freePermit()
-		s.identityMu.Unlock()
+		unlockPhase2()
 		s.writeError(w, r, invalidRequest("event cursor is ahead of the stream"))
 		return
 	}
@@ -353,7 +371,7 @@ func (s *Server) pollEvents(w http.ResponseWriter, r *http.Request, presenceID s
 		m.mu.Unlock()
 		s.dispatchCloseWorks(works)
 		freePermit()
-		s.identityMu.Unlock()
+		unlockPhase2()
 		s.writeError(w, r, notFoundError())
 		return
 	}
@@ -361,7 +379,7 @@ func (s *Server) pollEvents(w http.ResponseWriter, r *http.Request, presenceID s
 		m.mu.Unlock()
 		s.dispatchCloseWorks(append(works, closeWork...))
 		freePermit()
-		s.identityMu.Unlock()
+		unlockPhase2()
 		s.writeError(w, r, newAPIError(http.StatusGone, "event_cursor_expired", "event cursor has expired", false))
 		return
 	}
@@ -369,7 +387,7 @@ func (s *Server) pollEvents(w http.ResponseWriter, r *http.Request, presenceID s
 		m.mu.Unlock()
 		s.dispatchCloseWorks(works)
 		freePermit()
-		s.identityMu.Unlock()
+		unlockPhase2()
 		s.writeError(w, r, invalidRequest("event cursor is ahead of the stream"))
 		return
 	}
@@ -385,7 +403,7 @@ func (s *Server) pollEvents(w http.ResponseWriter, r *http.Request, presenceID s
 	}
 	m.mu.Unlock()
 	s.dispatchCloseWorks(works)
-	s.identityMu.Unlock()
+	unlockPhase2()
 
 	body, encErr := encodeOnline(page)
 	if encErr != nil {

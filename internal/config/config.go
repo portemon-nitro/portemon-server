@@ -31,6 +31,10 @@ type Config struct {
 	PublicURL          string
 	LogLevel           slog.Level
 	StorageBudgetBytes int64
+	// TrustedProxies are the exact peer IPs/CIDRs whose
+	// X-Forwarded-For header may be honored for admission
+	// identity. Empty trusts no proxy beyond a loopback peer.
+	TrustedProxies []netip.Prefix
 }
 
 // DefaultStorageBudgetBytes bounds total retained save payload bytes
@@ -47,6 +51,7 @@ var knownKeys = map[string]bool{
 	"PORTEMON_PUBLIC_URL":           true,
 	"PORTEMON_LOG_LEVEL":            true,
 	"PORTEMON_STORAGE_BUDGET_BYTES": true,
+	"PORTEMON_TRUSTED_PROXIES":      true,
 }
 
 // Load reads and validates the environment exactly once. Unknown
@@ -115,6 +120,11 @@ func Load() (Config, error) {
 		return Config{}, fmt.Errorf("config: PORTEMON_STORAGE_BUDGET_BYTES must be a positive decimal integer")
 	}
 
+	trustedProxies, err := parseTrustedProxies(os.Getenv("PORTEMON_TRUSTED_PROXIES"))
+	if err != nil {
+		return Config{}, err
+	}
+
 	return Config{
 		Mode:               mode,
 		DataDir:            dataDir,
@@ -122,6 +132,7 @@ func Load() (Config, error) {
 		PublicURL:          publicURL,
 		LogLevel:           level,
 		StorageBudgetBytes: budget,
+		TrustedProxies:     trustedProxies,
 	}, nil
 }
 
@@ -137,15 +148,45 @@ func validateListen(listen string) error {
 	if err != nil {
 		return fmt.Errorf("config: PORTEMON_LISTEN must be host:port")
 	}
-	addr, err := netip.ParseAddr(host)
-	if err != nil || !addr.IsLoopback() {
-		return fmt.Errorf("config: PORTEMON_LISTEN host must be a loopback IP address")
+	// Any explicit IP bind is accepted: loopback for direct local
+	// development, or a container bind such as 0.0.0.0:8080 behind
+	// an infra-owned proxy on a private network. Hostnames are
+	// rejected so the bind never depends on name resolution.
+	if _, err := netip.ParseAddr(host); err != nil {
+		return fmt.Errorf("config: PORTEMON_LISTEN host must be an IP address")
 	}
 	portNum, err := strconv.Atoi(port)
 	if err != nil || portNum < 0 || portNum > 65535 {
 		return fmt.Errorf("config: PORTEMON_LISTEN port must be numeric")
 	}
 	return nil
+}
+
+// parseTrustedProxies parses the comma-separated PORTEMON_TRUSTED_PROXIES
+// list: bare IPs become host prefixes and CIDRs must be masked.
+func parseTrustedProxies(raw string) ([]netip.Prefix, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	parts := strings.Split(raw, ",")
+	proxies := make([]netip.Prefix, 0, len(parts))
+	for _, part := range parts {
+		entry := strings.TrimSpace(part)
+		if entry == "" {
+			return nil, fmt.Errorf("config: PORTEMON_TRUSTED_PROXIES entries must be IP addresses or CIDRs")
+		}
+		if addr, err := netip.ParseAddr(entry); err == nil {
+			bits := addr.BitLen()
+			proxies = append(proxies, netip.PrefixFrom(addr, bits))
+			continue
+		}
+		prefix, err := netip.ParsePrefix(entry)
+		if err != nil || prefix != prefix.Masked() {
+			return nil, fmt.Errorf("config: PORTEMON_TRUSTED_PROXIES entries must be IP addresses or CIDRs")
+		}
+		proxies = append(proxies, prefix)
+	}
+	return proxies, nil
 }
 
 func validatePublicURL(raw string) (string, error) {

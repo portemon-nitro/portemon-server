@@ -188,7 +188,8 @@ func (s *Server) listParticipants(w http.ResponseWriter, r *http.Request, presen
 		s.writeError(w, r, afterErr)
 		return
 	}
-	s.identityMu.Lock()
+	unlock := s.lockIdentity()
+	defer unlock()
 	out := func() onlineOutcome {
 		p, gateErr, retry := s.gateCheck(r, false)
 		if gateErr != nil {
@@ -225,7 +226,7 @@ func (s *Server) listParticipants(w http.ResponseWriter, r *http.Request, presen
 		}
 		return onlineOutcome{status: http.StatusOK, body: body}
 	}()
-	s.identityMu.Unlock()
+	unlock()
 	s.finishOnline(w, r, out)
 }
 
@@ -239,7 +240,8 @@ func (s *Server) listOnlineFriends(w http.ResponseWriter, r *http.Request, prese
 	if _, present := r.URL.Query()["after"]; present {
 		after = r.URL.Query().Get("after")
 	}
-	s.identityMu.Lock()
+	unlock := s.lockIdentity()
+	defer unlock()
 	out := func() onlineOutcome {
 		p, gateErr, retry := s.gateCheck(r, false)
 		if gateErr != nil {
@@ -312,7 +314,7 @@ func (s *Server) listOnlineFriends(w http.ResponseWriter, r *http.Request, prese
 		}
 		return onlineOutcome{status: http.StatusOK, body: body}
 	}()
-	s.identityMu.Unlock()
+	unlock()
 	s.finishOnline(w, r, out)
 }
 
@@ -327,7 +329,8 @@ func (s *Server) listFacilityGroups(w http.ResponseWriter, r *http.Request, pres
 		s.writeError(w, r, afterErr)
 		return
 	}
-	s.identityMu.Lock()
+	unlock := s.lockIdentity()
+	defer unlock()
 	out := func() onlineOutcome {
 		p, gateErr, retry := s.gateCheck(r, false)
 		if gateErr != nil {
@@ -413,7 +416,7 @@ func (s *Server) listFacilityGroups(w http.ResponseWriter, r *http.Request, pres
 		}
 		return onlineOutcome{status: http.StatusOK, body: body}
 	}()
-	s.identityMu.Unlock()
+	unlock()
 	s.finishOnline(w, r, out)
 }
 
@@ -436,7 +439,8 @@ func (s *Server) shareFriendCode(w http.ResponseWriter, r *http.Request, presenc
 		s.writeError(w, r, invalidRequest("recipient_id must be a canonical UUID"))
 		return
 	}
-	s.identityMu.Lock()
+	unlock := s.lockIdentity()
+	defer unlock()
 	out := func() onlineOutcome {
 		p, gateErr, retry := s.gateCheck(r, true)
 		if gateErr != nil {
@@ -525,7 +529,7 @@ func (s *Server) shareFriendCode(w http.ResponseWriter, r *http.Request, presenc
 		}
 		return onlineOutcome{status: reply.status, body: reply.body}
 	}()
-	s.identityMu.Unlock()
+	unlock()
 	s.finishOnline(w, r, out)
 }
 

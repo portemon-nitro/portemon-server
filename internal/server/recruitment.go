@@ -420,7 +420,8 @@ func (s *Server) createGroup(w http.ResponseWriter, r *http.Request, presenceID 
 	// depends on kind/format pairs that are unambiguous, so the
 	// handler rechecks it there.
 
-	s.identityMu.Lock()
+	unlock := s.lockIdentity()
+	defer unlock()
 	out := func() onlineOutcome {
 		p, gateErr, retry := s.gateCheck(r, true)
 		if gateErr != nil {
@@ -582,7 +583,7 @@ func (s *Server) createGroup(w http.ResponseWriter, r *http.Request, presenceID 
 		}
 		return onlineOutcome{status: reply.status, body: reply.body}
 	}()
-	s.identityMu.Unlock()
+	unlock()
 	s.finishOnline(w, r, out)
 }
 
@@ -598,7 +599,8 @@ func presenceFacilityHint(kind, format string) string {
 }
 
 func (s *Server) getGroup(w http.ResponseWriter, r *http.Request, groupID string) {
-	s.identityMu.Lock()
+	unlock := s.lockIdentity()
+	defer unlock()
 	out := func() onlineOutcome {
 		p, gateErr, retry := s.gateCheck(r, false)
 		if gateErr != nil {
@@ -637,7 +639,7 @@ func (s *Server) getGroup(w http.ResponseWriter, r *http.Request, groupID string
 		}
 		return onlineOutcome{status: http.StatusOK, body: body}
 	}()
-	s.identityMu.Unlock()
+	unlock()
 	s.finishOnline(w, r, out)
 }
 
@@ -665,7 +667,8 @@ func (s *Server) createInvitation(w http.ResponseWriter, r *http.Request, groupI
 		s.writeError(w, r, invalidRequest("revision must be a canonical decimal string"))
 		return
 	}
-	s.identityMu.Lock()
+	unlock := s.lockIdentity()
+	defer unlock()
 	out := func() onlineOutcome {
 		p, gateErr, retry := s.gateCheck(r, true)
 		if gateErr != nil {
@@ -798,7 +801,7 @@ func (s *Server) createInvitation(w http.ResponseWriter, r *http.Request, groupI
 		}
 		return onlineOutcome{status: reply.status, body: reply.body}
 	}()
-	s.identityMu.Unlock()
+	unlock()
 	s.finishOnline(w, r, out)
 }
 
@@ -821,7 +824,8 @@ func (s *Server) createApplication(w http.ResponseWriter, r *http.Request, group
 		s.writeError(w, r, invalidRequest("revision is required"))
 		return
 	}
-	s.identityMu.Lock()
+	unlock := s.lockIdentity()
+	defer unlock()
 	out := func() onlineOutcome {
 		p, gateErr, retry := s.gateCheck(r, true)
 		if gateErr != nil {
@@ -970,7 +974,7 @@ func (s *Server) createApplication(w http.ResponseWriter, r *http.Request, group
 		}
 		return onlineOutcome{status: reply.status, body: reply.body}
 	}()
-	s.identityMu.Unlock()
+	unlock()
 	s.finishOnline(w, r, out)
 }
 
@@ -983,7 +987,8 @@ func (m *onlineManager) compactLocked(pres *presence) compactParticipantWire {
 }
 
 func (s *Server) listRequests(w http.ResponseWriter, r *http.Request, presenceID string) {
-	s.identityMu.Lock()
+	unlock := s.lockIdentity()
+	defer unlock()
 	out := func() onlineOutcome {
 		p, gateErr, retry := s.gateCheck(r, false)
 		if gateErr != nil {
@@ -1043,7 +1048,7 @@ func (s *Server) listRequests(w http.ResponseWriter, r *http.Request, presenceID
 		}
 		return onlineOutcome{status: http.StatusOK, body: body}
 	}()
-	s.identityMu.Unlock()
+	unlock()
 	s.finishOnline(w, r, out)
 }
 
@@ -1066,7 +1071,8 @@ func (s *Server) replyRequest(w http.ResponseWriter, r *http.Request, requestID 
 		s.writeError(w, r, invalidRequest("accept is required"))
 		return
 	}
-	s.identityMu.Lock()
+	unlock := s.lockIdentity()
+	defer unlock()
 	out := func() onlineOutcome {
 		p, gateErr, retry := s.gateCheck(r, true)
 		if gateErr != nil {
@@ -1244,7 +1250,7 @@ func (s *Server) replyRequest(w http.ResponseWriter, r *http.Request, requestID 
 		}
 		return onlineOutcome{status: reply.status, body: reply.body}
 	}()
-	s.identityMu.Unlock()
+	unlock()
 	s.finishOnline(w, r, out)
 }
 
@@ -1253,7 +1259,8 @@ func (s *Server) deleteRequest(w http.ResponseWriter, r *http.Request, requestID
 		s.writeError(w, r, invalidRequest("DELETE requests must not carry a body"))
 		return
 	}
-	s.identityMu.Lock()
+	unlock := s.lockIdentity()
+	defer unlock()
 	out := func() onlineOutcome {
 		p, gateErr, retry := s.gateCheck(r, true)
 		if gateErr != nil {
@@ -1293,7 +1300,7 @@ func (s *Server) deleteRequest(w http.ResponseWriter, r *http.Request, requestID
 		}
 		return onlineOutcome{status: reply.status, body: reply.body}
 	}()
-	s.identityMu.Unlock()
+	unlock()
 	s.finishOnline(w, r, out)
 }
 
@@ -1302,7 +1309,8 @@ func (s *Server) deleteGroupMember(w http.ResponseWriter, r *http.Request, group
 		s.writeError(w, r, invalidRequest("DELETE requests must not carry a body"))
 		return
 	}
-	s.identityMu.Lock()
+	unlock := s.lockIdentity()
+	defer unlock()
 	out := func() onlineOutcome {
 		p, gateErr, retry := s.gateCheck(r, true)
 		if gateErr != nil {
@@ -1361,7 +1369,7 @@ func (s *Server) deleteGroupMember(w http.ResponseWriter, r *http.Request, group
 		}
 		return onlineOutcome{status: reply.status, body: reply.body}
 	}()
-	s.identityMu.Unlock()
+	unlock()
 	s.finishOnline(w, r, out)
 }
 
@@ -1384,7 +1392,8 @@ func (s *Server) renegotiateGroup(w http.ResponseWriter, r *http.Request, groupI
 		s.writeError(w, r, invalidRequest("revision is required"))
 		return
 	}
-	s.identityMu.Lock()
+	unlock := s.lockIdentity()
+	defer unlock()
 	out := func() onlineOutcome {
 		p, gateErr, retry := s.gateCheck(r, true)
 		if gateErr != nil {
@@ -1435,7 +1444,7 @@ func (s *Server) renegotiateGroup(w http.ResponseWriter, r *http.Request, groupI
 		}
 		return onlineOutcome{status: reply.status, body: reply.body}
 	}()
-	s.identityMu.Unlock()
+	unlock()
 	s.finishOnline(w, r, out)
 }
 
@@ -1471,7 +1480,8 @@ func (s *Server) ackGroup(w http.ResponseWriter, r *http.Request, groupID string
 			return
 		}
 	}
-	s.identityMu.Lock()
+	unlock := s.lockIdentity()
+	defer unlock()
 	out := func() onlineOutcome {
 		p, gateErr, retry := s.gateCheck(r, true)
 		if gateErr != nil {
@@ -1544,7 +1554,7 @@ func (s *Server) ackGroup(w http.ResponseWriter, r *http.Request, groupID string
 		}
 		return onlineOutcome{status: reply.status, body: reply.body}
 	}()
-	s.identityMu.Unlock()
+	unlock()
 	s.finishOnline(w, r, out)
 }
 
@@ -1568,7 +1578,8 @@ func (s *Server) startGroup(w http.ResponseWriter, r *http.Request, groupID stri
 		s.writeError(w, r, invalidRequest("revision and contract_id are required"))
 		return
 	}
-	s.identityMu.Lock()
+	unlock := s.lockIdentity()
+	defer unlock()
 	out := func() onlineOutcome {
 		p, gateErr, retry := s.gateCheck(r, true)
 		if gateErr != nil {
@@ -1713,12 +1724,13 @@ func (s *Server) startGroup(w http.ResponseWriter, r *http.Request, groupID stri
 		}
 		return onlineOutcome{status: reply.status, body: reply.body}
 	}()
-	s.identityMu.Unlock()
+	unlock()
 	s.finishOnline(w, r, out)
 }
 
 func (s *Server) getSession(w http.ResponseWriter, r *http.Request, sessionID string) {
-	s.identityMu.Lock()
+	unlock := s.lockIdentity()
+	defer unlock()
 	out := func() onlineOutcome {
 		p, gateErr, retry := s.gateCheck(r, false)
 		if gateErr != nil {
@@ -1768,7 +1780,7 @@ func (s *Server) getSession(w http.ResponseWriter, r *http.Request, sessionID st
 		}
 		return onlineOutcome{status: http.StatusOK, body: body}
 	}()
-	s.identityMu.Unlock()
+	unlock()
 	s.finishOnline(w, r, out)
 }
 
@@ -1786,7 +1798,8 @@ func (s *Server) deleteSession(w http.ResponseWriter, r *http.Request, sessionID
 		s.writeError(w, r, invalidRequest("DELETE requests must not carry a body"))
 		return
 	}
-	s.identityMu.Lock()
+	unlock := s.lockIdentity()
+	defer unlock()
 	out := func() onlineOutcome {
 		p, gateErr, retry := s.gateCheck(r, true)
 		if gateErr != nil {
@@ -1830,6 +1843,6 @@ func (s *Server) deleteSession(w http.ResponseWriter, r *http.Request, sessionID
 		}
 		return onlineOutcome{status: reply.status, body: reply.body}
 	}()
-	s.identityMu.Unlock()
+	unlock()
 	s.finishOnline(w, r, out)
 }

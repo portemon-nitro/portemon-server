@@ -491,7 +491,8 @@ minute per device with burst 3. Limited responses are 429
 `rate_limited` with `Retry-After`, and a 429 never mutates state, so a
 save retry with the same key and body is safe. Limiter keys use the
 peer IP, coalescing IPv6 to /64, or a forwarded address only when the
-peer is loopback. Limiter state holds at most 4096 entries and expires
+peer is loopback or an exact configured trusted proxy
+(`PORTEMON_TRUSTED_PROXIES`). Limiter state holds at most 4096 entries and expires
 after ten idle minutes.
 
 ## Error codes

@@ -61,7 +61,7 @@ type deviceListResponse struct {
 
 func (s *Server) issuanceAllowed(w http.ResponseWriter, r *http.Request) bool {
 	allowed, retry := s.limiter.allowKeys([]rateKey{
-		{key: "issuance:ip:" + clientKey(r), burst: 5, perMinute: 5},
+		{key: "issuance:ip:" + s.clientKey(r), burst: 5, perMinute: 5},
 		{key: "issuance:global", burst: 100, perMinute: 100},
 	})
 	if !allowed {
@@ -119,6 +119,9 @@ func (s *Server) createAccount(w http.ResponseWriter, r *http.Request) {
 	var friendCode string
 	created := false
 	writeErr := store.Write(r.Context(), s.db, func(tx *sql.Tx) error {
+		if err := s.checkPhysicalReserveFor(metadataGrowthHeadroom); err != nil {
+			return err
+		}
 		for attempt := 0; attempt < 5; attempt++ {
 			code, codeErr := newFriendCode()
 			if codeErr != nil {
@@ -198,7 +201,8 @@ func (s *Server) recoverAccount(w http.ResponseWriter, r *http.Request) {
 	now := time.Now().Unix()
 	var friendCode string
 	var resultErr error
-	s.identityMu.Lock()
+	unlock := s.lockIdentity()
+	defer unlock()
 	writeErr := store.Write(r.Context(), s.db, func(tx *sql.Tx) error {
 		var storedHash []byte
 		var storedCode string
@@ -218,6 +222,16 @@ func (s *Server) recoverAccount(w http.ResponseWriter, r *http.Request) {
 			return resultErr
 		}
 		friendCode = storedCode
+		// Recovery replaces credentials under only the small
+		// emergency budget; it is never discretionary growth.
+		if err := s.checkEmergencyReserve(); err != nil {
+			var apiErr *apiError
+			if errors.As(err, &apiErr) {
+				resultErr = apiErr
+				return resultErr
+			}
+			return err
+		}
 		if _, execErr := tx.ExecContext(r.Context(),
 			"UPDATE devices SET revoked_at = ? WHERE account_id = ? AND revoked_at IS NULL", now, *req.AccountID); execErr != nil {
 			return execErr
@@ -236,7 +250,7 @@ func (s *Server) recoverAccount(w http.ResponseWriter, r *http.Request) {
 	if writeErr == nil {
 		s.dispatchCloseWorks(s.invalidateAccountLocked(*req.AccountID, ""))
 	}
-	s.identityMu.Unlock()
+	unlock()
 	if writeErr != nil {
 		if resultErr != nil {
 			s.writeError(w, r, resultErr)
@@ -341,7 +355,8 @@ func (s *Server) revokeDevice(w http.ResponseWriter, r *http.Request, deviceID s
 	now := time.Now().Unix()
 	found := false
 	var resultErr error
-	s.identityMu.Lock()
+	unlock := s.lockIdentity()
+	defer unlock()
 	writeErr := store.Write(r.Context(), s.db, func(tx *sql.Tx) error {
 		// The caller's own credential must still be valid inside
 		// this transaction; a stale principal cannot revoke.
@@ -375,7 +390,7 @@ func (s *Server) revokeDevice(w http.ResponseWriter, r *http.Request, deviceID s
 	if writeErr == nil {
 		s.dispatchCloseWorks(s.invalidateAccountLocked(p.accountID, deviceID))
 	}
-	s.identityMu.Unlock()
+	unlock()
 	if writeErr != nil {
 		if resultErr != nil {
 			s.writeError(w, r, resultErr)

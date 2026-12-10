@@ -68,33 +68,43 @@ how that bound surfaces to clients.
 
 ## Bounded retention
 
-Retention is bounded by the same logical byte budgets for saves
-and trades, plus a physical free-space reserve on the data
-filesystem: quota admission (checked for **every** account a
-charge touches, including both trade seats) refuses new work
-before the reserve needed for WAL, terminal transactions, and
-recovery is consumed. Logical budgets are not disk budgets;
-save payload bytes exclude indexes, metadata, and table growth,
-so size them from measured filesystem capacity.
+Retention is bounded by logical byte budgets, a physical
+free-space reserve, and bounded ephemeral cleanup — one
+account of the rules:
 
-Ephemeral durable metadata is reclaimed in bounded batches from
-maintenance, never by unbounded deletes inside caller
-transactions: expired mutation receipts, expired pairings (after
-a day past expiry), and consumed pairings (after a week, keeping
-the no-double-claim answer meanwhile). Terminal trade/save
-decisions are never deleted to make room.
+- **Logical budgets.** Save payloads keep the newest five
+  revisions per playthrough under per-account and total caps.
+  Trade rounds charge 4096 bytes of metadata from creation
+  (including empty, aborted, and indeterminate rounds), the
+  actual selected-record bytes, and the manifest — reserved at
+  the 128 KiB worst case while offers are accepted, retained at
+  actual size after the decision, and split between the two
+  participant accounts by seat. Quota refusal happens before a
+  round or offer is accepted (all charged accounts checked), so
+  a later confirmation never fails on a new discretionary
+  charge.
+- **Physical reserve.** The same admission predicate charges
+  worst-case growth headroom against a 32 MiB free-space floor
+  for *every* persistent-growth path: new accounts/devices and
+  pairings, pairing claims, new friend edges, playthrough
+  identities, save versions, and trade reservations/offers.
+  Account recovery deliberately uses a smaller 4 MiB emergency
+  floor; revocation and terminal trade transitions are never
+  reserve-gated. The floor is a documented minimum safety
+  allowance, not a claim to cover full restore — WAL/checkpoint,
+  backup staging/cache, and restore headroom are operational
+  budgets sized from measured disk capacity (see
+  `docs/deployment.md` and `docs/backup-and-recovery.md`).
+  Logical budgets are not disk budgets: save payload bytes
+  exclude indexes, metadata, and table growth.
+- **Ephemeral cleanup.** Expired mutation receipts, expired
+  pairings (after a day past expiry), and consumed pairings
+  (after a week, keeping the no-double-claim answer meanwhile)
+  are reclaimed in bounded batches from maintenance, never by
+  unbounded deletes inside caller transactions. Terminal
+  trade/save decisions are never deleted to make room.
 
-Retention is bounded by the same logical byte budgets for saves
-and trades. Save payloads keep the newest five revisions per
-playthrough under per-account and total caps. Trade rounds charge
-4096 bytes of metadata from creation (including empty, aborted,
-and indeterminate rounds), the actual selected-record bytes, and
-the manifest — reserved at the 128 KiB worst case while offers
-are accepted, retained at actual size after the decision, and
-split between the two participant accounts by seat. Quota refusal
-happens before a round or offer is accepted, so a later
-confirmation never fails on a new discretionary charge. Server
-completion of these endpoints does not prove gameplay legality:
-the server records the bilateral decision and the clients'
-application receipts, while record validity and escrow remain
-client responsibilities.
+Server completion of these endpoints does not prove gameplay
+legality: the server records the bilateral decision and the
+clients' application receipts, while record validity and
+escrow remain client responsibilities.

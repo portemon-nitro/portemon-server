@@ -517,8 +517,15 @@ func TestTradePrivateOwnershipRevocationAndClosingFence(t *testing.T) {
 	expectStatus(t, "revoke bound device", status, http.StatusNoContent, data)
 	status, data, _ = confirmTradeRaw(t, h, alice.acct.DeviceToken, tradeID, revision, manifestSHA)
 	expectStatus(t, "revoked device confirms late", status, http.StatusUnauthorized, data)
-	status, data, _ = confirmTradeRaw(t, h, alice.second.DeviceToken, tradeID, revision, manifestSHA)
-	expectTradeStatusIn(t, "second device confirms for the bound seat", status, data, 403, 404)
+	// The bound device was revoked, which fenced the session and
+	// aborted the pending round synchronously. The second device
+	// may not mutate live state, but the exact bytes now replay
+	// the recorded terminal decision (account-authorized).
+	status, data, replayed := confirmTradeRaw(t, h, alice.second.DeviceToken, tradeID, revision, manifestSHA)
+	expectStatus(t, "second device replays terminal confirm", status, http.StatusOK, data)
+	if replayed.State != "aborted" {
+		t.Fatalf("second device replay state = %q, want aborted (recorded decision)", replayed.State)
+	}
 	status, data = putTradePartyRaw(t, h, alice.second.DeviceToken, frozen.sessionID,
 		tradePartyBody("1", nil, "0", aliceClient.localSaveSHA, aliceClient.records()))
 	expectTradeStatusIn(t, "second device submits a party for the bound seat", status, data, 403, 404)
