@@ -77,6 +77,22 @@ treats a build version as a game-engine version.
 - Lint suppressions must be specific, explained, and actually used.
 - Race tests need a C toolchain (`mise run test` uses `-race`).
 
+## Skills
+
+Workflow skills live in `.agents/skills/`; read the relevant one before starting
+matching work:
+
+- `spec-based-development` — implementing a finalized `SPEC.md` + `deliverables/Dxx-*.md`
+  bundle through isolated subagent pipelines.
+- `acceptance-testing` — production-composed acceptance scenarios (CLI lifecycle, HTTP).
+- `tdd` — test-first cycle and Go test layer selection for behavior changes.
+- `change-review` — fresh-context cleanup of the uncommitted diff before commit.
+- `branch-review` — fresh-context review of all unmerged branch work, plus the
+  guidance-prevention retrospective.
+
+`.agents/skills/review-checklist.md` is the shared review lens for the two review
+skills; `AGENTS.md` and `.agents/docs/architecture.md` remain the source of repository rules.
+
 ## Commands and commits
 
 - `mise run bootstrap` installs the pinned tools from `mise.toml` into
