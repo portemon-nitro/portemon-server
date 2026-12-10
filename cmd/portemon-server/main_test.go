@@ -11,6 +11,10 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
+
+	"github.com/portemon-nitro/portemon-server/internal/store"
 )
 
 func tryGet(url string) (*http.Response, error) {
@@ -228,5 +232,410 @@ func TestServeStartsAndCompetingProcessRefused(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("restarted serve did not stop")
+	}
+}
+
+type infoBody struct {
+	ProtocolVersion int    `json:"protocol_version"`
+	ServiceID       string `json:"service_id"`
+	RecoveryEpoch   string `json:"recovery_epoch"`
+	BootID          string `json:"boot_id"`
+}
+
+type restoreResultBody struct {
+	ServiceID         string `json:"service_id"`
+	SourceEpoch       string `json:"source_epoch"`
+	RecoveryEpoch     string `json:"recovery_epoch"`
+	RecoveryDirectory string `json:"recovery_directory"`
+	RestoredAt        any    `json:"restored_at"`
+}
+
+func freeListenAddr(t *testing.T) string {
+	t.Helper()
+	var listenConfig net.ListenConfig
+	listener, err := listenConfig.Listen(context.Background(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := listener.Addr().String()
+	if closeErr := listener.Close(); closeErr != nil {
+		t.Fatal(closeErr)
+	}
+	return addr
+}
+
+func serveAsync(t *testing.T, addr string) (context.CancelFunc, chan int) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan int, 1)
+	go func() {
+		var stdout, stderr bytes.Buffer
+		done <- run(ctx, []string{"serve"}, &stdout, &stderr)
+	}()
+	base := "http://" + addr
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		resp, getErr := tryGet(base + "/healthz")
+		if getErr == nil {
+			if closeErr := resp.Body.Close(); closeErr != nil {
+				t.Fatal(closeErr)
+			}
+			return cancel, done
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	t.Fatal("server never became ready")
+	return cancel, done
+}
+
+func stopServe(t *testing.T, cancel context.CancelFunc, done chan int) {
+	t.Helper()
+	cancel()
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Fatalf("serve shutdown exit = %d, want 0", code)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("serve did not stop after cancel")
+	}
+}
+
+func getInfo(t *testing.T, addr string) (infoBody, http.Header) {
+	t.Helper()
+	resp, err := tryGet("http://" + addr + "/v1/info")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("info = %d %s", resp.StatusCode, body)
+	}
+	var info infoBody
+	if err := json.Unmarshal(body, &info); err != nil {
+		t.Fatal(err)
+	}
+	if info.ServiceID == "" || info.RecoveryEpoch == "" || info.BootID == "" {
+		t.Fatalf("info identity incomplete: %+v", info)
+	}
+	return info, resp.Header
+}
+
+func liveMeta(t *testing.T, addr string) store.Meta {
+	t.Helper()
+	info, _ := getInfo(t, addr)
+	return store.Meta{ServiceID: info.ServiceID, RecoveryEpoch: info.RecoveryEpoch}
+}
+
+func parseRestoreResult(t *testing.T, stdout string) restoreResultBody {
+	t.Helper()
+	var result restoreResultBody
+	if err := json.Unmarshal([]byte(stdout), &result); err != nil {
+		t.Fatalf("restore output is not the typed result (%v): %s", err, stdout)
+	}
+	if result.ServiceID == "" || result.SourceEpoch == "" || result.RecoveryEpoch == "" {
+		t.Fatalf("restore result identity incomplete: %+v", result)
+	}
+	if result.RestoredAt == nil || result.RestoredAt == "" {
+		t.Errorf("restore result has no restored_at: %+v", result)
+	}
+	return result
+}
+
+// holdMaintenanceLock takes the maintenance flock directly, the way a
+// competing storage command would, so contention is exercised through
+// the lock protocol rather than through a test-only shortcut.
+func holdMaintenanceLock(t *testing.T, dir string) *os.File {
+	t.Helper()
+	file, err := os.OpenFile(filepath.Join(dir, ".maintenance.lock"), os.O_CREATE|os.O_RDWR, 0o600) // #nosec G304 -- test-only temp path
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Flock(int(file.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = file.Close() })
+	return file
+}
+
+func TestRestoreUsageErrors(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "data")
+	setDataEnv(t, dir, "127.0.0.1:0")
+	snap := filepath.Join(t.TempDir(), "snap")
+	someUUID := "123e4567-e89b-12d3-a456-426614174000"
+	for _, args := range [][]string{
+		{"restore"},
+		{"restore", "--snapshot", snap},
+		{"restore", "--confirm-service-id", someUUID},
+		{"restore", "--snapshot", snap, "--confirm-service-id", someUUID, "extra"},
+		{"restore", "--snapshot", snap, "--confirm-service-id", someUUID, "--bogus"},
+		{"restore", "--resume"},
+	} {
+		if code, _, _ := runCLI(t, args...); code != 2 {
+			t.Errorf("args %v exit = %d, want 2", args, code)
+		}
+	}
+}
+
+func TestRestoreCommandRotatesEpochAndServeShowsIt(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "data")
+	addr := freeListenAddr(t)
+	setDataEnv(t, dir, addr)
+
+	if code, _, stderr := runCLI(t, "init"); code != 0 {
+		t.Fatalf("init = %d (%s)", code, stderr)
+	}
+	snap := filepath.Join(t.TempDir(), "snap")
+	if code, _, stderr := runCLI(t, "snapshot", "--output", snap); code != 0 {
+		t.Fatalf("snapshot = %d (%s)", code, stderr)
+	}
+
+	cancel, done := serveAsync(t, addr)
+	before := liveMeta(t, addr)
+	stopServe(t, cancel, done)
+
+	// Wrong confirmation fails and changes nothing.
+	other := "223e4567-e89b-12d3-a456-426614174001"
+	if code, _, _ := runCLI(t, "restore", "--snapshot", snap, "--confirm-service-id", other); code == 0 {
+		t.Fatal("restore with wrong confirmation succeeded")
+	}
+	cancel, done = serveAsync(t, addr)
+	if after := liveMeta(t, addr); after.RecoveryEpoch != before.RecoveryEpoch {
+		t.Fatalf("epoch changed after refused restore: %q -> %q", before.RecoveryEpoch, after.RecoveryEpoch)
+	}
+	stopServe(t, cancel, done)
+
+	code, stdout, stderr := runCLI(t, "restore", "--snapshot", snap, "--confirm-service-id", before.ServiceID)
+	if code != 0 {
+		t.Fatalf("restore = %d (%s)", code, stderr)
+	}
+	result := parseRestoreResult(t, stdout)
+	if result.ServiceID != before.ServiceID {
+		t.Errorf("result service_id = %q, want %q", result.ServiceID, before.ServiceID)
+	}
+	if result.SourceEpoch != before.RecoveryEpoch {
+		t.Errorf("result source_epoch = %q, want %q", result.SourceEpoch, before.RecoveryEpoch)
+	}
+	if result.RecoveryEpoch == before.RecoveryEpoch {
+		t.Error("restore result epoch was not rotated")
+	}
+	if result.RecoveryDirectory == "" {
+		t.Error("restore result has no recovery directory")
+	} else if info, err := os.Stat(result.RecoveryDirectory); err != nil || !info.IsDir() {
+		t.Errorf("recovery directory %q is not a directory: %v", result.RecoveryDirectory, err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, ".restore-in-progress")); !os.IsNotExist(err) {
+		t.Errorf("marker left behind after successful CLI restore (err=%v)", err)
+	}
+
+	// Resume with no recorded operation is an error, not a new restore.
+	if code, _, _ := runCLI(t, "restore", "--resume", "--snapshot", snap, "--confirm-service-id", before.ServiceID); code == 0 {
+		t.Fatal("resume with no recorded operation succeeded")
+	}
+
+	cancel, done = serveAsync(t, addr)
+	info, header := getInfo(t, addr)
+	if info.ServiceID != before.ServiceID {
+		t.Errorf("served service_id = %q, want preserved %q", info.ServiceID, before.ServiceID)
+	}
+	if info.RecoveryEpoch != result.RecoveryEpoch {
+		t.Errorf("served epoch = %q, want restore result %q", info.RecoveryEpoch, result.RecoveryEpoch)
+	}
+	if header.Get("X-Portemon-Recovery-Epoch") != result.RecoveryEpoch {
+		t.Errorf("epoch header = %q, want %q", header.Get("X-Portemon-Recovery-Epoch"), result.RecoveryEpoch)
+	}
+	firstBoot := info.BootID
+	stopServe(t, cancel, done)
+
+	// Ordinary restart preserves the rotated epoch, with a fresh boot.
+	cancel, done = serveAsync(t, addr)
+	info, _ = getInfo(t, addr)
+	if info.RecoveryEpoch != result.RecoveryEpoch {
+		t.Errorf("epoch after restart = %q, want %q", info.RecoveryEpoch, result.RecoveryEpoch)
+	}
+	if info.BootID == firstBoot {
+		t.Error("boot id repeated across restart")
+	}
+	stopServe(t, cancel, done)
+}
+
+func TestRestoreRefusedWhileServing(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "data")
+	addr := freeListenAddr(t)
+	setDataEnv(t, dir, addr)
+
+	if code, _, stderr := runCLI(t, "init"); code != 0 {
+		t.Fatalf("init = %d (%s)", code, stderr)
+	}
+	snap := filepath.Join(t.TempDir(), "snap")
+	if code, _, stderr := runCLI(t, "snapshot", "--output", snap); code != 0 {
+		t.Fatalf("snapshot = %d (%s)", code, stderr)
+	}
+
+	cancel, done := serveAsync(t, addr)
+	before := liveMeta(t, addr)
+
+	if code, _, _ := runCLI(t, "restore", "--snapshot", snap, "--confirm-service-id", before.ServiceID); code == 0 {
+		t.Fatal("restore succeeded while the service held the service lock")
+	}
+	if after := liveMeta(t, addr); after.RecoveryEpoch != before.RecoveryEpoch {
+		t.Fatalf("epoch changed during refused restore: %q -> %q", before.RecoveryEpoch, after.RecoveryEpoch)
+	}
+	// Online snapshots remain possible while serving.
+	onlineSnap := filepath.Join(t.TempDir(), "online-snap")
+	if code, _, stderr := runCLI(t, "snapshot", "--output", onlineSnap); code != 0 {
+		t.Fatalf("online snapshot while serving = %d (%s)", code, stderr)
+	}
+	stopServe(t, cancel, done)
+
+	if code, stdout, stderr := runCLI(t, "restore", "--snapshot", snap, "--confirm-service-id", before.ServiceID); code != 0 {
+		t.Fatalf("restore after serve stopped = %d (%s)", code, stderr)
+	} else {
+		result := parseRestoreResult(t, stdout)
+		if result.RecoveryEpoch == before.RecoveryEpoch {
+			t.Error("epoch not rotated by restore after serve stopped")
+		}
+	}
+}
+
+func TestRestoreAndSnapshotRespectMaintenanceLock(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "data")
+	addr := freeListenAddr(t)
+	setDataEnv(t, dir, addr)
+
+	if code, _, stderr := runCLI(t, "init"); code != 0 {
+		t.Fatalf("init = %d (%s)", code, stderr)
+	}
+	snap := filepath.Join(t.TempDir(), "snap")
+	if code, _, stderr := runCLI(t, "snapshot", "--output", snap); code != 0 {
+		t.Fatalf("snapshot = %d (%s)", code, stderr)
+	}
+	holder := holdMaintenanceLock(t, dir)
+
+	if code, _, _ := runCLI(t, "restore", "--snapshot", snap, "--confirm-service-id", "123e4567-e89b-12d3-a456-426614174000"); code == 0 {
+		t.Fatal("restore succeeded while the maintenance lock was held")
+	}
+	blockedSnap := filepath.Join(t.TempDir(), "blocked-snap")
+	if code, _, _ := runCLI(t, "snapshot", "--output", blockedSnap); code == 0 {
+		t.Fatal("snapshot succeeded while the maintenance lock was held")
+	}
+	if _, err := os.Stat(blockedSnap); !os.IsNotExist(err) {
+		t.Fatalf("blocked snapshot published output (err=%v)", err)
+	}
+	if err := holder.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	cancel, done := serveAsync(t, addr)
+	before := liveMeta(t, addr)
+	stopServe(t, cancel, done)
+
+	laterSnap := filepath.Join(t.TempDir(), "later-snap")
+	if code, _, stderr := runCLI(t, "snapshot", "--output", laterSnap); code != 0 {
+		t.Fatalf("snapshot after maintenance release = %d (%s)", code, stderr)
+	}
+	if code, _, stderr := runCLI(t, "restore", "--snapshot", snap, "--confirm-service-id", before.ServiceID); code != 0 {
+		t.Fatalf("restore after maintenance release = %d (%s)", code, stderr)
+	}
+}
+
+func TestOrdinaryCommandsRefuseRestoreMarker(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "data")
+	addr := freeListenAddr(t)
+	setDataEnv(t, dir, addr)
+
+	if code, _, stderr := runCLI(t, "init"); code != 0 {
+		t.Fatalf("init = %d (%s)", code, stderr)
+	}
+	snap := filepath.Join(t.TempDir(), "snap")
+	if code, _, stderr := runCLI(t, "snapshot", "--output", snap); code != 0 {
+		t.Fatalf("snapshot = %d (%s)", code, stderr)
+	}
+	dbBytes, err := os.ReadFile(filepath.Join(dir, "portemon.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	marker := filepath.Join(dir, ".restore-in-progress")
+	if err := os.WriteFile(marker, []byte("garbage\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Serve is exercised asynchronously with a bounded refusal wait:
+	// a serve that wrongly starts must be stopped, never waited on.
+	{
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan int, 1)
+		go func() {
+			var stdout, stderr bytes.Buffer
+			done <- run(ctx, []string{"serve"}, &stdout, &stderr)
+		}()
+		select {
+		case code := <-done:
+			if code == 0 {
+				t.Error("serve succeeded with a restore marker present")
+			}
+		case <-time.After(5 * time.Second):
+			t.Error("serve started and kept running with a restore marker present")
+			cancel()
+			select {
+			case <-done:
+			case <-time.After(10 * time.Second):
+				t.Fatal("wrongly-started serve did not stop after cancel")
+			}
+		}
+		cancel()
+	}
+	for _, args := range [][]string{
+		{"migrate"},
+		{"db-check"},
+		{"snapshot", "--output", filepath.Join(t.TempDir(), "blocked")},
+	} {
+		if code, _, _ := runCLI(t, args...); code == 0 {
+			t.Errorf("%v succeeded with a restore marker present", args)
+		}
+	}
+	// A malformed marker is not cleared or interpreted as complete:
+	// fresh restore and resume both refuse, and the marker survives.
+	if code, _, _ := runCLI(t, "restore", "--snapshot", snap, "--confirm-service-id", "123e4567-e89b-12d3-a456-426614174000"); code == 0 {
+		t.Error("fresh restore succeeded over an existing marker")
+	}
+	if code, _, _ := runCLI(t, "restore", "--resume", "--snapshot", snap, "--confirm-service-id", "123e4567-e89b-12d3-a456-426614174000"); code == 0 {
+		t.Error("resume from a malformed marker succeeded")
+	}
+	if data, err := os.ReadFile(marker); err != nil || string(data) != "garbage\n" {
+		t.Fatalf("marker was modified by refused commands: %q err=%v", data, err)
+	}
+	if after, err := os.ReadFile(filepath.Join(dir, "portemon.db")); err != nil || !bytes.Equal(after, dbBytes) {
+		t.Fatalf("active database changed while marker refused commands (err=%v)", err)
+	}
+
+	// Init on a fresh directory is likewise blocked by a marker.
+	freshDir := filepath.Join(t.TempDir(), "fresh")
+	if err := os.MkdirAll(freshDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	setDataEnv(t, freshDir, addr)
+	if err := os.WriteFile(filepath.Join(freshDir, ".restore-in-progress"), []byte("garbage\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, _ := runCLI(t, "init"); code == 0 {
+		t.Fatal("init succeeded with a restore marker present")
+	}
+	if _, err := os.Stat(filepath.Join(freshDir, "portemon.db")); !os.IsNotExist(err) {
+		t.Fatalf("blocked init created a database file (err=%v)", err)
+	}
+
+	// Removing the marker restores ordinary operation.
+	setDataEnv(t, dir, addr)
+	if err := os.Remove(marker); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, stderr := runCLI(t, "db-check"); code != 0 {
+		t.Fatalf("db-check after marker removal = %d (%s)", code, stderr)
 	}
 }

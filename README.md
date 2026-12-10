@@ -21,6 +21,9 @@ curl http://127.0.0.1:8080/v1/info
 
 The OCI host stack, verified release builds, and the manual deploy
 path are documented in [docs/deployment.md](docs/deployment.md).
+Encrypted hourly backups to OCI Object Storage and Backblaze B2,
+restore, and the B2-only recovery drill are documented in
+[docs/backup-and-recovery.md](docs/backup-and-recovery.md).
 The code and its credential-free checks (`mise run check-infra`,
 `mise run check-ops`, `mise run release`) are ready; the live
 deployment itself is pending the recovered cloud account and a

@@ -31,10 +31,13 @@ SHELL_FILES=(
   scripts/deploy.sh
   scripts/require-data-volume.sh
   scripts/initialize-data-volume.sh
+  scripts/backup.sh
+  scripts/restore.sh
   scripts/hooks/pre-commit
   deploy/remote-deploy.sh
   tests/ops/volume_test.sh
   tests/ops/deploy_test.sh
+  tests/ops/backup_test.sh
 )
 
 step "module tidiness and verification"

@@ -1,0 +1,25 @@
+[Unit]
+Description=Portémon backup retention and repository checks
+After=network-online.target
+Wants=network-online.target
+RequiresMountsFor=/var/lib/portemon
+
+[Service]
+Type=oneshot
+Environment=PORTEMON_MODE=production
+Environment=PORTEMON_DATA_DIR=/var/lib/portemon
+Environment=PORTEMON_BACKUP_CONFIG=/etc/portemon/backup-config
+Environment=PORTEMON_SERVER_BIN=/opt/portemon/current/portemon-server
+LoadCredential=oci_key_id:/etc/portemon/credentials/oci-key-id
+LoadCredential=oci_secret_key:/etc/portemon/credentials/oci-secret-key
+LoadCredential=oci_password:/etc/portemon/credentials/oci-password
+LoadCredential=b2_key_id:/etc/portemon/credentials/b2-key-id
+LoadCredential=b2_secret_key:/etc/portemon/credentials/b2-secret-key
+LoadCredential=b2_password:/etc/portemon/credentials/b2-password
+ExecStart=/usr/local/lib/portemon/backup.sh maintain
+TimeoutStartSec=3900
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/portemon

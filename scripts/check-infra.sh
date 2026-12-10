@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Credential-free infrastructure checks: Terraform formatting,
 # backend-disabled initialization against the committed lockfiles,
-# validation, lint, and mock-provider plan tests for both roots,
+# validation, lint, and mock-provider plan tests for every root,
 # plus rendered Caddy configuration validation. No cloud account,
 # hostname, or secret is required.
 
@@ -15,7 +15,7 @@ require_tools terraform tflint caddy python3
 
 cd "$ROOT"
 
-for root in infra/bootstrap infra/oci; do
+for root in infra/bootstrap infra/oci infra/backblaze; do
   step "terraform fmt ($root)"
   terraform -chdir="$root" fmt -check -diff
 
@@ -31,6 +31,9 @@ done
 
 step "terraform mock-provider tests (infra/oci)"
 terraform -chdir=infra/oci test
+
+step "terraform mock-provider tests (infra/backblaze)"
+terraform -chdir=infra/backblaze test
 
 step "caddy template validation"
 caddy_tmp="$(mktemp -d)"

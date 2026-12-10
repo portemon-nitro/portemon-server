@@ -1,0 +1,11 @@
+[Unit]
+Description=Hourly Portémon encrypted backup
+
+[Timer]
+OnCalendar=hourly
+RandomizedDelaySec=5min
+Persistent=true
+Unit=portemon-backup.service
+
+[Install]
+WantedBy=timers.target

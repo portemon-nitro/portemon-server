@@ -100,14 +100,20 @@ func Check(ctx context.Context, path string) error {
 }
 
 func checkDB(ctx context.Context, db *sql.DB, requireCurrent bool) error {
-	if err := integrityCheck(ctx, db); err != nil {
-		return err
-	}
-	if err := foreignKeyCheck(ctx, db); err != nil {
+	if err := physicalCheck(ctx, db); err != nil {
 		return err
 	}
 	_, err := readMeta(ctx, db, requireCurrent)
 	return err
+}
+
+// physicalCheck verifies only the database's physical integrity and
+// foreign keys, independent of schema completeness.
+func physicalCheck(ctx context.Context, db *sql.DB) error {
+	if err := integrityCheck(ctx, db); err != nil {
+		return err
+	}
+	return foreignKeyCheck(ctx, db)
 }
 
 func integrityCheck(ctx context.Context, db *sql.DB) (err error) {

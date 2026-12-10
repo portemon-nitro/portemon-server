@@ -64,7 +64,7 @@ type versionResponse struct {
 
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		writeLine(stderr, "usage: portemon-server <init|serve|migrate|snapshot|db-check|version>")
+		writeLine(stderr, "usage: portemon-server <init|serve|migrate|snapshot|db-check|restore|version>")
 		return 2
 	}
 	command, rest := args[0], args[1:]
@@ -86,23 +86,35 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		}
 		writeLine(stdout, string(body))
 		return 0
-	case "init", "serve", "migrate", "db-check", "snapshot":
+	case "init", "serve", "migrate", "db-check", "snapshot", "restore":
 		// handled below
 	default:
 		writeLine(stderr, fmt.Sprintf("unknown command %q", command))
-		writeLine(stderr, "usage: portemon-server <init|serve|migrate|snapshot|db-check|version>")
+		writeLine(stderr, "usage: portemon-server <init|serve|migrate|snapshot|db-check|restore|version>")
 		return 2
 	}
 
 	// Argument shape is validated before configuration so usage errors
 	// are reported consistently regardless of environment.
-	var snapshotOutput string
+	var snapshotOutput, restoreSnapshot, restoreConfirm string
+	var restoreResume bool
 	switch command {
 	case "init", "serve", "migrate", "db-check":
 		if len(rest) != 0 {
 			writeLine(stderr, fmt.Sprintf("usage: portemon-server %s", command))
 			return 2
 		}
+	case "restore":
+		fs := flag.NewFlagSet("restore", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		snapshot := fs.String("snapshot", "", "completed snapshot directory")
+		confirm := fs.String("confirm-service-id", "", "service ID confirmed by the operator")
+		resume := fs.Bool("resume", false, "resume the recorded restore operation")
+		if err := fs.Parse(rest); err != nil || fs.NArg() != 0 || *snapshot == "" || *confirm == "" {
+			writeLine(stderr, "usage: portemon-server restore [--resume] --snapshot DIR --confirm-service-id UUID")
+			return 2
+		}
+		restoreSnapshot, restoreConfirm, restoreResume = *snapshot, *confirm, *resume
 	case "snapshot":
 		fs := flag.NewFlagSet("snapshot", flag.ContinueOnError)
 		fs.SetOutput(io.Discard)
@@ -130,6 +142,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return runDBCheck(ctx, cfg, stdout, stderr)
 	case "snapshot":
 		return runSnapshot(ctx, cfg, snapshotOutput, stdout, stderr)
+	case "restore":
+		return runRestore(ctx, cfg, restoreSnapshot, restoreConfirm, restoreResume, stdout, stderr)
 	case "serve":
 		return runServe(ctx, cfg, log, stdout, stderr)
 	default:
@@ -155,6 +169,62 @@ func databasePath(cfg config.Config) string {
 	return filepath.Join(cfg.DataDir, "portemon.db")
 }
 
+// acquireStorageLocks takes the service lock and then the maintenance
+// lock, the fixed order for commands that need both. Callers release
+// in reverse order via the returned closers.
+func acquireStorageLocks(cfg config.Config, stderr io.Writer) (func(), bool) {
+	serviceLock, err := store.AcquireServiceLock(cfg.DataDir)
+	if err != nil {
+		reportError(stderr, err)
+		return nil, false
+	}
+	maintenanceLock, err := store.AcquireMaintenanceLock(cfg.DataDir)
+	if err != nil {
+		closeReporting(stderr, "service lock", serviceLock)
+		reportError(stderr, err)
+		return nil, false
+	}
+	return func() {
+		closeReporting(stderr, "maintenance lock", maintenanceLock)
+		closeReporting(stderr, "service lock", serviceLock)
+	}, true
+}
+
+func requireNoRestore(cfg config.Config, stderr io.Writer) bool {
+	if err := store.RequireNoRestore(cfg.DataDir); err != nil {
+		reportError(stderr, err)
+		return false
+	}
+	return true
+}
+
+func runRestore(ctx context.Context, cfg config.Config, snapshotDir, confirmServiceID string, resume bool, stdout, stderr io.Writer) int {
+	if cfg.Mode == config.ModeProduction {
+		info, err := os.Stat(cfg.DataDir)
+		if err != nil || !info.IsDir() {
+			writeLine(stderr, "error: production data directory must already exist")
+			return 1
+		}
+	}
+	release, ok := acquireStorageLocks(cfg, stderr)
+	if !ok {
+		return 1
+	}
+	defer release()
+	result, err := store.Restore(ctx, cfg.DataDir, snapshotDir, confirmServiceID, resume)
+	if err != nil {
+		reportError(stderr, err)
+		return 1
+	}
+	body, err := json.Marshal(result)
+	if err != nil {
+		reportError(stderr, fmt.Errorf("marshal restore result: %w", err))
+		return 1
+	}
+	writeLine(stdout, string(body))
+	return 0
+}
+
 func runInit(ctx context.Context, cfg config.Config, stdout, stderr io.Writer) int {
 	if cfg.Mode == config.ModeProduction {
 		info, err := os.Stat(cfg.DataDir)
@@ -166,12 +236,14 @@ func runInit(ctx context.Context, cfg config.Config, stdout, stderr io.Writer) i
 		reportError(stderr, fmt.Errorf("create data directory: %w", err))
 		return 1
 	}
-	lock, err := store.AcquireServiceLock(cfg.DataDir)
-	if err != nil {
-		reportError(stderr, err)
+	release, ok := acquireStorageLocks(cfg, stderr)
+	if !ok {
 		return 1
 	}
-	defer closeReporting(stderr, "service lock", lock)
+	defer release()
+	if !requireNoRestore(cfg, stderr) {
+		return 1
+	}
 
 	path := databasePath(cfg)
 	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600) // #nosec G304 -- path is the operator-configured data directory, created exclusively
@@ -212,12 +284,14 @@ func runInit(ctx context.Context, cfg config.Config, stdout, stderr io.Writer) i
 }
 
 func runMigrate(ctx context.Context, cfg config.Config, stdout, stderr io.Writer) int {
-	lock, err := store.AcquireServiceLock(cfg.DataDir)
-	if err != nil {
-		reportError(stderr, err)
+	release, ok := acquireStorageLocks(cfg, stderr)
+	if !ok {
 		return 1
 	}
-	defer closeReporting(stderr, "service lock", lock)
+	defer release()
+	if !requireNoRestore(cfg, stderr) {
+		return 1
+	}
 	db, err := store.Open(ctx, databasePath(cfg))
 	if err != nil {
 		reportError(stderr, err)
@@ -237,6 +311,15 @@ func runMigrate(ctx context.Context, cfg config.Config, stdout, stderr io.Writer
 }
 
 func runDBCheck(ctx context.Context, cfg config.Config, stdout, stderr io.Writer) int {
+	maintenanceLock, err := store.AcquireMaintenanceLock(cfg.DataDir)
+	if err != nil {
+		reportError(stderr, err)
+		return 1
+	}
+	defer closeReporting(stderr, "maintenance lock", maintenanceLock)
+	if !requireNoRestore(cfg, stderr) {
+		return 1
+	}
 	if err := store.Check(ctx, databasePath(cfg)); err != nil {
 		reportError(stderr, err)
 		return 1
@@ -246,6 +329,15 @@ func runDBCheck(ctx context.Context, cfg config.Config, stdout, stderr io.Writer
 }
 
 func runSnapshot(ctx context.Context, cfg config.Config, output string, stdout, stderr io.Writer) int {
+	maintenanceLock, err := store.AcquireMaintenanceLock(cfg.DataDir)
+	if err != nil {
+		reportError(stderr, err)
+		return 1
+	}
+	defer closeReporting(stderr, "maintenance lock", maintenanceLock)
+	if !requireNoRestore(cfg, stderr) {
+		return 1
+	}
 	if err := store.Snapshot(ctx, databasePath(cfg), output, commit); err != nil {
 		reportError(stderr, err)
 		return 1
@@ -261,6 +353,9 @@ func runServe(ctx context.Context, cfg config.Config, log *slog.Logger, _ io.Wri
 		return 1
 	}
 	defer closeReporting(stderr, "service lock", lock)
+	if !requireNoRestore(cfg, stderr) {
+		return 1
+	}
 
 	db, err := store.Open(ctx, databasePath(cfg))
 	if err != nil {

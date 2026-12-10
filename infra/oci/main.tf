@@ -123,6 +123,13 @@ locals {
     operator_user              = local.operator_user
     portemon_service           = base64encode(file("${path.module}/../../deploy/portemon.service"))
     require_data_volume_script = base64encode(file("${path.module}/../../scripts/require-data-volume.sh"))
+    backup_script              = base64encode(file("${path.module}/../../scripts/backup.sh"))
+    restore_script             = base64encode(file("${path.module}/../../scripts/restore.sh"))
+    backup_service             = base64encode(file("${path.module}/../../deploy/portemon-backup.service"))
+    backup_timer               = base64encode(file("${path.module}/../../deploy/portemon-backup.timer"))
+    backup_maintenance_service = base64encode(file("${path.module}/../../deploy/portemon-backup-maintenance.service"))
+    backup_maintenance_timer   = base64encode(file("${path.module}/../../deploy/portemon-backup-maintenance.timer"))
+    backup_config_example      = base64encode(file("${path.module}/../../deploy/backup-config.example"))
   })
 }
 

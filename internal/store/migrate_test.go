@@ -151,8 +151,12 @@ func TestInitIdentitySurvivesRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if meta.SchemaVersion != 1 {
-		t.Errorf("SchemaVersion = %d, want 1", meta.SchemaVersion)
+	migrations, err := currentMigrations()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if meta.SchemaVersion != len(migrations) {
+		t.Errorf("SchemaVersion = %d, want %d", meta.SchemaVersion, len(migrations))
 	}
 	if closeErr := db.Close(); closeErr != nil {
 		t.Fatal(closeErr)

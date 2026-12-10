@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily Portémon backup maintenance
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=5min
+Persistent=true
+Unit=portemon-backup-maintenance.service
+
+[Install]
+WantedBy=timers.target

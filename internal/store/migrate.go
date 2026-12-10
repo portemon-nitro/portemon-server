@@ -255,7 +255,26 @@ func verifyApplied(applied map[int]migration, migrations []migration) error {
 	if len(applied) > len(migrations) {
 		return fmt.Errorf("store: schema version %d is newer than this binary supports (%d)", len(applied), len(migrations))
 	}
-	for version := 1; version <= len(applied); version++ {
+	if len(applied) == 0 {
+		return nil
+	}
+	return verifyMigrationPrefix(applied, migrations, len(applied))
+}
+
+// verifyMigrationPrefix requires exactly the ledger entries 1..declared,
+// each matching the embedded migration of the same version, with no
+// gap or extra entry. declared must not exceed the embedded set.
+func verifyMigrationPrefix(applied map[int]migration, migrations []migration, declared int) error {
+	if declared < 1 {
+		return errors.New("store: declared schema version is invalid")
+	}
+	if declared > len(migrations) {
+		return fmt.Errorf("store: schema version %d is newer than this binary supports (%d)", declared, len(migrations))
+	}
+	if len(applied) != declared {
+		return fmt.Errorf("store: migration ledger has %d entries, want exactly %d through the declared version", len(applied), declared)
+	}
+	for version := 1; version <= declared; version++ {
 		row, ok := applied[version]
 		if !ok {
 			return fmt.Errorf("store: migration ledger has a gap at version %d", version)

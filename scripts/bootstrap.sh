@@ -13,7 +13,7 @@ printf 'installing pinned tools with mise (shared cache)\n'
 (cd "$ROOT" && mise install)
 eval "$(cd "$ROOT" && mise env -s bash)"
 
-require_tools actionlint shellcheck gitleaks terraform tflint caddy
+require_tools actionlint shellcheck gitleaks terraform tflint caddy restic
 
 # Pre-commit hook: only configure when unset or already pointing here.
 if git -C "$ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then

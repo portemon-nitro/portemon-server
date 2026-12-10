@@ -95,8 +95,8 @@ func TestSnapshotConsistentUnderWriters(t *testing.T) {
 	if manifest.ServiceID != meta.ServiceID || manifest.RecoveryEpoch != meta.RecoveryEpoch {
 		t.Errorf("manifest identity mismatch: %+v vs %+v", manifest, meta)
 	}
-	if manifest.SchemaVersion != "1" {
-		t.Errorf("schema_version = %q, want \"1\"", manifest.SchemaVersion)
+	if manifest.SchemaVersion != "2" {
+		t.Errorf("schema_version = %q, want \"2\"", manifest.SchemaVersion)
 	}
 	if manifest.ServerCommit != "testcommit" {
 		t.Errorf("server_commit = %q", manifest.ServerCommit)

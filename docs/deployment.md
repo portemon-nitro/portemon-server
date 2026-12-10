@@ -245,7 +245,8 @@ previous release are printed. A failed readiness check restores
 the previous configuration files and leaves the service stopped.
 To recover, inspect `journalctl -u portemon`, fix the cause, and
 redeploy/investigate deliberately — database restore is a separate,
-explicit recovery procedure, never an automatic deploy step.
+explicit recovery procedure, never an automatic deploy step (see the
+[backup and recovery runbook](backup-and-recovery.md)).
 
 ## 7. Rollback
 
@@ -301,6 +302,9 @@ public HTTP fallback for the API.
 - [ ] First release deployed with public activation off; loopback readiness verified
 - [ ] Domain selected; DNS A record created and resolving
 - [ ] Public activation applied and redeployed; HTTPS verified externally
+- [ ] Independent encrypted backups initialized and verified, with a
+      successful manual run, before public operational readiness is
+      declared (see [docs/backup-and-recovery.md](backup-and-recovery.md))
 - [ ] Terraform state exported to the recovery kit after apply
 
 Until the first two items are supplied, this checklist stays

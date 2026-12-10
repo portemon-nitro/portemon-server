@@ -76,3 +76,11 @@ opencode.json
 .worktrees
 .DS_Store
 *.pyc
+
+# Local backup configuration, credentials, and recovery material
+# (the committed example and Terraform lockfiles stay tracked)
+backup-config
+!**/backup-config.example
+**/credentials/
+recovery-kit/
+*.restic-password
