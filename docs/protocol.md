@@ -286,6 +286,89 @@ no lock across its wait, and re-authenticates before copying its
 page, so revocation or friend removal mid-poll cannot deliver a
 stale authorized view. Shutdown cancels waits.
 
+## Trades
+
+A frozen trade session (Union Room or Wi-Fi Club) first exchanges
+complete inspectable party snapshots. Snapshots are ephemeral and
+memory-only; the durable round below copies exactly one selected
+record per seat. Live trade commands require the bound device, the
+current recovery epoch, and a live session. Durable reads,
+aborts, and application acknowledgements are account-authorized
+and remain available after the session or boot is gone.
+
+| Method and path | Auth | Success |
+| --- | --- | --- |
+| `GET /v1/sessions/{id}/trade` | Bearer, bound member | 200 `{session_id,phase,visible_revisions,submitted_seats,staged_seats,cursors,trade_id}` |
+| `PUT /v1/sessions/{id}/trade/party` `{expected_party_revision,settled_trade_id,trade_seq,local_save_sha256,mon_schema,party:[{slot,mon_base64,sha256}]}` | Bearer + epoch + key | 200 `{party_revision,phase}` |
+| `GET /v1/sessions/{id}/trade/parties/{seat}` | Bearer, bound member | 200 one seat's visible party; `parties_pending` (409) until both initial parties are in |
+| `PUT /v1/sessions/{id}/trade/cursor` `{party_revision,side,slot}` | Bearer + epoch | 204; cursors are coalesced (burst 2, then 429) and carry no authority |
+| `POST /v1/sessions/{id}/trades` `{trade_id,contract_id,revision}` | Bearer + epoch, `Idempotency-Key` = `trade_id` | 201 new round; 200 exact durable retry |
+| `PUT /v1/trades/{id}/offer` `{expected_revision,offer:{party_revision,party_slot,sha256}}` | Bearer + epoch, bound device | 200 durable summary |
+| `GET /v1/trades/{id}` and `GET /v1/trades/{id}/outcome` | Bearer, participant account | 200 durable summary |
+| `POST /v1/trades/{id}/confirm` `{revision,manifest_sha256}` | Bearer + epoch, bound device | 200 current outcome |
+| `POST /v1/trades/{id}/abort` `{reason:"user_cancel"}` | Bearer + epoch, participant account | 200 terminal outcome |
+| `POST /v1/trades/{id}/applied` `{manifest_sha256,trade_seq,resulting_local_save_sha256}` | Bearer + epoch, participant account | 200 application receipt |
+| `GET /v1/playthroughs/{id}/trades?after=0&limit=50` | Bearer, owner | committed trades ordered by resulting sequence, with `current_trade_seq`, `active_trade_id`, `next_after` |
+
+Party submissions are 1–6 records (`gen4-mon-v1` records only, at
+most 16 KiB decoded each, canonical padded base64, digest-bound).
+The server assigns a per-seat `party_revision` starting at 1; an
+exact replay does not advance it. Neither party is visible until
+both are submitted. The peer view carries no private checkpoint;
+the own view carries `{playthrough_id,trade_seq,local_save_sha256}`.
+Party bodies are capped at 160 KiB and share the four-slot upload
+admission (503 `upload_busy`).
+
+A round is created only from both visible snapshots. Each seat then
+offers one frozen slot; changing an offer before any confirmation
+revises the round, and the first confirmation freezes offers
+(409 `trade_frozen`). When both offers exist the server persists a
+shared manifest (`portemon-trade-manifest-v1`): fixed JSON bytes
+and their SHA-256 binding the service, epoch, round, expiry,
+public contract, and selected records. The manifest contains no
+account, device, playthrough, local-save digest, or trade-sequence
+values; clients hash the exact received bytes and never execute
+them. A confirmation must present the exact current revision and
+manifest digest. The second confirmation commits atomically: both
+playthrough trade sequences advance by one and both reservations
+clear in the same transaction. There is no persisted
+both-confirmed nonterminal state.
+
+The durable summary is `{trade_id,session_id,contract_id,state,
+creation_epoch,revision,expires_at,manifest_sha256,terminal_reason,
+participants,offers,manifest_base64,own_checkpoint}`. States are
+`negotiating`, `prepared`, `committed`, `aborted`; a nonterminal
+round restored from an older epoch reports `indeterminate` and
+refuses mutations (409 `trade_indeterminate`) instead of inventing
+an abort. Once a manifest exists the summary returns it as
+`manifest_base64` and `offers:[]`. `own_checkpoint` is exactly
+`{playthrough_id,local_save_sha256,expected_trade_seq,
+resulting_trade_seq,applied_save_sha256}` with decimal-string
+sequences or null, and is visible only to its owner. Unknown or
+non-participant trade IDs return 404 `trade_unknown`; a missing
+record never implies an abort. Uncertain persistence failures
+return 503 `trade_outcome_unknown` with the trade ID: query the
+outcome and keep escrow until it resolves.
+
+After a terminal decision the session settles: each seat publishes
+one fresh party naming `settled_trade_id`. A commit requires that
+seat's application receipt at the resulting sequence; an abort
+requires the unchanged sequence. Both fresh parties replace the
+visible rosters together and clear the round; one-sided refreshes
+are staged invisibly, and no new round starts before the barrier.
+Negotiation expires fifteen minutes after creation; settlement
+must complete within five minutes of the terminal decision or the
+session closes. Retained trade bytes share the save storage
+budgets: 4096 bytes of metadata per round from creation, actual
+selected-record bytes, the manifest (worst-case 128 KiB reserved
+while negotiating), split between the two accounts by seat.
+
+Events to bound participants carry identifiers and state only:
+`trade_parties_ready`, `trade_cursor`, `trade_created`,
+`trade_offer_changed`, `trade_confirmed`, `trade_decided`, and
+`trade_round_ready` (the finish payload). Party bytes and private
+checkpoints never appear in event payloads.
+
 ## Rate limits
 
 Credential issuance, recovery, and pairing creation share 5 per minute
@@ -318,4 +401,8 @@ after ten idle minutes.
 `contract_conflict` (409), `session_busy` (409),
 `negotiation_incompatible` (409), `no_common_ruleset` (409),
 `poll_in_progress` (409), `event_cursor_expired` (410), and
-`online_full` (503, retryable).
+`online_full` (503, retryable), `trade_unknown` (404),
+`trade_indeterminate` (409), `trade_frozen` (409),
+`trade_expired` (409), `trade_outcome_unknown` (503, retryable),
+`parties_pending` (409), `wrong_device` (403), and
+`record_schema_incompatible` (409).

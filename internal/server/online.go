@@ -659,11 +659,21 @@ func (m *onlineManager) finalizeSessionCloseLocked(sess *session, now time.Time)
 }
 
 // dispatchCloseWorks runs concrete cleanup outside the manager
-// mutex. No operation consumer is installed yet, so
-// only a session proven to hold no reservation is finalized here;
-// reserved work stays fenced for its operation owner.
+// mutex. Trade sessions delegate to the trade owner, which must
+// prove the durable round safe (terminal or aborted) before the
+// session may finalize; a failed proof leaves the closing fence
+// in place for the maintenance retry. Sessions of other kinds
+// with no operation reservation finalize directly.
 func (s *Server) dispatchCloseWorks(works []closeWork) {
 	for _, work := range works {
+		if work.Kind == "trade" {
+			if s.closeTradeSession(work) {
+				if err := s.finalizeSessionClose(work); err != nil {
+					s.log.Debug("finalize trade session close skipped", slog.String("error", err.Error()))
+				}
+			}
+			continue
+		}
 		if work.Reservation == nil {
 			if err := s.finalizeSessionClose(work); err != nil {
 				s.log.Debug("finalize automatic session close skipped", slog.String("error", err.Error()))
@@ -1062,6 +1072,8 @@ func (s *Server) onlineMaintenanceLoop() {
 			m.mu.Lock()
 			works := m.sweepLocked(m.now())
 			// Retry fenced reservations one bounded pass per tick.
+			// Trade sessions are retried too, including browse-only
+			// closes whose durable proof may not have landed yet.
 			for _, sess := range m.sessions {
 				if sess.state == "closing" && sess.reservation != nil {
 					works = append(works, cloneCloseWork(closeWork{
@@ -1070,10 +1082,17 @@ func (s *Server) onlineMaintenanceLoop() {
 						Reason:      reasonOr(sess.closeReason, "user_leave"),
 						Reservation: sess.reservation,
 					}))
+				} else if sess.state == "closing" && sess.contract.Kind == "trade" {
+					works = append(works, cloneCloseWork(closeWork{
+						SessionID: sess.id,
+						Kind:      sess.contract.Kind,
+						Reason:    reasonOr(sess.closeReason, "user_leave"),
+					}))
 				}
 			}
 			m.mu.Unlock()
 			s.dispatchCloseWorks(works)
+			s.runTradeExpiryPass()
 			s.identityMu.Unlock()
 		}
 	}

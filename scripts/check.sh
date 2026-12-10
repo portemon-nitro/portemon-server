@@ -88,6 +88,9 @@ go tool govulncheck ./...
 step "bounded fuzzing"
 go test -run='^$' -fuzz='^FuzzDecodeEnvelope$' -fuzztime=10s ./internal/server/
 go test -run='^$' -fuzz='^FuzzSaveUploadEnvelope$' -fuzztime=10s ./internal/server/
+go test -run='^$' -fuzz='^FuzzTradeOfferEnvelope$' -fuzztime=10s ./internal/server/
+go test -run='^$' -fuzz='^FuzzTradePartyEnvelope$' -fuzztime=10s ./internal/server/
+go test -run='^$' -fuzz='^FuzzTradeManifest$' -fuzztime=10s ./internal/server/
 
 step "infrastructure checks (terraform, tflint, mock plan, caddy)"
 require_tools terraform tflint caddy

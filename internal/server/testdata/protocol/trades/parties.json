@@ -1,0 +1,11 @@
+{
+  "record_schema": "gen4-mon-v1",
+  "parties": {
+    "alice_initial": ["alice-alpha", "alice-beta", "alice-gamma"],
+    "bob_initial": ["bob-alpha", "bob-beta"],
+    "alice_refreshed": ["alice-alpha", "bob-beta", "alice-gamma"],
+    "bob_refreshed": ["bob-alpha", "alice-beta"],
+    "alice_evolved": ["alice-alpha", "bob-beta-evolved", "alice-gamma"],
+    "bob_second": ["bob-alpha", "alice-beta-evolved"]
+  }
+}

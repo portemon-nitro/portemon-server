@@ -287,6 +287,11 @@ func checkQuotasTx(ctx context.Context, tx *sql.Tx, accountID string, budget int
 		"SELECT COALESCE(SUM(length(payload)), 0) FROM save_versions WHERE account_id = ?", accountID).Scan(&accountBytes); err != nil {
 		return err
 	}
+	tradeAccountCharge, tradeGlobalCharge, tradeErr := tradeChargesTx(ctx, tx, accountID)
+	if tradeErr != nil {
+		return tradeErr
+	}
+	accountBytes.Int64 += tradeAccountCharge
 	if accountBytes.Int64 > maxAccountPayload {
 		return quotaError("account save payload limit reached")
 	}
@@ -295,6 +300,7 @@ func checkQuotasTx(ctx context.Context, tx *sql.Tx, accountID string, budget int
 		"SELECT COALESCE(SUM(length(payload)), 0) FROM save_versions").Scan(&totalBytes); err != nil {
 		return err
 	}
+	totalBytes.Int64 += tradeGlobalCharge
 	if totalBytes.Int64 > budget {
 		return quotaError("storage budget reached")
 	}

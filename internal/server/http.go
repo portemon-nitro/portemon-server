@@ -122,7 +122,7 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request) {
 				Commit:    s.build.Commit,
 				SourceURL: s.build.SourceURL,
 			},
-			Features: []string{"presence", "facilities", "recruitment", "negotiation", "events"},
+			Features: []string{"presence", "facilities", "recruitment", "negotiation", "events", "trades"},
 		})
 	default:
 		s.writeError(rec, r, notFoundError())
@@ -221,10 +221,16 @@ func (r *responseRecorder) Write(p []byte) (int, error) {
 	return r.ResponseWriter.Write(p)
 }
 
-// logPath keeps friend codes out of request logs.
+// logPath keeps friend codes and playthrough IDs out of request logs.
 func logPath(path string) string {
 	if strings.HasPrefix(path, "/v1/friends/") {
 		return "/v1/friends/{friend_code}"
+	}
+	if strings.HasPrefix(path, "/v1/playthroughs/") {
+		return "/v1/playthroughs/{id}/trades"
+	}
+	if strings.HasPrefix(path, "/v1/devices/") {
+		return "/v1/devices/{device_id}"
 	}
 	return path
 }
@@ -501,6 +507,90 @@ func (s *Server) routeFeature(w http.ResponseWriter, r *http.Request) bool {
 			return true
 		}
 		s.getOnlineState(w, r, rest[1])
+		return true
+	case len(rest) == 3 && rest[0] == "playthroughs" && rest[2] == "trades":
+		if r.Method != http.MethodGet {
+			s.methodNotAllowed(w, r, http.MethodGet)
+			return true
+		}
+		s.listTradeHistory(w, r, rest[1])
+		return true
+	case len(rest) == 3 && rest[0] == "sessions" && rest[2] == "trade":
+		if r.Method != http.MethodGet {
+			s.methodNotAllowed(w, r, http.MethodGet)
+			return true
+		}
+		s.tradeBrowseState(w, r, rest[1])
+		return true
+	case len(rest) == 4 && rest[0] == "sessions" && rest[2] == "trade" && rest[3] == "party":
+		if r.Method != http.MethodPut {
+			s.methodNotAllowed(w, r, http.MethodPut)
+			return true
+		}
+		s.putTradeParty(w, r, rest[1])
+		return true
+	case len(rest) == 4 && rest[0] == "sessions" && rest[2] == "trade" && rest[3] == "cursor":
+		if r.Method != http.MethodPut {
+			s.methodNotAllowed(w, r, http.MethodPut)
+			return true
+		}
+		s.putTradeCursor(w, r, rest[1])
+		return true
+	case len(rest) == 5 && rest[0] == "sessions" && rest[2] == "trade" && rest[3] == "parties":
+		if r.Method != http.MethodGet {
+			s.methodNotAllowed(w, r, http.MethodGet)
+			return true
+		}
+		s.readTradeParty(w, r, rest[1], rest[4])
+		return true
+	case len(rest) == 3 && rest[0] == "sessions" && rest[2] == "trades":
+		if r.Method != http.MethodPost {
+			s.methodNotAllowed(w, r, http.MethodPost)
+			return true
+		}
+		s.createTrade(w, r, rest[1])
+		return true
+	case len(rest) == 2 && rest[0] == "trades":
+		if r.Method != http.MethodGet {
+			s.methodNotAllowed(w, r, http.MethodGet)
+			return true
+		}
+		s.readTradeOutcome(w, r, rest[1])
+		return true
+	case len(rest) == 3 && rest[0] == "trades" && rest[2] == "offer":
+		if r.Method != http.MethodPut {
+			s.methodNotAllowed(w, r, http.MethodPut)
+			return true
+		}
+		s.putTradeOffer(w, r, rest[1])
+		return true
+	case len(rest) == 3 && rest[0] == "trades" && rest[2] == "confirm":
+		if r.Method != http.MethodPost {
+			s.methodNotAllowed(w, r, http.MethodPost)
+			return true
+		}
+		s.confirmTrade(w, r, rest[1])
+		return true
+	case len(rest) == 3 && rest[0] == "trades" && rest[2] == "abort":
+		if r.Method != http.MethodPost {
+			s.methodNotAllowed(w, r, http.MethodPost)
+			return true
+		}
+		s.abortTrade(w, r, rest[1])
+		return true
+	case len(rest) == 3 && rest[0] == "trades" && rest[2] == "outcome":
+		if r.Method != http.MethodGet {
+			s.methodNotAllowed(w, r, http.MethodGet)
+			return true
+		}
+		s.readTradeOutcome(w, r, rest[1])
+		return true
+	case len(rest) == 3 && rest[0] == "trades" && rest[2] == "applied":
+		if r.Method != http.MethodPost {
+			s.methodNotAllowed(w, r, http.MethodPost)
+			return true
+		}
+		s.acknowledgeTradeApplication(w, r, rest[1])
 		return true
 	}
 	return false

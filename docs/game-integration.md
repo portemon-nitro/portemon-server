@@ -100,6 +100,44 @@ Friendship is account-wide across saves and devices; adding a
 playthrough changes nothing about the roster. This account-wide graph
 is a deliberate product adaptation, not a claim about retail behavior.
 
+## Trading and escrow
+
+The server owns the durable bilateral decision; the game owns
+record validity, escrow, and application. Server completion of the
+trade endpoints is not a finished native trade integration: the
+game must still implement the client obligations below before
+real-player trading is enabled.
+
+Before confirming, the client revalidates the outgoing record's
+identity and digest against its current published save. It then
+journals durably (service ID, epoch, round ID, manifest digest,
+own playthrough and source digest, trade head), removes the
+outgoing record into escrow, and reserves its original party slot
+for the incoming record, keeping at least one usable record
+outside escrow. Retail restrictions (last usable member, Egg and
+capsule rules, mail and special fields, applicable evolution) are
+client checks; the server cannot prove them. If the exchange
+cannot lawfully be applied locally, decline before confirming
+rather than locking the offline game.
+
+Application is idempotent by service, round, and manifest digest:
+a known commit places the incoming record in the reserved slot,
+advances the local trade sequence, persists the applied marker
+with the resulting save, and only then acknowledges through
+`POST /v1/trades/{id}/applied`. A known abort restores the escrowed
+record with no sequence advance. An unknown or indeterminate
+outcome keeps the record escrowed and the journal intact while
+the rest of the game stays playable; a 404, timeout, or lost
+session is never an abort. Lost confirmation responses are
+recovered by querying the outcome, including after a server
+restart. After a disaster restore, missing rounds report
+`trade_unknown` and resurrected pending rounds report
+`indeterminate`: preserve the journal and evidence and require an
+explicit user recovery decision instead of guessing an outcome.
+Any cloud snapshot adopted after trading must reconcile the
+contiguous committed ledger and pending escrow first; the server
+trade-head guards reject stale or pending uploads.
+
 ## Online facilities
 
 Entering a facility is an explicit opt-in from the client: no

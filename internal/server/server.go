@@ -47,6 +47,9 @@ type Server struct {
 	online  *onlineManager
 	rootCtx context.Context
 
+	tradeMu      sync.Mutex
+	tradeBrowses map[string]*tradeBrowse
+
 	cancel     context.CancelFunc
 	shutdownMu sync.Mutex
 	serving    bool
@@ -86,22 +89,30 @@ func New(cfg config.Config, db *sql.DB, log *slog.Logger, build BuildInfo) (*Ser
 	}
 	rootCtx, rootCancel := context.WithCancel(context.Background())
 	s := &Server{
-		cfg:         cfg,
-		db:          db,
-		log:         log,
-		build:       build,
-		meta:        meta,
-		bootID:      uuid.New().String(),
-		identityMu:  sync.Mutex{},
-		limiter:     newRateLimiter(),
-		uploadSem:   make(chan struct{}, 4),
-		extraRoutes: map[string]http.HandlerFunc{},
-		serveDone:   make(chan struct{}),
-		cancel:      rootCancel,
-		rootCtx:     rootCtx,
-		now:         time.Now,
+		cfg:          cfg,
+		db:           db,
+		log:          log,
+		build:        build,
+		meta:         meta,
+		bootID:       uuid.New().String(),
+		identityMu:   sync.Mutex{},
+		limiter:      newRateLimiter(),
+		uploadSem:    make(chan struct{}, 4),
+		extraRoutes:  map[string]http.HandlerFunc{},
+		serveDone:    make(chan struct{}),
+		cancel:       rootCancel,
+		rootCtx:      rootCtx,
+		now:          time.Now,
+		tradeBrowses: map[string]*tradeBrowse{},
 	}
 	s.online = newOnlineManager(s)
+	// Startup trade recovery runs before readiness: same-epoch
+	// pending rounds from a previous boot abort durably here,
+	// and a failure keeps the server from ever becoming ready.
+	if err := recoverTrades(ctx, db, meta.RecoveryEpoch); err != nil {
+		rootCancel()
+		return nil, fmt.Errorf("server: recover trades: %w", err)
+	}
 	s.httpSrv = &http.Server{
 		Handler:           http.HandlerFunc(s.dispatch),
 		ReadHeaderTimeout: 5 * time.Second,
