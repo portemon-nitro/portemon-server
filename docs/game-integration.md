@@ -153,9 +153,17 @@ trade-head guards reject stale or pending uploads.
 ### Asynchronous exchange escrow
 
 The asynchronous protocol reuses the journal discipline above
-one-sidedly. Before depositing, the client journals the outgoing
-record identity/digest, service/epoch, operation and listing ids,
-and its local checkpoint, removes the record into local escrow,
+one-sidedly. Before depositing, the client first admits the
+playthrough identity with `POST /v1/playthroughs/{id}/online-state`
+(idempotent; it also returns the coherent trade head and attempt
+generation). Admission is a real protocol step, not a formality:
+if it refuses (identity cap, physical reserve, deleted save,
+indeterminate listing), the client escrows nothing. The client
+then journals the outgoing record identity/digest, service/epoch,
+operation and listing ids, its local checkpoint (trade head and
+attempt generation from that preflight response), and the exact
+request bytes it is about to send, removes the record into local
+escrow,
 and keeps at least one usable record outside escrow. The server
 decision at the returned sequence is the authority that the
 record is now server-held: only then may the client release the
@@ -171,7 +179,31 @@ before acknowledging. A known fence abort (`cancel` returning
 only server evidence that permits restoring the local escrow
 with no sequence advance; a 404 outcome read, timeout, transport
 failure, or a restore that lost the operation proves nothing, so
-the record stays escrowed and the journal intact. After a
+the record stays escrowed and the journal intact. The fence
+request carries the journaled original request's exact bytes
+(`original_request_base64`, in an envelope sized to carry any
+admitted original): the server verifies their digest and
+extracts the trade sequence and attempt generation from them,
+then advances the playthrough's monotonic attempt generation in
+place. The journal identity the client matches an abort against
+is epoch, playthrough, operation id, attempt generation, and the
+exact request hash -- verify all of them against the journal
+before restoring anything. Fencing writes no operation row, so
+it stays available at the operation cap and at exhausted logical
+budgets (emergency reserve only) for a playthrough admitted
+before escrow, arbitrarily many attempts can be fenced at an
+unchanged head, and nothing is ever pruned: the fence is
+generation-wide, so every attempt journaled at an older
+generation on any paired device -- including the late original
+itself -- replays its identical aborted decision and can never
+commit. The client allocates a fresh operation UUID for every
+fresh attempt (after an abort, and whenever it refreshes the
+head or generation) and never edits or reuses a journaled
+request: an aborted id has no retained row behind it, and the
+server treats a reused id as a new operation rather than
+detecting the reuse. A `404` operation read
+is never abort evidence for a fenced attempt; the cancel
+response (or the late original's abort response) is. After a
 restore, an old-epoch outstanding listing is indeterminate:
 preserve the journal and the server evidence, reconcile from
 `/transfers` and the owner status, and never stamp a newer head

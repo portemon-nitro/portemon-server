@@ -90,8 +90,21 @@ nonterminal listing is indeterminate: public-invisible and
 blocking server adoption, save upload/deletion, and further
 transfer admission for its playthrough until explicit user
 recovery outside the automatic protocol. A current-epoch
-cancellation fence wins or loses atomically against the
-original request, never both.
+cancellation fence -- the playthrough's monotonic attempt
+generation, advanced in place by a cancel that presents the
+original request's exact bytes (digest-verified, so the trade
+sequence and generation it extracts can never be merely
+asserted) -- wins or loses atomically against the original
+request, never both: an attempt journaled at an older
+generation can never commit afterwards, at any head, and the
+fence is never pruned, because it costs one counter on an
+existing row rather than one retained row per attempt. A
+finite retained-fence pool does not by itself guarantee
+recovery (arbitrarily many attempts can be journaled at one
+unchanged head), and evidence may only be discarded when a
+server-verified independent invariant rejects the exact old
+request; the generation counter is that invariant, kept
+forever (per playthrough) instead of per attempt.
 
 ## Account moderation
 
@@ -153,8 +166,41 @@ account of the rules:
   and one terminal decision, so a committed claim or withdrawal
   never needs a new discretionary charge; exchanges charge the
   buyer, and terminal completions are exempt from quota and
-  reserve refusal. Operation rows are capped per account and
-  are never pruned.
+  reserve refusal. Operation rows are capped per account;
+  committed decisions are never pruned. The abort fence is
+  not an operation row: a cancel presents the original
+  request's exact bytes, the server verifies their digest,
+  and advances the playthrough's attempt generation in place
+  (the ownership trade sequence never moves for an abort).
+  Recovery needs no new storage, no operation slot, and no
+  logical-budget headroom -- only the emergency physical
+  reserve for the counter update -- so it remains available
+  at the operation cap and at exhausted budgets, for
+  arbitrarily many attempts at an unchanged head. That holds
+  because the recovery identity itself is admitted before
+  escrow: the client registers the playthrough through the
+  public preflight (`POST /v1/playthroughs/{id}/online-state`),
+  which returns the coherent head and generation, and refuses
+  at the identity cap before anything is escrowed. An absent
+  identity is never created implicitly by an ownership
+  mutation or a cancel (both refuse 404), and the cancel
+  envelope's bound derives from the operation limit (base64
+  of a maximal original plus envelope allowance) so the whole
+  recovery request is representable for every admitted
+  original. The fence is generation-wide: it aborts every
+  attempt journaled at the older generation on any paired
+  device, and an aborted operation id has no retained row --
+  clients allocate a fresh operation UUID per attempt, and
+  retained committed rows are the sole idempotency authority.
+  Abort decision bytes are a deterministic re-encoding of the
+  verified original fields, so the cancel response, a
+  re-cancel, and a late original all replay byte-identically;
+  nothing about a fence is ever pruned. Operation rows
+  written by the older row-fence design remain stored,
+  charged, and readable; the generation-bearing request shape
+  is the first supported write format (no deployment ever
+  accepted a pre-generation journal), so exact legacy write
+  retries and cancels are unsupported, not adapted to.
 - **Terminal publications.** A publication charges 4096 bytes
   plus its exact profile and canonical payload bytes to the
   publisher, a view or save row charges 512 bytes to the
@@ -163,12 +209,17 @@ account of the rules:
   publications cap at 20 per kind per account with a 256-row
   retained total, views cap at 1000 distinct viewers per item
   and 4096 rows per viewer, and ranking rows are retained for
-  the current and three previous weeks. Publications expire 90
+  the current and three previous weeks. A location row also
+  pre-funds the full receipt its later clear must store, so
+  clearing is a net-negative (reclamation) transition.
+  Publications expire 90
   days after upload (views never extend retention); owner
   deletion hides a record immediately and leaves a tombstone
   for at least the seven-day receipt window, after which the
   bounded cleanup purges the payload, species projections, and
-  view rows together. Public reads re-check expiry, deletion,
+  view rows together (one parent delete; the foreign keys
+  cascade). Deletion itself needs no receipt row and no
+  discretionary capacity (resource identity, above). Public reads re-check expiry, deletion,
   and publisher eligibility at query time, so an expired or
   banned-owned record is invisible before any purge runs.
   Publication rows are display data only and never carry the
@@ -218,22 +269,62 @@ account of the rules:
   mutation transaction before commit; a retry replays the
   stored reply and never re-runs the effect. That full receipt
   is mandatory for mutable operations, however small (Geonet
-  location, weekly rankings, terminal marks/deletion): a
+  location set/clear, weekly rankings, terminal marks): a
   delayed retry must not undo a later deliberate change or
-  rewrite rows. Only operations whose durable domain record is
-  the immutable, request-hash-binding decision (a terminal
-  publication, a gift entitlement, a tower challenge/result/
-  abandon record) may instead store a compact hash-bound
-  receipt with no response body and re-derive the reply;
-  their callback must be inert when the decision exists. When
-  budgets or reserve refuse even that compact row, the
-  committed domain reply still returns (the domain row carries
-  the binding), so a known replay never fails on receipt
-  growth and repeated publications or claims cannot amplify
-  stored bytes; any other admission failure aborts. Save
-  deletion keeps full replay but admits its small receipt
-  under the emergency reserve when it genuinely reduces
-  logical usage, even above the normal budgets.
+  rewrite rows. Three replay contracts exist, and each call
+  site must be able to point at the durable fields that prove
+  its contract:
+  - *Full receipt* (above): the receipt row binds scope, key,
+    and exact request hash, and stores the reply.
+  - *Domain-owned (no receipt row)*: only operations whose
+    durable domain row is the immutable decision binding owner
+    and exact request hash (a terminal publication row, a tower
+    challenge/result record) run receipt-free and re-derive
+    the reply from that row; their callback resolves the row
+    first -- inert on an exact replay, conflict on the same
+    identity with different bytes. The handler enforces the
+    identity that makes the row the whole binding --
+    publication creation requires
+    `Idempotency-Key == publication_id`, tower creation
+    already required `key == challenge_id`, and a tower result
+    records its key/hash on the challenge row as it commits --
+    so no response ever depends on a second, independently
+    expiring key binding: the guarantee lasts exactly while
+    the domain row is retained, uniformly, at every capacity.
+    writeOnce alone owns admission for these operations: a
+    NEW discretionary domain write must fit both logical
+    budgets in its single post-mutation aggregate pass, and
+    a replay or pre-funded terminal decision (a tower
+    result) commits at any capacity; any other admission
+    failure (a real database error) aborts. Merely existing
+    is not a binding: a row without the request key/hash
+    proves nothing about a retry's bytes, and no callback
+    may pre-admit its own growth to bypass the shared gate --
+    full-receipt writes are admitted exclusively by
+    writeOnce's final pass over the post-mutation state plus
+    the pending receipt.
+  - *Resource identity*: gift entitlements, publication
+    tombstones, and abandon of an already-terminal tower
+    challenge are contracted by resource identity (account,
+    playthrough, gift / publication id, owner / challenge id),
+    not by request key or bytes. No receipt row is stored; the
+    callback resolves the existing resource first and returns
+    its stored outcome for any key, recovery reads go through
+    the resource GET, and behavior is identical at every
+    capacity level. (A tower challenge closed by maintenance
+    expiry has no closing key at all, which is exactly why
+    abandon-after-terminal cannot be a key binding.)
+  Admission invariant: a feature admitting durable commitments
+  or revocable user data must prove that its recovery and
+  withdrawal transitions (terminal settlement, generation fences,
+  publication deletion, location clearing, save reclamation)
+  remain possible under exhausted discretionary capacity —
+  pre-funded at admission or admitted under the emergency
+  reserve with bounded retention — never by an indiscriminate
+  budget bypass. Save deletion keeps full replay but admits
+  its small receipt under the emergency reserve when it
+  genuinely reduces logical usage, even above the normal
+  budgets.
 - **Ephemeral cleanup.** Expired mutation receipts, expired
   pairings (after a day past expiry), and consumed pairings
   (after a week, keeping the no-double-claim answer meanwhile)

@@ -1860,131 +1860,138 @@ func (s *Server) listTradeHistory(w http.ResponseWriter, r *http.Request, playth
 		limit = parsed
 	}
 	ctx := r.Context()
-	var currentSeq int64
-	var active sql.NullString
-	err := s.db.QueryRowContext(ctx,
-		"SELECT trade_seq, active_trade_id FROM playthroughs WHERE account_id = ? AND playthrough_id = ?",
-		p.accountID, playthroughID).Scan(&currentSeq, &active)
-	if errors.Is(err, sql.ErrNoRows) {
-		s.writeError(w, r, notFoundError())
-		return
-	}
+	// One coherent read snapshot: the head, the GTS
+	// compatibility fence, the page identities, and every loaded
+	// summary describe the same committed state. A first GTS
+	// commit therefore yields either the complete pre-GTS page
+	// or the explicit protocol-required refusal, never a page
+	// whose head straddles the commit. The transaction ends
+	// before any response bytes are written.
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		s.log.Error("list trade history failed", slog.String("request_id", requestIDFrom(r)), slog.String("error", err.Error()))
 		s.writeError(w, r, unavailableError())
 		return
 	}
-	// The legacy view can only speak for synchronous history. Once
-	// this playthrough has committed asynchronous operations (or
-	// an indeterminate listing awaiting reconciliation), the
-	// unified transfer history is the complete record.
-	var gtsOps int
-	if err := s.db.QueryRowContext(ctx,
-		"SELECT COUNT(*) FROM gts_operations WHERE account_id = ? AND playthrough_id = ? AND resulting_seq IS NOT NULL",
-		p.accountID, playthroughID).Scan(&gtsOps); err != nil {
-		s.log.Error("list trade history failed", slog.String("request_id", requestIDFrom(r)), slog.String("error", err.Error()))
-		s.writeError(w, r, unavailableError())
-		return
-	}
-	gtsState, gtsFound, gtsStateErr := gtsStateWith(ctx, s.db, p.accountID, playthroughID, s.meta.RecoveryEpoch)
-	if gtsStateErr != nil {
-		s.log.Error("list trade history failed", slog.String("request_id", requestIDFrom(r)), slog.String("error", gtsStateErr.Error()))
-		s.writeError(w, r, unavailableError())
-		return
-	}
-	if gtsOps > 0 || (gtsFound && gtsState.State == gtsStateIndeterminate) {
-		s.writeError(w, r, conflictError("transfer_protocol_required", "transfer history requires the unified transfer protocol"))
-		return
-	}
-	rows, err := s.db.QueryContext(ctx,
-		`SELECT p.trade_id FROM trade_participants p
-		 WHERE p.account_id = ? AND p.playthrough_id = ? AND p.resulting_trade_seq IS NOT NULL AND p.resulting_trade_seq > ?
-		 ORDER BY p.resulting_trade_seq ASC LIMIT ?`,
-		p.accountID, playthroughID, after, limit+1)
-	if err != nil {
-		s.log.Error("list trade history failed", slog.String("request_id", requestIDFrom(r)), slog.String("error", err.Error()))
-		s.writeError(w, r, unavailableError())
-		return
-	}
-	var ids []string
-	for rows.Next() {
-		var id string
-		if scanErr := rows.Scan(&id); scanErr != nil {
+	out, apiErr := func() (tradeHistoryWire, *apiError) {
+		defer func() { _ = tx.Rollback() }()
+		unavailable := func(op string, cause error) (tradeHistoryWire, *apiError) {
+			s.log.Error("list trade history failed", slog.String("request_id", requestIDFrom(r)), slog.String("error", op+": "+cause.Error()))
+			return tradeHistoryWire{}, unavailableError()
+		}
+		var currentSeq int64
+		var active sql.NullString
+		err := tx.QueryRowContext(ctx,
+			"SELECT trade_seq, active_trade_id FROM playthroughs WHERE account_id = ? AND playthrough_id = ?",
+			p.accountID, playthroughID).Scan(&currentSeq, &active)
+		if errors.Is(err, sql.ErrNoRows) {
+			return tradeHistoryWire{}, notFoundError()
+		}
+		if err != nil {
+			return unavailable("read trade head", err)
+		}
+		// The legacy view can only speak for synchronous history. Once
+		// this playthrough has committed asynchronous operations (or
+		// an indeterminate listing awaiting reconciliation), the
+		// unified transfer history is the complete record.
+		var gtsOps int
+		if err := tx.QueryRowContext(ctx,
+			"SELECT COUNT(*) FROM gts_operations WHERE account_id = ? AND playthrough_id = ? AND resulting_seq IS NOT NULL",
+			p.accountID, playthroughID).Scan(&gtsOps); err != nil {
+			return unavailable("check exchange operations", err)
+		}
+		gtsState, gtsFound, gtsStateErr := gtsStateTx(ctx, tx, p.accountID, playthroughID, s.meta.RecoveryEpoch)
+		if gtsStateErr != nil {
+			return unavailable("check exchange state", gtsStateErr)
+		}
+		if gtsOps > 0 || (gtsFound && gtsState.State == gtsStateIndeterminate) {
+			return tradeHistoryWire{}, conflictError("transfer_protocol_required", "transfer history requires the unified transfer protocol")
+		}
+		rows, err := tx.QueryContext(ctx,
+			`SELECT p.trade_id FROM trade_participants p
+			 WHERE p.account_id = ? AND p.playthrough_id = ? AND p.resulting_trade_seq IS NOT NULL AND p.resulting_trade_seq > ?
+			 ORDER BY p.resulting_trade_seq ASC LIMIT ?`,
+			p.accountID, playthroughID, after, limit+1)
+		if err != nil {
+			return unavailable("query trade history", err)
+		}
+		var ids []string
+		for rows.Next() {
+			var id string
+			if scanErr := rows.Scan(&id); scanErr != nil {
+				_ = rows.Close()
+				return unavailable("scan trade history", scanErr)
+			}
+			ids = append(ids, id)
+		}
+		if err := rows.Err(); err != nil {
 			_ = rows.Close()
-			s.log.Error("list trade history failed", slog.String("request_id", requestIDFrom(r)), slog.String("error", scanErr.Error()))
-			s.writeError(w, r, unavailableError())
-			return
+			return unavailable("query trade history", err)
 		}
-		ids = append(ids, id)
-	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close()
-		s.log.Error("list trade history failed", slog.String("request_id", requestIDFrom(r)), slog.String("error", err.Error()))
-		s.writeError(w, r, unavailableError())
-		return
-	}
-	if err := rows.Close(); err != nil {
-		s.log.Error("list trade history failed", slog.String("request_id", requestIDFrom(r)), slog.String("error", err.Error()))
-		s.writeError(w, r, unavailableError())
-		return
-	}
-	out := tradeHistoryWire{
-		Trades:          []tradeSummaryWire{},
-		CurrentTradeSeq: strconv.FormatInt(currentSeq, 10),
-	}
-	if active.Valid {
-		v := active.String
-		out.ActiveTradeID = &v
-	}
-	// measure encodes a candidate page. A cursor is reserved in
-	// the measurement whenever further entries remain beyond the
-	// candidate, so the byte cap holds for the final body
-	// including next_after.
-	measure := func(entries []tradeSummaryWire, includeCursor bool) int {
-		page := tradeHistoryWire{
-			Trades: entries, CurrentTradeSeq: out.CurrentTradeSeq, ActiveTradeID: out.ActiveTradeID,
+		if err := rows.Close(); err != nil {
+			return unavailable("query trade history", err)
 		}
-		if includeCursor {
-			page.NextAfter = decimalStringPtr(9223372036854775807)
+		out := tradeHistoryWire{
+			Trades:          []tradeSummaryWire{},
+			CurrentTradeSeq: strconv.FormatInt(currentSeq, 10),
 		}
-		body, encErr := encodeReply(page)
-		if encErr != nil {
-			return int(maxOutcomeBodyLimit) + 1
+		if active.Valid {
+			v := active.String
+			out.ActiveTradeID = &v
 		}
-		return len(body)
-	}
-	hasMore := len(ids) > int(limit)
-	var lastIncludedSeq *int64
-	for idx, id := range ids {
-		if int64(len(out.Trades)) >= limit {
-			break
+		// measure encodes a candidate page. A cursor is reserved in
+		// the measurement whenever further entries remain beyond the
+		// candidate, so the byte cap holds for the final body
+		// including next_after.
+		measure := func(entries []tradeSummaryWire, includeCursor bool) int {
+			page := tradeHistoryWire{
+				Trades: entries, CurrentTradeSeq: out.CurrentTradeSeq, ActiveTradeID: out.ActiveTradeID,
+			}
+			if includeCursor {
+				page.NextAfter = decimalStringPtr(9223372036854775807)
+			}
+			body, encErr := encodeReply(page)
+			if encErr != nil {
+				return int(maxOutcomeBodyLimit) + 1
+			}
+			return len(body)
 		}
-		trade, loadErr := s.loadTrade(ctx, id)
-		if loadErr != nil {
-			s.log.Error("list trade history failed", slog.String("request_id", requestIDFrom(r)), slog.String("error", loadErr.Error()))
-			s.writeError(w, r, unavailableError())
-			return
+		hasMore := len(ids) > int(limit)
+		var lastIncludedSeq *int64
+		for idx, id := range ids {
+			if int64(len(out.Trades)) >= limit {
+				break
+			}
+			trade, loadErr := loadTradeWith(ctx, tx, id)
+			if loadErr != nil {
+				return unavailable("load trade", loadErr)
+			}
+			summary := buildTradeSummary(trade, p.accountID, s.meta.RecoveryEpoch)
+			candidate := append(slices.Clone(out.Trades), summary)
+			if len(out.Trades) > 0 && measure(candidate, idx < len(ids)-1) > int(maxOutcomeBodyLimit) {
+				hasMore = true
+				break
+			}
+			out.Trades = candidate
+			// The cursor comes from the checkpoint already loaded for
+			// this page; do not reload the last trade to rediscover it.
+			if own, _ := trade.participantByAccount(p.accountID); own != nil && own.resultingTradeSeq != nil {
+				seq := *own.resultingTradeSeq
+				lastIncludedSeq = &seq
+			}
 		}
-		summary := buildTradeSummary(trade, p.accountID, s.meta.RecoveryEpoch)
-		candidate := append(slices.Clone(out.Trades), summary)
-		if len(out.Trades) > 0 && measure(candidate, idx < len(ids)-1) > int(maxOutcomeBodyLimit) {
+		if len(out.Trades) < len(ids) && int64(len(out.Trades)) < limit {
+			// Trimmed by the encoded-size bound.
 			hasMore = true
-			break
 		}
-		out.Trades = candidate
-		// The cursor comes from the checkpoint already loaded for
-		// this page; do not reload the last trade to rediscover it.
-		if own, _ := trade.participantByAccount(p.accountID); own != nil && own.resultingTradeSeq != nil {
-			seq := *own.resultingTradeSeq
-			lastIncludedSeq = &seq
+		if hasMore && len(out.Trades) > 0 && lastIncludedSeq != nil {
+			out.NextAfter = decimalStringPtr(*lastIncludedSeq)
 		}
-	}
-	if len(out.Trades) < len(ids) && int64(len(out.Trades)) < limit {
-		// Trimmed by the encoded-size bound.
-		hasMore = true
-	}
-	if hasMore && len(out.Trades) > 0 && lastIncludedSeq != nil {
-		out.NextAfter = decimalStringPtr(*lastIncludedSeq)
+		return out, nil
+	}()
+	if apiErr != nil {
+		s.writeError(w, r, apiErr)
+		return
 	}
 	s.writeJSON(w, r, http.StatusOK, out)
 }

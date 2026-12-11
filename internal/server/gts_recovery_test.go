@@ -1,11 +1,14 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json/v2"
 	"net/http"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -39,9 +42,10 @@ func gtsRecoverAccount(t *testing.T, h *svcHandle, acct accountResponse, deviceN
 func gtsCancelBody(t *testing.T, epoch, playthroughID string, original []byte) []byte {
 	t.Helper()
 	body, err := json.Marshal(map[string]string{
-		"creation_epoch": epoch,
-		"playthrough_id": playthroughID,
-		"request_sha256": sha256Hex(original),
+		"creation_epoch":          epoch,
+		"playthrough_id":          playthroughID,
+		"request_sha256":          sha256Hex(original),
+		"original_request_base64": base64.StdEncoding.EncodeToString(original),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -63,6 +67,7 @@ func TestGTSRecoveryRestartRestoreAndFence(t *testing.T) {
 		sellerPT := uuidpkg.New().String()
 		listingID := uuidpkg.New().String()
 		depositOp := uuidpkg.New().String()
+		gtsPreflightPlaythrough(t, h, seller.DeviceToken, sellerPT)
 		body := gtsDepositBody(t, h, sellerPT, listingID, depositOp, "0", "RecSeller", offered, wanted)
 		status, data := gtsDoOp(t, h, seller.DeviceToken, "/v1/gts/listings", body, depositOp)
 		expectStatus(t, "deposit before restart", status, http.StatusCreated, data)
@@ -100,10 +105,12 @@ func TestGTSRecoveryRestartRestoreAndFence(t *testing.T) {
 
 		listingID := uuidpkg.New().String()
 		depositOp := uuidpkg.New().String()
+		gtsPreflightPlaythrough(t, h, seller.DeviceToken, sellerPT)
 		depositBody := gtsDepositBody(t, h, sellerPT, listingID, depositOp, "0", "LostSeller", offered, wanted)
 		status, data := gtsDoOp(t, h, seller.DeviceToken, "/v1/gts/listings", depositBody, depositOp)
 		expectStatus(t, "deposit after snapshot", status, http.StatusCreated, data)
 		exchangeOp := uuidpkg.New().String()
+		gtsPreflightPlaythrough(t, h, buyer.DeviceToken, buyerPT)
 		exchangeBody := gtsExchangeBody(t, h, buyerPT, exchangeOp, "0", stored, offered)
 		status, data = gtsDoOp(t, h, buyer.DeviceToken, "/v1/gts/listings/"+listingID+"/exchange", exchangeBody, exchangeOp)
 		expectStatus(t, "exchange after snapshot", status, http.StatusCreated, data)
@@ -148,6 +155,7 @@ func TestGTSRecoveryRestartRestoreAndFence(t *testing.T) {
 		}
 		// New work under the restored epoch proceeds normally.
 		freshOp := uuidpkg.New().String()
+		gtsPreflightPlaythrough(t, h, seller2.DeviceToken, sellerPT)
 		freshBody := gtsDepositBody(t, h, sellerPT, uuidpkg.New().String(), freshOp, "0", "LostSeller", offered, wanted)
 		status, data = gtsDoOp(t, h, seller2.DeviceToken, "/v1/gts/listings", freshBody, freshOp)
 		expectStatus(t, "fresh deposit under restored epoch", status, http.StatusCreated, data)
@@ -166,10 +174,12 @@ func TestGTSRecoveryRestartRestoreAndFence(t *testing.T) {
 		buyerPT := uuidpkg.New().String()
 		listingID := uuidpkg.New().String()
 		depositOp := uuidpkg.New().String()
+		gtsPreflightPlaythrough(t, h, seller.DeviceToken, sellerPT)
 		depositBody := gtsDepositBody(t, h, sellerPT, listingID, depositOp, "0", "IndSeller", offered, wanted)
 		status, data := gtsDoOp(t, h, seller.DeviceToken, "/v1/gts/listings", depositBody, depositOp)
 		expectStatus(t, "deposit before snapshot", status, http.StatusCreated, data)
 		exchangeOp := uuidpkg.New().String()
+		gtsPreflightPlaythrough(t, h, buyer.DeviceToken, buyerPT)
 		exchangeBody := gtsExchangeBody(t, h, buyerPT, exchangeOp, "0", stored, offered)
 		status, data = gtsDoOp(t, h, buyer.DeviceToken, "/v1/gts/listings/"+listingID+"/exchange", exchangeBody, exchangeOp)
 		expectStatus(t, "exchange before snapshot", status, http.StatusCreated, data)
@@ -267,6 +277,7 @@ func TestGTSRecoveryRestartRestoreAndFence(t *testing.T) {
 		sellerPT := uuidpkg.New().String()
 		listingID := uuidpkg.New().String()
 		depositOp := uuidpkg.New().String()
+		gtsPreflightPlaythrough(t, h, seller.DeviceToken, sellerPT)
 		depositBody := gtsDepositBody(t, h, sellerPT, listingID, depositOp, "0", "FenceSeller", offered, wanted)
 		cancelBody := gtsCancelBody(t, h.epoch, sellerPT, depositBody)
 		cancelStatus, cancelData := gtsDoOp(t, h, seller.DeviceToken, "/v1/gts/operations/"+depositOp+"/cancel", cancelBody, depositOp)
@@ -300,12 +311,17 @@ func TestGTSRecoveryRestartRestoreAndFence(t *testing.T) {
 		// A fence whose hash does not match a committed
 		// operation cannot rewrite that decision.
 		otherOp := uuidpkg.New().String()
-		otherBody := gtsDepositBody(t, h, sellerPT, uuidpkg.New().String(), otherOp, "0", "FenceSeller", offered, wanted)
+		// The fence bumped the playthrough attempt generation,
+		// so a fresh attempt journals at generation 1.
+		otherBody := gtsWithAttemptGeneration(t, gtsDepositBody(t, h, sellerPT, uuidpkg.New().String(), otherOp, "0", "FenceSeller", offered, wanted), "1")
 		status, data := gtsDoOp(t, h, seller.DeviceToken, "/v1/gts/listings", otherBody, otherOp)
 		expectStatus(t, "fresh deposit after fence", status, http.StatusCreated, data)
+		// The envelope names a different operation than the
+		// path, so the cancel is refused before any decision
+		// lookup: the committed decision stands verbatim.
 		wrongCancel := gtsCancelBody(t, h.epoch, sellerPT, depositBody)
-		if st, d := gtsDoOp(t, h, seller.DeviceToken, "/v1/gts/operations/"+otherOp+"/cancel", wrongCancel, otherOp); st != http.StatusConflict {
-			t.Errorf("fence with a mismatched request hash against a committed operation = %d (%s), want 409", st, d)
+		if st, d := gtsDoOp(t, h, seller.DeviceToken, "/v1/gts/operations/"+otherOp+"/cancel", wrongCancel, otherOp); st != http.StatusBadRequest {
+			t.Errorf("fence with a mismatched envelope against a committed operation = %d (%s), want 400", st, d)
 		}
 		h.stop()
 	}
@@ -318,6 +334,7 @@ func TestGTSRecoveryRestartRestoreAndFence(t *testing.T) {
 		sellerPT := uuidpkg.New().String()
 		listingID := uuidpkg.New().String()
 		depositOp := uuidpkg.New().String()
+		gtsPreflightPlaythrough(t, h, seller.DeviceToken, sellerPT)
 		depositBody := gtsDepositBody(t, h, sellerPT, listingID, depositOp, "0", "RaceFenceSeller", offered, wanted)
 		cancelBody := gtsCancelBody(t, h.epoch, sellerPT, depositBody)
 
@@ -401,6 +418,7 @@ func TestGTSQuotaAndModeration(t *testing.T) {
 		firstListing := uuidpkg.New().String()
 		gtsMustDeposit(t, h, seller.DeviceToken, firstPT, firstListing, uuidpkg.New().String(), "0", "QuotaSeller", offered, wanted)
 		buyerPT := uuidpkg.New().String()
+		gtsPreflightPlaythrough(t, h, buyer.DeviceToken, buyerPT)
 		exchangeOp := uuidpkg.New().String()
 		exchangeBody := gtsExchangeBody(t, h, buyerPT, exchangeOp, "0", bought, offered)
 		status, data := gtsDoOp(t, h, buyer.DeviceToken, "/v1/gts/listings/"+firstListing+"/exchange", exchangeBody, exchangeOp)
@@ -414,6 +432,7 @@ func TestGTSQuotaAndModeration(t *testing.T) {
 			pt := uuidpkg.New().String()
 			op := uuidpkg.New().String()
 			mon := gtsBigMon(attempt)
+			gtsPreflightPlaythrough(t, h, seller.DeviceToken, pt)
 			body := gtsDepositBodyWithMon(t, h, pt, uuidpkg.New().String(), op, "0", "QuotaSeller", mon, wanted)
 			st, d := gtsDoOp(t, h, seller.DeviceToken, "/v1/gts/listings", body, op)
 			if st == http.StatusConflict && errorBodyOf(t, d).Code == "quota_exceeded" {
@@ -439,7 +458,9 @@ func TestGTSQuotaAndModeration(t *testing.T) {
 		freshRefused := false
 		for attempt := 0; attempt < 4 && !freshRefused; attempt++ {
 			freshOp := uuidpkg.New().String()
-			freshBody := gtsDepositBodyWithMon(t, h, uuidpkg.New().String(), uuidpkg.New().String(), freshOp, "0", "QuotaFresh", gtsBigMon(90+attempt), wanted)
+			freshPT := uuidpkg.New().String()
+			gtsPreflightPlaythrough(t, h, fresh.DeviceToken, freshPT)
+			freshBody := gtsDepositBodyWithMon(t, h, freshPT, uuidpkg.New().String(), freshOp, "0", "QuotaFresh", gtsBigMon(90+attempt), wanted)
 			st, d := gtsDoOp(t, h, fresh.DeviceToken, "/v1/gts/listings", freshBody, freshOp)
 			if st == http.StatusConflict && errorBodyOf(t, d).Code == "quota_exceeded" {
 				freshRefused = true
@@ -478,6 +499,7 @@ func TestGTSQuotaAndModeration(t *testing.T) {
 		firstListing := uuidpkg.New().String()
 		gtsMustDeposit(t, h, seller.DeviceToken, firstPT, firstListing, uuidpkg.New().String(), "0", "ReserveSeller", offered, wanted)
 		buyerPT := uuidpkg.New().String()
+		gtsPreflightPlaythrough(t, h, buyer.DeviceToken, buyerPT)
 		exchangeBody := gtsExchangeBody(t, h, buyerPT, uuidpkg.New().String(), "0", bought, offered)
 		exchangeOp := gtsShallowStr(giftDecodeObject(t, exchangeBody), "operation_id")
 		status, data := gtsDoOp(t, h, buyer.DeviceToken, "/v1/gts/listings/"+firstListing+"/exchange", exchangeBody, exchangeOp)
@@ -489,6 +511,14 @@ func TestGTSQuotaAndModeration(t *testing.T) {
 		otherPT := uuidpkg.New().String()
 		otherListing := uuidpkg.New().String()
 		gtsMustDeposit(t, h, otherSeller.DeviceToken, otherPT, otherListing, uuidpkg.New().String(), "0", "ReserveOther", offered, wanted)
+
+		// Admit the later refusal targets before the reserve
+		// drops, so their deposits/exchanges reach the
+		// mutations' own reserve gates below.
+		newPT := uuidpkg.New().String()
+		gtsPreflightPlaythrough(t, h, seller.DeviceToken, newPT)
+		lateBuyerPT := uuidpkg.New().String()
+		gtsPreflightPlaythrough(t, h, buyer.DeviceToken, lateBuyerPT)
 
 		var free atomic.Int64
 		h.srv.freeSpace = func() (int64, error) { return free.Load(), nil }
@@ -503,11 +533,10 @@ func TestGTSQuotaAndModeration(t *testing.T) {
 		status, data = gtsDoOp(t, h, seller.DeviceToken, "/v1/gts/listings/"+secondListing+"/withdraw", withdrawBody, withdrawOp)
 		expectStatus(t, "reserved withdraw under exhausted reserve", status, http.StatusCreated, data)
 		newOp := uuidpkg.New().String()
-		newBody := gtsDepositBody(t, h, uuidpkg.New().String(), uuidpkg.New().String(), newOp, "0", "ReserveSeller", offered, wanted)
+		newBody := gtsDepositBody(t, h, newPT, uuidpkg.New().String(), newOp, "0", "ReserveSeller", offered, wanted)
 		if st, d := gtsDoOp(t, h, seller.DeviceToken, "/v1/gts/listings", newBody, newOp); st != http.StatusConflict || errorBodyOf(t, d).Code != "quota_exceeded" {
 			t.Errorf("new deposit under exhausted reserve = %d (%s), want 409 quota_exceeded", st, d)
 		}
-		lateBuyerPT := uuidpkg.New().String()
 		lateOp := uuidpkg.New().String()
 		lateBody := gtsExchangeBody(t, h, lateBuyerPT, lateOp, "0", bought, offered)
 		if st, d := gtsDoOp(t, h, buyer.DeviceToken, "/v1/gts/listings/"+otherListing+"/exchange", lateBody, lateOp); st != http.StatusConflict || errorBodyOf(t, d).Code != "quota_exceeded" {
@@ -543,6 +572,7 @@ func TestGTSQuotaAndModeration(t *testing.T) {
 			t.Errorf("public detail of banned listing = %d, want 404", st)
 		}
 		buyerPT := uuidpkg.New().String()
+		gtsPreflightPlaythrough(t, h, buyer.DeviceToken, buyerPT)
 		exchangeOp := uuidpkg.New().String()
 		exchangeBody := gtsExchangeBody(t, h, buyerPT, exchangeOp, "0", bought, offered)
 		if st, d := gtsDoOp(t, h, buyer.DeviceToken, "/v1/gts/listings/"+listingID+"/exchange", exchangeBody, exchangeOp); st == http.StatusCreated || st == http.StatusOK {
@@ -559,6 +589,7 @@ func TestGTSQuotaAndModeration(t *testing.T) {
 		listing2 := uuidpkg.New().String()
 		gtsMustDeposit(t, h, seller2.DeviceToken, seller2PT, listing2, uuidpkg.New().String(), "0", "BanSellerTwo", offered, wanted)
 		buyer2PT := uuidpkg.New().String()
+		gtsPreflightPlaythrough(t, h, buyer.DeviceToken, buyer2PT)
 		exchange2Op := uuidpkg.New().String()
 		exchange2Body := gtsExchangeBody(t, h, buyer2PT, exchange2Op, "0", bought, offered)
 		status, data := gtsDoOp(t, h, buyer.DeviceToken, "/v1/gts/listings/"+listing2+"/exchange", exchange2Body, exchange2Op)
@@ -580,6 +611,7 @@ func TestGTSQuotaAndModeration(t *testing.T) {
 		listing3 := uuidpkg.New().String()
 		gtsMustDeposit(t, h, seller3.DeviceToken, seller3PT, listing3, uuidpkg.New().String(), "0", "BanSellerThree", offered, wanted)
 		buyer3PT := uuidpkg.New().String()
+		gtsPreflightPlaythrough(t, h, buyer3.DeviceToken, buyer3PT)
 		exchange3Op := uuidpkg.New().String()
 		exchange3Body := gtsExchangeBody(t, h, buyer3PT, exchange3Op, "0", bought, offered)
 		status, data = gtsDoOp(t, h, buyer3.DeviceToken, "/v1/gts/listings/"+listing3+"/exchange", exchange3Body, exchange3Op)
@@ -630,5 +662,270 @@ func TestGTSAggregateChargesIncludeTerminalAndTower(t *testing.T) {
 	if accountTotal < terminalAccount+towerAccount || globalTotal < terminalGlobal+towerGlobal {
 		t.Fatalf("shared aggregate totals = %d/%d, want at least terminal %d/%d plus tower %d/%d",
 			accountTotal, globalTotal, terminalAccount, terminalGlobal, towerAccount, towerGlobal)
+	}
+}
+
+// The cancel envelope must carry every original request the
+// ownership endpoints admit, including one padded with legal
+// JSON whitespace to exactly the operation body limit: its
+// base64 form alone exceeds the plain operation limit.
+func TestGTSCancelCarriesMaxSizeOriginal(t *testing.T) {
+	h := startSvc(t, t.TempDir(), nil)
+	alice := mustCreateAccount(t, h, "MaxCancel", "max-cancel-phone")
+	mon := gtsTestMon{label: "maxcancel", species: 25, level: 10, gender: "male"}
+	wanted := gtsWanted(133, "any", 5, 50)
+	padToLimit := func(body []byte, extra int) []byte {
+		padded := append([]byte{}, body...)
+		padded = append(padded, bytes.Repeat([]byte(" "), gtsOperationBodyLimit+extra-len(padded))...)
+		return padded
+	}
+
+	// Committed outcome: the padded original commits, and the
+	// cancel of its exact bytes replays the committed decision
+	// without moving the head.
+	committedPT := uuidpkg.New().String()
+	state := gtsPreflightPlaythrough(t, h, alice.DeviceToken, committedPT)
+	if got := gtsShallowStr(state, "attempt_generation"); got != "0" {
+		t.Fatalf("preflight generation = %q, want 0", got)
+	}
+	committedOp := uuidpkg.New().String()
+	committedBody := padToLimit(gtsDepositBody(t, h, committedPT, uuidpkg.New().String(), committedOp, "0", "MaxTrainer", mon, wanted), 0)
+	if len(committedBody) != gtsOperationBodyLimit {
+		t.Fatalf("padded body = %d bytes, want exactly the operation limit", len(committedBody))
+	}
+	status, data := gtsDoOp(t, h, alice.DeviceToken, "/v1/gts/listings", committedBody, committedOp)
+	expectStatus(t, "max-size deposit", status, http.StatusCreated, data)
+	committedDecision := data
+	cancelBody := gtsCancelBody(t, h.epoch, committedPT, committedBody)
+	status, data = gtsDoOp(t, h, alice.DeviceToken, "/v1/gts/operations/"+committedOp+"/cancel", cancelBody, committedOp)
+	expectStatus(t, "cancel of committed max-size original", status, http.StatusOK, data)
+	if giftCanonical(t, data) != giftCanonical(t, committedDecision) {
+		t.Fatalf("cancel of committed original changed the decision:\ncancel:  %s\ndeposit: %s", data, committedDecision)
+	}
+	if head := gtsHeadSeq(t, h, alice.AccountID, committedPT); head != 1 {
+		t.Fatalf("head after committed cancel = %d, want 1", head)
+	}
+
+	// Lost-uncommitted outcome: the padded original is never
+	// sent, so only the cancel can fence it. The late original
+	// then replays the identical abort and never commits.
+	lostPT := uuidpkg.New().String()
+	gtsPreflightPlaythrough(t, h, alice.DeviceToken, lostPT)
+	lostOp := uuidpkg.New().String()
+	lostBody := padToLimit(gtsDepositBody(t, h, lostPT, uuidpkg.New().String(), lostOp, "0", "MaxTrainer", mon, wanted), 0)
+	cancelBody = gtsCancelBody(t, h.epoch, lostPT, lostBody)
+	status, data = gtsDoOp(t, h, alice.DeviceToken, "/v1/gts/operations/"+lostOp+"/cancel", cancelBody, lostOp)
+	expectStatus(t, "cancel of lost max-size original", status, http.StatusOK, data)
+	if outcome := gtsOutcomeOf(t, data); outcome["state"] != "aborted" {
+		t.Fatalf("lost cancel state = %v, want aborted", outcome["state"])
+	}
+	abortDecision := data
+	status, data = gtsDoOp(t, h, alice.DeviceToken, "/v1/gts/listings", lostBody, lostOp)
+	expectStatus(t, "late max-size original", status, http.StatusOK, data)
+	if giftCanonical(t, data) != giftCanonical(t, abortDecision) {
+		t.Fatalf("late original decision differs from the cancel decision")
+	}
+	if head := gtsHeadSeq(t, h, alice.AccountID, lostPT); head != 0 {
+		t.Fatalf("head after fenced late original = %d, want 0", head)
+	}
+
+	// An oversized inner original and an oversized outer
+	// envelope are refused separately, both as payload limits.
+	oversizedInner := padToLimit(gtsDepositBody(t, h, lostPT, uuidpkg.New().String(), uuidpkg.New().String(), "0", "MaxTrainer", mon, wanted), 1)
+	innerOp := uuidpkg.New().String()
+	_ = innerOp
+	cancelBody = gtsCancelBody(t, h.epoch, lostPT, oversizedInner)
+	status, data = gtsDoOp(t, h, alice.DeviceToken, "/v1/gts/operations/"+lostOp+"/cancel", cancelBody, lostOp)
+	if status != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized inner original cancel = %d (%s), want 413", status, data)
+	}
+	outerOp := uuidpkg.New().String()
+	outerBody := gtsDepositBody(t, h, lostPT, uuidpkg.New().String(), outerOp, "0", "MaxTrainer", mon, wanted)
+	fatEnvelope := gtsCancelBody(t, h.epoch, lostPT, outerBody)
+	fatEnvelope = append(fatEnvelope, bytes.Repeat([]byte(" "), gtsCancelBodyLimit)...)
+	status, data = gtsDoOp(t, h, alice.DeviceToken, "/v1/gts/operations/"+outerOp+"/cancel", fatEnvelope, outerOp)
+	if status != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized outer envelope cancel = %d (%s), want 413", status, data)
+	}
+}
+
+// First-use admission is a supported protocol step: without a
+// successful preflight the ownership mutations and the cancel
+// fence refuse; with one, a generation-wide fence from a
+// paired device aborts every attempt journaled at that
+// generation, and a fresh attempt at the next generation
+// commits. Operation IDs are single-attempt identities: the
+// client allocates a fresh UUID per attempt, and a retained
+// committed row takes precedence over a delayed original that
+// reuses an aborted ID (unsupported client behavior the server
+// makes safe rather than detectable).
+func TestGTSPreflightJourneyPairedDeviceFence(t *testing.T) {
+	h := startSvc(t, t.TempDir(), nil)
+	alice := mustCreateAccount(t, h, "Journey", "journey-phone")
+	peerToken := review3PairedTokens(t, h, alice, "JourneyPeer", 1)[0]
+	mon := gtsTestMon{label: "journey", species: 25, level: 10, gender: "male"}
+	wanted := gtsWanted(133, "any", 5, 50)
+	playthroughID := uuidpkg.New().String()
+
+	// Before admission: the identity does not exist, so a
+	// deposit and a cancel for a journaled attempt both refuse
+	// definitively (404) and the client keeps its record local.
+	unregisteredOp := uuidpkg.New().String()
+	unregisteredBody := gtsDepositBody(t, h, playthroughID, uuidpkg.New().String(), unregisteredOp, "0", "JourneyTrainer", mon, wanted)
+	status, data := gtsDoOp(t, h, alice.DeviceToken, "/v1/gts/listings", unregisteredBody, unregisteredOp)
+	if status != http.StatusNotFound {
+		t.Fatalf("deposit before preflight = %d (%s), want 404", status, data)
+	}
+	status, data = gtsDoOp(t, h, alice.DeviceToken, "/v1/gts/operations/"+unregisteredOp+"/cancel", gtsCancelBody(t, h.epoch, playthroughID, unregisteredBody), unregisteredOp)
+	if status != http.StatusNotFound {
+		t.Fatalf("cancel before preflight = %d (%s), want 404", status, data)
+	}
+
+	// The public preflight admits the identity and returns the
+	// coherent head the journal must use.
+	state := gtsPreflightPlaythrough(t, h, alice.DeviceToken, playthroughID)
+	generation := gtsShallowStr(state, "attempt_generation")
+	if generation != "0" || gtsShallowStr(state, "trade_seq") != "0" {
+		t.Fatalf("preflight state = %v, want generation/trade_seq 0/0", state)
+	}
+	if got := gtsShallowStr(state, "recovery_epoch"); got != h.epoch {
+		t.Fatalf("preflight recovery_epoch = %q, want %q", got, h.epoch)
+	}
+
+	// Two devices journal different attempts at the same
+	// generation; neither is sent yet.
+	xOp := uuidpkg.New().String()
+	xBody := gtsWithAttemptGeneration(t, gtsDepositBody(t, h, playthroughID, uuidpkg.New().String(), xOp, "0", "JourneyTrainer", mon, wanted), generation)
+	yOp := uuidpkg.New().String()
+	yBody := gtsWithAttemptGeneration(t, gtsDepositBody(t, h, playthroughID, uuidpkg.New().String(), yOp, "0", "JourneyTrainer", mon, wanted), generation)
+
+	// Cancelling X from the paired device fences the whole
+	// generation, including Y.
+	status, data = gtsDoOp(t, h, peerToken, "/v1/gts/operations/"+xOp+"/cancel", gtsCancelBody(t, h.epoch, playthroughID, xBody), xOp)
+	expectStatus(t, "paired-device cancel", status, http.StatusOK, data)
+	if outcome := gtsOutcomeOf(t, data); outcome["state"] != "aborted" || gtsShallowStr(outcome, "operation_id") != xOp {
+		t.Fatalf("cancel outcome = %v, want aborted for X", outcome)
+	}
+	xAbort := data
+	status, data = gtsDoOp(t, h, alice.DeviceToken, "/v1/gts/listings", yBody, yOp)
+	expectStatus(t, "late Y after generation fence", status, http.StatusOK, data)
+	if outcome := gtsOutcomeOf(t, data); outcome["state"] != "aborted" || gtsShallowStr(outcome, "operation_id") != yOp {
+		t.Fatalf("late Y outcome = %v, want its own aborted decision", outcome)
+	}
+	status, data = gtsDoOp(t, h, alice.DeviceToken, "/v1/gts/listings", xBody, xOp)
+	expectStatus(t, "late X after generation fence", status, http.StatusOK, data)
+	if giftCanonical(t, data) != giftCanonical(t, xAbort) {
+		t.Fatalf("late X decision differs from its cancel decision")
+	}
+	if head := gtsHeadSeq(t, h, alice.AccountID, playthroughID); head != 0 {
+		t.Fatalf("head after generation fence = %d, want 0", head)
+	}
+
+	// A fresh attempt with a fresh operation ID at the next
+	// generation (read back through the preflight) commits.
+	state = gtsPreflightPlaythrough(t, h, peerToken, playthroughID)
+	generation = gtsShallowStr(state, "attempt_generation")
+	if generation != "1" {
+		t.Fatalf("generation after fence = %q, want 1", generation)
+	}
+	freshOp := uuidpkg.New().String()
+	freshBody := gtsWithAttemptGeneration(t, gtsDepositBody(t, h, playthroughID, uuidpkg.New().String(), freshOp, "0", "JourneyTrainer", mon, wanted), generation)
+	status, data = gtsDoOp(t, h, alice.DeviceToken, "/v1/gts/listings", freshBody, freshOp)
+	expectStatus(t, "fresh deposit at next generation", status, http.StatusCreated, data)
+	if head := gtsHeadSeq(t, h, alice.AccountID, playthroughID); head != 1 {
+		t.Fatalf("head after fresh commit = %d, want 1", head)
+	}
+
+	// Same-ID reuse after an abort is unsupported client
+	// behavior: the server keeps no abort row to detect it, so
+	// a fresh request reusing the ID at the current generation
+	// commits as a new operation, and the delayed exact
+	// generation-0 original then conflicts with the retained
+	// committed row instead of committing a second time.
+	reusePT := uuidpkg.New().String()
+	gtsPreflightPlaythrough(t, h, alice.DeviceToken, reusePT)
+	reuseOp := uuidpkg.New().String()
+	staleBody := gtsDepositBody(t, h, reusePT, uuidpkg.New().String(), reuseOp, "0", "JourneyTrainer", mon, wanted)
+	status, data = gtsDoOp(t, h, alice.DeviceToken, "/v1/gts/operations/"+reuseOp+"/cancel", gtsCancelBody(t, h.epoch, reusePT, staleBody), reuseOp)
+	expectStatus(t, "fence reuse-scenario attempt", status, http.StatusOK, data)
+	reusedBody := gtsWithAttemptGeneration(t, gtsDepositBody(t, h, reusePT, uuidpkg.New().String(), reuseOp, "0", "JourneyTrainer", mon, wanted), "1")
+	status, data = gtsDoOp(t, h, alice.DeviceToken, "/v1/gts/listings", reusedBody, reuseOp)
+	expectStatus(t, "reused-ID fresh request", status, http.StatusCreated, data)
+	status, data = gtsDoOp(t, h, alice.DeviceToken, "/v1/gts/listings", staleBody, reuseOp)
+	if status != http.StatusConflict || errorBodyOf(t, data).Code != "idempotency_conflict" {
+		t.Fatalf("delayed stale original after reuse = %d (%s), want 409 idempotency_conflict", status, data)
+	}
+	if head := gtsHeadSeq(t, h, alice.AccountID, reusePT); head != 1 {
+		t.Fatalf("reuse-scenario head = %d, want exactly 1", head)
+	}
+}
+
+// At the identity cap the preflight refuses BEFORE the client
+// escrows anything, while an already-admitted identity still
+// fences at the cap by counter update alone.
+func TestGTSPreflightRefusesAtIdentityCap(t *testing.T) {
+	h := startSvc(t, t.TempDir(), nil)
+	alice := mustCreateAccount(t, h, "CapJourney", "cap-journey-phone")
+	peerToken := review3PairedTokens(t, h, alice, "CapPeer", 1)[0]
+	mon := gtsTestMon{label: "capjourney", species: 25, level: 10, gender: "male"}
+	wanted := gtsWanted(133, "any", 5, 50)
+
+	// Seed all but one identity slots directly; the HTTP
+	// preflight under test owns the boundary behavior.
+	seedErr := store.Write(context.Background(), h.db, func(tx *sql.Tx) error {
+		ctx := context.Background()
+		const batch = 256
+		for base := 0; base < maxPlaythroughIDs-1; base += batch {
+			values := make([]string, 0, batch)
+			args := make([]any, 0, batch*2)
+			for i := base; i < base+batch && i < maxPlaythroughIDs-1; i++ {
+				values = append(values, "(?, ?, 0, NULL)")
+				args = append(args, alice.AccountID, uuidpkg.New().String())
+			}
+			if _, execErr := tx.ExecContext(ctx,
+				"INSERT INTO playthroughs (account_id, playthrough_id, trade_seq, active_trade_id) VALUES "+strings.Join(values, ","), args...); execErr != nil {
+				return execErr
+			}
+		}
+		return nil
+	})
+	if seedErr != nil {
+		t.Fatalf("seed identities: %v", seedErr)
+	}
+
+	// The paired device takes the last slot; the next fresh
+	// identity is refused at preflight, before any escrow.
+	lastPT := uuidpkg.New().String()
+	gtsPreflightPlaythrough(t, h, peerToken, lastPT)
+	refusedPT := uuidpkg.New().String()
+	status, _, data := onlineDo(t, h, http.MethodPost, "/v1/playthroughs/"+refusedPT+"/online-state", []byte(`{}`), mutationHeaders(alice.DeviceToken, h.epoch, randomKey(t)))
+	if status != http.StatusConflict || errorBodyOf(t, data).Code != "quota_exceeded" {
+		t.Fatalf("preflight at identity cap = %d (%s), want 409 quota_exceeded", status, data)
+	}
+
+	// The refused identity has no fence to advance: a deposit
+	// and its cancel both refuse (404), so nothing was ever
+	// escrowed against an unadmitted recovery identity.
+	refusedOp := uuidpkg.New().String()
+	refusedBody := gtsDepositBody(t, h, refusedPT, uuidpkg.New().String(), refusedOp, "0", "CapTrainer", mon, wanted)
+	status, data = gtsDoOp(t, h, alice.DeviceToken, "/v1/gts/listings", refusedBody, refusedOp)
+	if status != http.StatusNotFound {
+		t.Fatalf("deposit for cap-refused playthrough = %d (%s), want 404", status, data)
+	}
+	status, data = gtsDoOp(t, h, alice.DeviceToken, "/v1/gts/operations/"+refusedOp+"/cancel", gtsCancelBody(t, h.epoch, refusedPT, refusedBody), refusedOp)
+	if status != http.StatusNotFound {
+		t.Fatalf("cancel for cap-refused playthrough = %d (%s), want 404", status, data)
+	}
+
+	// An admitted identity fences at the cap: one counter
+	// update, no new row, no slot.
+	state := gtsPreflightPlaythrough(t, h, alice.DeviceToken, lastPT)
+	generation := gtsShallowStr(state, "attempt_generation")
+	opID := uuidpkg.New().String()
+	body := gtsWithAttemptGeneration(t, gtsDepositBody(t, h, lastPT, uuidpkg.New().String(), opID, "0", "CapTrainer", mon, wanted), generation)
+	status, data = gtsDoOp(t, h, alice.DeviceToken, "/v1/gts/operations/"+opID+"/cancel", gtsCancelBody(t, h.epoch, lastPT, body), opID)
+	expectStatus(t, "fence admitted identity at cap", status, http.StatusOK, data)
+	if outcome := gtsOutcomeOf(t, data); outcome["state"] != "aborted" {
+		t.Fatalf("cap fence state = %v, want aborted", outcome["state"])
 	}
 }

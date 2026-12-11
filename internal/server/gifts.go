@@ -183,7 +183,7 @@ func (s *Server) getActiveGift(w http.ResponseWriter, r *http.Request) {
 	gameID := values.Get("game_id")
 	language := values.Get("language")
 	playthroughID := values.Get("playthrough_id")
-	if !giftGames[gameID] || !giftLanguages[language] || !canonicalUUID(playthroughID) {
+	if !supportedGames[gameID] || !supportedLanguages[language] || !canonicalUUID(playthroughID) {
 		s.writeError(w, r, invalidRequest("game_id, language, and a canonical playthrough_id are required"))
 		return
 	}
@@ -259,7 +259,7 @@ func (s *Server) claimGift(w http.ResponseWriter, r *http.Request, playthroughID
 		s.writeError(w, r, invalidRequest("game_id, language, week, and rotation_revision are required"))
 		return
 	}
-	if !giftGames[*req.GameID] || !giftLanguages[*req.Language] {
+	if !supportedGames[*req.GameID] || !supportedLanguages[*req.Language] {
 		s.writeError(w, r, invalidRequest("game_id or language is not supported"))
 		return
 	}
@@ -273,10 +273,16 @@ func (s *Server) claimGift(w http.ResponseWriter, r *http.Request, playthroughID
 		return
 	}
 	budget := storageBudget(s.cfg.StorageBudgetBytes)
-	reply, writeErr := s.writeOnce(r.Context(), p, http.MethodPost, r.URL.Path, key, rawBody, receiptDomainOwned, func(tx *sql.Tx) (mutationReply, error) {
+	// The entitlement (account, playthrough, gift) is the
+	// idempotency contract, not this claim's key or bytes: the
+	// entitlement row carries no request-key binding, so the
+	// claim runs under receiptResourceIdentity and fn resolves
+	// an existing entitlement before any schedule, quota,
+	// reserve, or deleted-save check. Lost-response recovery
+	// reads the entitlement GET.
+	reply, writeErr := s.writeOnce(r.Context(), p, http.MethodPost, r.URL.Path, key, rawBody, receiptResourceIdentity, func(tx *sql.Tx) (mutationReply, error) {
 		ctx := r.Context()
-		// An existing receipt is the entitlement: replay it before
-		// any schedule, quota, reserve, or deleted-save check.
+		// An existing entitlement wins over every later check.
 		existing, found, lookupErr := giftReceiptByIDTx(ctx, tx, p.accountID, playthroughID, giftID)
 		if lookupErr != nil {
 			return mutationReply{}, lookupErr

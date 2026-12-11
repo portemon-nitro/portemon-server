@@ -16,6 +16,7 @@
         "ot_name": "Ot example-offered",
         "held_item": 0
       },
+      "offered_sha256": "f74d21a9386d67c220489ab27f4820adeab5150e919240145680b0759ab38694",
       "profile": {
         "game_id": "heartgold",
         "trainer_name": "ExampleTrainer",

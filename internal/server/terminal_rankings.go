@@ -388,7 +388,6 @@ func (s *Server) submitTerminalRankings(w http.ResponseWriter, r *http.Request, 
 		records = append(records, validatedRecord{recordID: *recordIn.RecordID, value: value})
 	}
 	key := r.Header.Get("Idempotency-Key")
-	budget := storageBudget(s.cfg.StorageBudgetBytes)
 	reply, writeErr := s.writeOnce(r.Context(), p, r.Method, r.URL.Path, key, rawBody, receiptFull, func(tx *sql.Tx) (mutationReply, error) {
 		ctx := r.Context()
 		profile, profileErr := publicTrainerProfileTx(ctx, tx, p.accountID, *req.Profile)
@@ -445,13 +444,12 @@ func (s *Server) submitTerminalRankings(w http.ResponseWriter, r *http.Request, 
 				return mutationReply{}, execErr
 			}
 		}
-		if quotaErr := s.checkQuotasTx(ctx, tx, p.accountID, budget); quotaErr != nil {
-			return mutationReply{}, quotaErr
-		}
 		body, encErr := encodeReply(statusResponse{Status: "ok"})
 		if encErr != nil {
 			return mutationReply{}, encErr
 		}
+		// writeOnce's receipt pass admits the final ranking
+		// growth plus this receipt in one aggregate scan.
 		return mutationReply{status: http.StatusOK, body: body}, nil
 	})
 	s.writeMutationReply(w, r, reply, writeErr)
@@ -487,11 +485,23 @@ func (s *Server) putTerminalGeonet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	key := r.Header.Get("Idempotency-Key")
-	budget := storageBudget(s.cfg.StorageBudgetBytes)
-	reply, writeErr := s.writeOnce(r.Context(), p, http.MethodPut, r.URL.Path, key, rawBody, receiptFull, func(tx *sql.Tx) (mutationReply, error) {
+	// Clearing is a pre-funded withdrawal: the location row
+	// carried its clear-receipt reserve since opt-in, so the
+	// clear (delete row + full receipt) always reduces the
+	// logical charge and is admitted under the emergency
+	// reserve via receiptReclamation, even at exhausted budgets.
+	// The full receipt is retained so a delayed retry of an
+	// earlier clear cannot undo a newer location. Setting a
+	// location is discretionary growth under receiptFull.
+	mode := receiptFull
+	if *req.Country == 0 {
+		mode = receiptReclamation
+	}
+	reply, writeErr := s.writeOnce(r.Context(), p, http.MethodPut, r.URL.Path, key, rawBody, mode, func(tx *sql.Tx) (mutationReply, error) {
 		ctx := r.Context()
 		now := s.now().Unix()
-		if *req.Country == 0 {
+		clearing := *req.Country == 0
+		if clearing {
 			if _, execErr := tx.ExecContext(ctx,
 				"DELETE FROM terminal_geonet WHERE account_id = ?", p.accountID); execErr != nil {
 				return mutationReply{}, execErr
@@ -516,9 +526,6 @@ func (s *Server) putTerminalGeonet(w http.ResponseWriter, r *http.Request) {
 				return mutationReply{}, execErr
 			}
 		}
-		if quotaErr := s.checkQuotasTx(ctx, tx, p.accountID, budget); quotaErr != nil {
-			return mutationReply{}, quotaErr
-		}
 		body, encErr := encodeReply(map[string]any{
 			"country": *req.Country,
 			"region":  *req.Region,
@@ -526,6 +533,11 @@ func (s *Server) putTerminalGeonet(w http.ResponseWriter, r *http.Request) {
 		if encErr != nil {
 			return mutationReply{}, encErr
 		}
+		// Clearing is admitted by writeOnce's reclamation
+		// pass against the pre-funded reserve; setting a
+		// location is admitted by its ordinary receipt pass
+		// over the final state. No discretionary quota gate
+		// may stand between the user and withdrawal.
 		return mutationReply{status: http.StatusOK, body: body}, nil
 	})
 	s.writeMutationReply(w, r, reply, writeErr)

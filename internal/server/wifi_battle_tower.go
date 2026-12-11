@@ -284,27 +284,29 @@ type towerChallengeRow struct {
 	resultHash      []byte
 	resultKey       sql.NullString
 	publishedTeamID sql.NullString
-	abandonHash     []byte
-	abandonKey      sql.NullString
+	// The legacy abandon_hash/abandon_key columns are not
+	// selected: abandon is contracted by challenge identity
+	// (receiptResourceIdentity), so no key/hash binding is
+	// read or written for it. The columns stay in the schema
+	// as unused nullable history.
 }
 
 const towerChallengeColumns = `id, account_id, playthrough_id, creation_epoch, rank, room, mode, state,
 	request_hash, snapshot, snapshot_sha256, created_at, expires_at, terminal_at,
-	result_json, result_sha256, result_hash, result_key, published_team_id, abandon_hash, abandon_key`
+	result_json, result_sha256, result_hash, result_key, published_team_id`
 
 func scanTowerChallenge(row interface{ Scan(dest ...any) error }) (towerChallengeRow, error) {
 	var ch towerChallengeRow
 	err := row.Scan(
 		&ch.id, &ch.accountID, &ch.playthroughID, &ch.creationEpoch, &ch.rank, &ch.room, &ch.mode, &ch.state,
 		&ch.requestHash, &ch.snapshot, &ch.snapshotSHA256, &ch.createdAt, &ch.expiresAt, &ch.terminalAt,
-		&ch.resultJSON, &ch.resultSHA256, &ch.resultHash, &ch.resultKey, &ch.publishedTeamID, &ch.abandonHash, &ch.abandonKey)
+		&ch.resultJSON, &ch.resultSHA256, &ch.resultHash, &ch.resultKey, &ch.publishedTeamID)
 	if err != nil {
 		return towerChallengeRow{}, err
 	}
 	ch.requestHash = append([]byte(nil), ch.requestHash...)
 	ch.snapshot = append([]byte(nil), ch.snapshot...)
 	ch.resultHash = append([]byte(nil), ch.resultHash...)
-	ch.abandonHash = append([]byte(nil), ch.abandonHash...)
 	return ch, nil
 }
 
@@ -786,7 +788,7 @@ func (s *Server) createTowerChallenge(w http.ResponseWriter, r *http.Request, pl
 		s.writeError(w, r, invalidRequest("challenge_id must equal the idempotency key"))
 		return
 	}
-	if !giftGames[*req.GameID] {
+	if !supportedGames[*req.GameID] {
 		s.writeError(w, r, invalidRequest("game_id is not supported"))
 		return
 	}
@@ -807,7 +809,6 @@ func (s *Server) createTowerChallenge(w http.ResponseWriter, r *http.Request, pl
 	// is a different request, not a replay. Canonical encoding is
 	// reserved for the frozen snapshot and stored result.
 	requestHash := sha256.Sum256(rawBody)
-	budget := storageBudget(s.cfg.StorageBudgetBytes)
 	reply, writeErr := s.writeOnce(r.Context(), p, http.MethodPost, r.URL.Path, key, rawBody, receiptDomainOwned, func(tx *sql.Tx) (mutationReply, error) {
 		ctx := r.Context()
 		now := s.now().Unix()
@@ -937,21 +938,21 @@ func (s *Server) createTowerChallenge(w http.ResponseWriter, r *http.Request, pl
 			`INSERT INTO tower_challenges
 			 (id, account_id, playthrough_id, creation_epoch, rank, room, mode, state, request_hash,
 			  snapshot, snapshot_sha256, created_at, expires_at, terminal_at, result_json, result_sha256,
-			  result_hash, result_key, published_team_id, abandon_hash, abandon_key, reserved_charge)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?)`,
+			  result_hash, result_key, published_team_id, reserved_charge)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, NULL, ?)`,
 			challengeID, p.accountID, playthroughID, s.meta.RecoveryEpoch, rank, room, mode,
 			requestHash[:], snapshotBytes, digest, now, expiresAt, int64(towerChallengeReserve)); insertErr != nil {
 			return mutationReply{}, insertErr
-		}
-		if quotaErr := s.checkQuotasTx(ctx, tx, p.accountID, budget); quotaErr != nil {
-			return mutationReply{}, quotaErr
 		}
 		resp := towerResponseFromSnapshot(playthroughID, snap, digest, "open", s.meta.RecoveryEpoch, now, expiresAt, false)
 		body, encErr := encodeReply(resp)
 		if encErr != nil {
 			return mutationReply{}, encErr
 		}
-		return mutationReply{status: http.StatusCreated, body: body}, nil
+		// writeOnce owns admission: a newDomainWrite must fit
+		// both logical budgets (no receipt row is stored; this
+		// domain row is the binding).
+		return mutationReply{status: http.StatusCreated, body: body, newDomainWrite: true}, nil
 	})
 	s.writeMutationReply(w, r, reply, writeErr)
 }
@@ -980,7 +981,7 @@ func (s *Server) getTowerChallenge(w http.ResponseWriter, r *http.Request, chall
 		challengeID, p.accountID).Scan(
 		&row.id, &row.accountID, &row.playthroughID, &row.creationEpoch, &row.rank, &row.room, &row.mode, &row.state,
 		&row.requestHash, &row.snapshot, &row.snapshotSHA256, &row.createdAt, &row.expiresAt, &row.terminalAt,
-		&row.resultJSON, &row.resultSHA256, &row.resultHash, &row.resultKey, &row.publishedTeamID, &row.abandonHash, &row.abandonKey)
+		&row.resultJSON, &row.resultSHA256, &row.resultHash, &row.resultKey, &row.publishedTeamID)
 	if errors.Is(err, sql.ErrNoRows) {
 		s.writeError(w, r, notFoundError())
 		return
@@ -1127,6 +1128,14 @@ func (s *Server) submitTowerResult(w http.ResponseWriter, r *http.Request, chall
 	// challenge creation); the validated team record is still
 	// canonically encoded for storage inside the transaction.
 	requestHash := sha256.Sum256(rawBody)
+	// A result is hash-bound domain identity: the committing
+	// request records its exact key and request hash on the
+	// challenge row, fn replays that stored result for the
+	// same key and bytes (and conflicts on the same key with
+	// different bytes), and the pre-reserved terminal growth
+	// needs no new discretionary admission -- so this runs as
+	// receiptDomainOwned with no newDomainWrite and no
+	// receipt row.
 	reply, writeErr := s.writeOnce(r.Context(), p, http.MethodPost, r.URL.Path, key, rawBody, receiptDomainOwned, func(tx *sql.Tx) (mutationReply, error) {
 		ctx := r.Context()
 		now := s.now().Unix()
@@ -1300,8 +1309,15 @@ func (s *Server) abandonTowerChallenge(w http.ResponseWriter, r *http.Request, c
 		return
 	}
 	key := r.Header.Get("Idempotency-Key")
-	requestHash := sha256.Sum256(rawBody)
-	reply, writeErr := s.writeOnce(r.Context(), p, http.MethodPost, r.URL.Path, key, rawBody, receiptDomainOwned, func(tx *sql.Tx) (mutationReply, error) {
+	// Abandon is contracted by challenge identity
+	// (receiptResourceIdentity): any abandon -- fresh key,
+	// re-spaced bytes, exhausted quota -- observes or records
+	// the challenge's single terminal transition and returns
+	// the same terminal response. No key/hash is recorded:
+	// a challenge closed by maintenance expiry has no closing
+	// key at all, which is exactly why the identity cannot be
+	// a key binding.
+	reply, writeErr := s.writeOnce(r.Context(), p, http.MethodPost, r.URL.Path, key, rawBody, receiptResourceIdentity, func(tx *sql.Tx) (mutationReply, error) {
 		ctx := r.Context()
 		now := s.now().Unix()
 		ch, found, loadErr := loadTowerChallengeTx(ctx, tx, challengeID)
@@ -1314,20 +1330,12 @@ func (s *Server) abandonTowerChallenge(w http.ResponseWriter, r *http.Request, c
 		switch ch.state {
 		case "completed":
 			return mutationReply{}, towerClosedError()
-		case "abandoned":
-			if ch.abandonKey.Valid && ch.abandonKey.String == key && bytes.Equal(ch.abandonHash, requestHash[:]) {
-				resp, respErr := towerResponseFromRow(ch, now, s.meta.RecoveryEpoch)
-				if respErr != nil {
-					return mutationReply{}, respErr
-				}
-				body, encErr := encodeReply(resp)
-				if encErr != nil {
-					return mutationReply{}, encErr
-				}
-				return mutationReply{status: http.StatusOK, body: body}, nil
-			}
-			return mutationReply{}, towerClosedError()
-		case "expired":
+		case "abandoned", "expired":
+			// Terminal by an earlier decision (this request, a
+			// peer device, or maintenance expiry, which recorded
+			// no key at all): the challenge identity is the whole
+			// contract, so every abandon retry returns the same
+			// terminal response at every capacity level.
 			resp, respErr := towerResponseFromRow(ch, now, s.meta.RecoveryEpoch)
 			if respErr != nil {
 				return mutationReply{}, respErr
@@ -1342,31 +1350,24 @@ func (s *Server) abandonTowerChallenge(w http.ResponseWriter, r *http.Request, c
 		// closes as automatic expiry at the original deadline.
 		// An old-epoch indeterminate challenge — however far past
 		// that deadline — closes only through this explicit
-		// abandon decision at now, with its key/hash retained, so
-		// terminal retention runs from the actual decision and an
-		// exact retry keeps working.
+		// abandon decision at now, so terminal retention runs
+		// from the actual decision. Either way the transition
+		// itself is the record: later abandons re-derive the
+		// same terminal response from the stored state.
 		newState := "abandoned"
 		terminalAt := now
 		if ch.creationEpoch == s.meta.RecoveryEpoch && ch.expiresAt <= now {
 			newState = "expired"
 			terminalAt = ch.expiresAt
 		}
-		var abandonHash []byte
-		var abandonKey sql.NullString
-		if newState == "abandoned" {
-			abandonHash = requestHash[:]
-			abandonKey = sql.NullString{String: key, Valid: true}
-		}
 		if _, updateErr := tx.ExecContext(ctx,
-			`UPDATE tower_challenges SET state = ?, terminal_at = ?, abandon_hash = ?, abandon_key = ?
+			`UPDATE tower_challenges SET state = ?, terminal_at = ?
 			 WHERE id = ? AND state = 'open'`,
-			newState, terminalAt, abandonHash, abandonKey, ch.id); updateErr != nil {
+			newState, terminalAt, ch.id); updateErr != nil {
 			return mutationReply{}, updateErr
 		}
 		ch.state = newState
 		ch.terminalAt = sql.NullInt64{Int64: terminalAt, Valid: true}
-		ch.abandonHash = abandonHash
-		ch.abandonKey = abandonKey
 		resp, respErr := towerResponseFromRow(ch, now, s.meta.RecoveryEpoch)
 		if respErr != nil {
 			return mutationReply{}, respErr

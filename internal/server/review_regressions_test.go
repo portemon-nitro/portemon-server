@@ -895,12 +895,15 @@ func TestServeWaitsForHandlerDrainBeforeReturning(t *testing.T) {
 	<-clientDone
 }
 
-// A repeated large publication under fresh ordinary idempotency
-// keys must replay from the durable publication row without
-// storing another copy of the response body per key.
-func TestTerminalVideoReplayUnderFreshKeysDoesNotAmplifyReceipts(t *testing.T) {
+// The retained publication row is the whole replay contract:
+// exact replays from any paired device of the owner return
+// the stored record, different bytes under the same
+// publication id conflict, and no mutation receipt row is
+// ever stored for the operation.
+func TestTerminalVideoReplayStoresNoReceipt(t *testing.T) {
 	h := startSvc(t, t.TempDir(), nil)
 	alice := mustCreateAccount(t, h, "ReceiptAlice", "receipt-alice-phone")
+	peerToken := review3PairedTokens(t, h, alice, "ReceiptPeer", 1)[0]
 	publicationID := uuidpkg.New().String()
 	replay := terminalReplay("pad", false, false)
 	initial := []byte(strings.Repeat("receipt-padding-", 3000))
@@ -910,9 +913,28 @@ func TestTerminalVideoReplayUnderFreshKeysDoesNotAmplifyReceipts(t *testing.T) {
 	if len(body) < 50000 {
 		t.Fatalf("test video body = %d bytes, want a large payload", len(body))
 	}
-	for i := 0; i < 5; i++ {
-		status, data := terminalPost(t, h, alice.DeviceToken, "/v1/terminal/videos", body)
-		terminalExpectCreated(t, "publish/replay video", status, data)
+	status, data := terminalPost(t, h, alice.DeviceToken, "/v1/terminal/videos", body)
+	terminalExpectCreated(t, "publish video", status, data)
+	first := data
+	// Exact replays on the owning device and on a paired
+	// device both resolve from the retained row.
+	for _, token := range []string{alice.DeviceToken, peerToken, alice.DeviceToken} {
+		status, data = terminalPost(t, h, token, "/v1/terminal/videos", body)
+		terminalExpectCreated(t, "replay video", status, data)
+		if giftCanonical(t, data) != giftCanonical(t, first) {
+			t.Fatalf("replay decision differs from the publication:\nreplay: %s\nfirst:  %s", data, first)
+		}
+	}
+	// Different bytes under the same publication id conflict
+	// while the row is retained.
+	tamperedReplay := terminalReplay("pad", false, false)
+	tamperedInitial := []byte(strings.Repeat("tampered-padding-", 3000))
+	tamperedReplay["initial_state_base64"] = base64.StdEncoding.EncodeToString(tamperedInitial)
+	tamperedReplay["initial_state_sha256"] = sha256Hex(tamperedInitial)
+	tamperedBody := terminalVideoBody(t, publicationID, "ReceiptTrainer", 1, 2, "colosseum", []int{25, 133}, tamperedReplay)
+	status, data = terminalPost(t, h, peerToken, "/v1/terminal/videos", tamperedBody)
+	if status != http.StatusConflict || errorBodyOf(t, data).Code != "idempotency_conflict" {
+		t.Fatalf("changed-byte publication replay = %d (%s), want 409 idempotency_conflict", status, data)
 	}
 	var publications int
 	if err := h.db.QueryRowContext(context.Background(),
@@ -922,14 +944,13 @@ func TestTerminalVideoReplayUnderFreshKeysDoesNotAmplifyReceipts(t *testing.T) {
 	if publications != 1 {
 		t.Fatalf("publications = %d, want exactly 1", publications)
 	}
-	var receiptBytes int64
 	var receiptRows int
 	if err := h.db.QueryRowContext(context.Background(),
-		"SELECT COUNT(*), COALESCE(SUM(length(response)), 0) FROM mutation_receipts WHERE account_id = ?", alice.AccountID).Scan(&receiptRows, &receiptBytes); err != nil {
+		"SELECT COUNT(*) FROM mutation_receipts WHERE account_id = ?", alice.AccountID).Scan(&receiptRows); err != nil {
 		t.Fatal(err)
 	}
-	if receiptBytes >= int64(len(body)) {
-		t.Fatalf("stored receipt bodies = %d bytes across %d rows for one %d-byte publication, want bounded well below one body copy", receiptBytes, receiptRows, len(body))
+	if receiptRows != 0 {
+		t.Fatalf("publication operations stored %d receipt rows, want 0 (the domain row is the binding)", receiptRows)
 	}
 }
 
@@ -971,6 +992,7 @@ func TestGTSNewTransfersRefuseDeletedSave(t *testing.T) {
 	// buyer playthrough is refused the same way.
 	sellerMon := gtsTestMon{label: "seller-mon", species: 133, level: 5, gender: "female"}
 	listingID := uuidpkg.New().String()
+	gtsPreflightPlaythrough(t, h, seller.DeviceToken, sellerPT)
 	sellerDeposit := gtsDepositBody(t, h, sellerPT, listingID, uuidpkg.New().String(), "0", "SellerTrainer", sellerMon, gtsWanted(25, "any", 1, 100))
 	var sellerProbe struct {
 		OperationID string `json:"operation_id"`
@@ -1101,6 +1123,7 @@ func TestGTSChargesAndOperationSlotsReserveCompletion(t *testing.T) {
 	listingID := uuidpkg.New().String()
 	operationID := uuidpkg.New().String()
 	mon := gtsTestMon{label: "charge-mon", species: 25, level: 5, gender: "male"}
+	gtsPreflightPlaythrough(t, h, owner.DeviceToken, playthroughID)
 	body := gtsDepositBody(t, h, playthroughID, listingID, operationID, "0", "ChargeTrainer", mon, gtsWanted(133, "any", 1, 100))
 	status, data := gtsDoOp(t, h, owner.DeviceToken, "/v1/gts/listings", body, operationID)
 	expectStatus(t, "deposit for charge accounting", status, http.StatusCreated, data)

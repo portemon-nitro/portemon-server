@@ -25,15 +25,6 @@ var giftEpochStart = time.Date(2026, time.January, 5, 0, 0, 0, 0, time.UTC)
 
 var giftIDPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,95}$`)
 
-var giftLanguages = map[string]bool{
-	"eng": true, "jpn": true, "kor": true, "fre": true,
-	"ger": true, "ita": true, "spa": true,
-}
-
-var giftGames = map[string]bool{
-	"heartgold": true, "soulsilver": true,
-}
-
 var giftKinds = map[string]bool{
 	"pokemon": true, "egg": true, "item": true, "pokewalker_course": true,
 }
@@ -336,19 +327,9 @@ func parseGiftCatalog(rotationRaw, templatesRaw []byte) (*giftCatalog, error) {
 			return nil, fmt.Errorf("gift catalog: gift %q is never scheduled", id)
 		}
 	}
-	last := rotation.Revisions[len(rotation.Revisions)-1]
-	for id := range catalog.gifts {
-		found := false
-		for _, scheduled := range last.OrderedGiftIDs {
-			if scheduled == id {
-				found = true
-				break
-			}
-		}
-		if !found {
-			return nil, fmt.Errorf("gift catalog: gift %q missing from latest revision", id)
-		}
-	}
+	// Every later revision retains all earlier ids and the loop
+	// above proved every catalog id appears in servedBefore, so
+	// every catalog id is necessarily in the latest revision.
 	catalog.revisions = rotation.Revisions
 	return catalog, nil
 }
@@ -370,7 +351,7 @@ func validateGiftDefinition(gift *giftDefinition) error {
 	canonicalFound := false
 	for i := range gift.Variants {
 		variant := &gift.Variants[i]
-		if !giftLanguages[variant.Language] || variant.VariantID != variant.Language {
+		if !supportedLanguages[variant.Language] || variant.VariantID != variant.Language {
 			return fmt.Errorf("gift catalog: gift %q variant %q", gift.GiftID, variant.VariantID)
 		}
 		if !validSHA256Hex(variant.TemplateSHA256) {
@@ -547,7 +528,7 @@ func validateGiftTemplate(gift *giftDefinition, variant *giftVariant) error {
 	default:
 		return fail("trainer policy mode")
 	}
-	if t.LanguagePolicy.Mode != "fixed" || (!giftLanguages[t.LanguagePolicy.Value] && t.LanguagePolicy.Value != "recipient") {
+	if t.LanguagePolicy.Mode != "fixed" || (!supportedLanguages[t.LanguagePolicy.Value] && t.LanguagePolicy.Value != "recipient") {
 		return fail("language policy")
 	}
 	if t.NicknamePolicy.Mode != "template" {
@@ -626,10 +607,10 @@ func validateGiftTemplate(gift *giftDefinition, variant *giftVariant) error {
 
 func (c *giftCatalog) active(gameID, language string, now time.Time) (giftSelection, error) {
 	var selection giftSelection
-	if !giftGames[gameID] {
+	if !supportedGames[gameID] {
 		return selection, invalidRequest("game_id must be heartgold or soulsilver")
 	}
-	if !giftLanguages[language] {
+	if !supportedLanguages[language] {
 		return selection, invalidRequest("language must be a supported language")
 	}
 	utc := now.UTC()

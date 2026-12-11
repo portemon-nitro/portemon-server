@@ -17,8 +17,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode"
-	"unicode/utf8"
 )
 
 // Public display publications: typed box, Dress-Up and battle
@@ -32,6 +30,13 @@ const (
 	terminalViewChargeBytes       = 512
 	terminalRankingChargeBytes    = 1024
 	terminalGeonetChargeBytes     = 1024
+	// A location row pre-funds the full receipt its later
+	// {country:0,region:0} clear must store (the clear body is
+	// the constant 24-byte `{"country":0,"region":0}` reply;
+	// 32 bytes leaves slack): clearing therefore always reduces
+	// the logical charge and stays admissible at exhausted
+	// budgets under the emergency reserve (receiptReclamation).
+	terminalGeonetClearReserveBytes = mutationReceiptChargeBytes + 32
 
 	terminalMaxActivePerKind  = 20
 	terminalMaxRowsPerAccount = 256
@@ -73,118 +78,6 @@ var terminalFrontierFacilities = []string{"tower", "factory", "hall", "castle", 
 var terminalVideoFormats = map[string]bool{
 	"single": true, "double": true, "mix": true,
 	"flat_single": true, "flat_double": true, "multi": true,
-}
-
-// validTerminalName bounds a display name by Unicode scalars and
-// rejects control and bidirectional-control code points. Names
-// are preserved verbatim after validation and are never case
-// normalized; clients must escape them when rendering.
-func validTerminalName(value string, minimum, maximum int) bool {
-	if !utf8.ValidString(value) {
-		return false
-	}
-	count := utf8.RuneCountInString(value)
-	if count < minimum || count > maximum {
-		return false
-	}
-	for _, ch := range value {
-		if unicode.IsControl(ch) {
-			return false
-		}
-		switch ch {
-		case '؜', '‭', '‮', '‫', '‬', '⁦', '⁧', '⁨', '⁩', '‎', '‏':
-			return false
-		}
-	}
-	return true
-}
-
-// publicTrainerProfile is the public trainer projection copied
-// into every publication. The report reference is the immutable
-// pseudonymous attribution minted for the account; it is filled
-// by the server and never supplied by a client.
-type publicTrainerProfile struct {
-	GameID      string `json:"game_id"`
-	TrainerName string `json:"trainer_name"`
-	AvatarID    string `json:"avatar_id"`
-	Language    string `json:"language"`
-	Country     int    `json:"country"`
-	Region      int    `json:"region"`
-	ReportRef   string `json:"report_ref"`
-}
-
-// publicTrainerProfileInput is the client-supplied counterpart of
-// publicTrainerProfile, without the server-derived report
-// reference.
-type publicTrainerProfileInput struct {
-	GameID      *string `json:"game_id"`
-	TrainerName *string `json:"trainer_name"`
-	AvatarID    *string `json:"avatar_id"`
-	Language    *string `json:"language"`
-	Country     *int    `json:"country"`
-	Region      *int    `json:"region"`
-}
-
-func validatePublicTrainerProfileInput(req *publicTrainerProfileInput) (publicTrainerProfile, error) {
-	var out publicTrainerProfile
-	if req == nil || req.GameID == nil || req.TrainerName == nil || req.AvatarID == nil ||
-		req.Language == nil || req.Country == nil || req.Region == nil {
-		return out, invalidRequest("all profile fields are required")
-	}
-	if !giftGames[*req.GameID] {
-		return out, invalidRequest("profile game_id is not supported")
-	}
-	if !validTerminalName(*req.TrainerName, 1, 32) {
-		return out, invalidRequest("profile trainer_name is malformed")
-	}
-	if !validOnlineIdentifier(*req.AvatarID) {
-		return out, invalidRequest("profile avatar_id is malformed")
-	}
-	if !giftLanguages[*req.Language] {
-		return out, invalidRequest("profile language is not supported")
-	}
-	if *req.Country < 0 || *req.Country > 255 || *req.Region < 0 || *req.Region > 255 {
-		return out, invalidRequest("profile country and region are out of range")
-	}
-	if *req.Region != 0 && *req.Country == 0 {
-		return out, invalidRequest("a region requires a country")
-	}
-	out = publicTrainerProfile{
-		GameID:      *req.GameID,
-		TrainerName: *req.TrainerName,
-		AvatarID:    *req.AvatarID,
-		Language:    *req.Language,
-		Country:     *req.Country,
-		Region:      *req.Region,
-	}
-	return out, nil
-}
-
-// publicTrainerProfileTx validates one profile input and fills
-// the report reference from the account's moderation row inside
-// the caller's transaction. A missing row or a banned account
-// fails closed.
-func publicTrainerProfileTx(ctx context.Context, tx *sql.Tx, accountID string, input publicTrainerProfileInput) (publicTrainerProfile, error) {
-	profile, err := validatePublicTrainerProfileInput(&input)
-	if err != nil {
-		return publicTrainerProfile{}, err
-	}
-	var reportRef string
-	var bannedAt sql.NullInt64
-	err = tx.QueryRowContext(ctx,
-		"SELECT report_ref, banned_at FROM account_moderation WHERE account_id = ?", accountID).
-		Scan(&reportRef, &bannedAt)
-	if errors.Is(err, sql.ErrNoRows) {
-		return publicTrainerProfile{}, invalidCredentialsError()
-	}
-	if err != nil {
-		return publicTrainerProfile{}, err
-	}
-	if bannedAt.Valid {
-		return publicTrainerProfile{}, invalidCredentialsError()
-	}
-	profile.ReportRef = reportRef
-	return profile, nil
 }
 
 // terminalChargesTx returns the durable storage charge for
@@ -229,15 +122,19 @@ func terminalChargesTx(ctx context.Context, tx *sql.Tx, accountID string) (int64
 		int64(terminalRankingChargeBytes)).Scan(&globalRank); err != nil {
 		return 0, 0, err
 	}
+	// Each location row also carries its clear-receipt reserve,
+	// so the pre-funded withdrawal charge is visible to every
+	// admission in both budgets from opt-in time onward.
+	geonetRowCharge := int64(terminalGeonetChargeBytes) + int64(terminalGeonetClearReserveBytes)
 	var accountGeo, globalGeo int64
 	if err := tx.QueryRowContext(ctx,
 		"SELECT COALESCE(SUM(?), 0) FROM terminal_geonet WHERE account_id = ?",
-		int64(terminalGeonetChargeBytes), accountID).Scan(&accountGeo); err != nil {
+		geonetRowCharge, accountID).Scan(&accountGeo); err != nil {
 		return 0, 0, err
 	}
 	if err := tx.QueryRowContext(ctx,
 		"SELECT COALESCE(SUM(?), 0) FROM terminal_geonet",
-		int64(terminalGeonetChargeBytes)).Scan(&globalGeo); err != nil {
+		geonetRowCharge).Scan(&globalGeo); err != nil {
 		return 0, 0, err
 	}
 	return accountPub + accountViews + accountRank + accountGeo,
@@ -1208,7 +1105,10 @@ func (s *Server) publishTerminalBox(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	key := r.Header.Get("Idempotency-Key")
-	budget := storageBudget(s.cfg.StorageBudgetBytes)
+	if key != publicationID {
+		s.writeError(w, r, invalidRequest("Idempotency-Key must equal publication_id"))
+		return
+	}
 	requestHash := sha256.Sum256(rawBody)
 	reply, writeErr := s.writeOnce(r.Context(), p, http.MethodPost, r.URL.Path, key, rawBody, receiptDomainOwned, func(tx *sql.Tx) (mutationReply, error) {
 		ctx := r.Context()
@@ -1245,9 +1145,6 @@ func (s *Server) publishTerminalBox(w http.ResponseWriter, r *http.Request) {
 		if insertErr != nil {
 			return mutationReply{}, insertErr
 		}
-		if quotaErr := s.checkQuotasTx(ctx, tx, p.accountID, budget); quotaErr != nil {
-			return mutationReply{}, quotaErr
-		}
 		resp, respErr := terminalBoxResponseFromRow(pub)
 		if respErr != nil {
 			return mutationReply{}, respErr
@@ -1256,7 +1153,10 @@ func (s *Server) publishTerminalBox(w http.ResponseWriter, r *http.Request) {
 		if encErr != nil {
 			return mutationReply{}, encErr
 		}
-		return mutationReply{status: http.StatusCreated, body: body}, nil
+		// writeOnce owns admission: a newDomainWrite must fit
+		// both logical budgets (no receipt row is stored; this
+		// domain row is the binding).
+		return mutationReply{status: http.StatusCreated, body: body, newDomainWrite: true}, nil
 	})
 	s.writeMutationReply(w, r, reply, writeErr)
 }
@@ -1278,7 +1178,10 @@ func (s *Server) publishTerminalDressUp(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	key := r.Header.Get("Idempotency-Key")
-	budget := storageBudget(s.cfg.StorageBudgetBytes)
+	if key != publicationID {
+		s.writeError(w, r, invalidRequest("Idempotency-Key must equal publication_id"))
+		return
+	}
 	requestHash := sha256.Sum256(rawBody)
 	reply, writeErr := s.writeOnce(r.Context(), p, http.MethodPost, r.URL.Path, key, rawBody, receiptDomainOwned, func(tx *sql.Tx) (mutationReply, error) {
 		ctx := r.Context()
@@ -1314,9 +1217,6 @@ func (s *Server) publishTerminalDressUp(w http.ResponseWriter, r *http.Request) 
 		if insertErr != nil {
 			return mutationReply{}, insertErr
 		}
-		if quotaErr := s.checkQuotasTx(ctx, tx, p.accountID, budget); quotaErr != nil {
-			return mutationReply{}, quotaErr
-		}
 		resp, respErr := terminalDressUpResponseFromRow(pub)
 		if respErr != nil {
 			return mutationReply{}, respErr
@@ -1325,7 +1225,10 @@ func (s *Server) publishTerminalDressUp(w http.ResponseWriter, r *http.Request) 
 		if encErr != nil {
 			return mutationReply{}, encErr
 		}
-		return mutationReply{status: http.StatusCreated, body: body}, nil
+		// writeOnce owns admission: a newDomainWrite must fit
+		// both logical budgets (no receipt row is stored; this
+		// domain row is the binding).
+		return mutationReply{status: http.StatusCreated, body: body, newDomainWrite: true}, nil
 	})
 	s.writeMutationReply(w, r, reply, writeErr)
 }
@@ -1347,7 +1250,10 @@ func (s *Server) publishTerminalVideo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	key := r.Header.Get("Idempotency-Key")
-	budget := storageBudget(s.cfg.StorageBudgetBytes)
+	if key != publicationID {
+		s.writeError(w, r, invalidRequest("Idempotency-Key must equal publication_id"))
+		return
+	}
 	requestHash := sha256.Sum256(rawBody)
 	reply, writeErr := s.writeOnce(r.Context(), p, http.MethodPost, r.URL.Path, key, rawBody, receiptDomainOwned, func(tx *sql.Tx) (mutationReply, error) {
 		ctx := r.Context()
@@ -1401,9 +1307,6 @@ func (s *Server) publishTerminalVideo(w http.ResponseWriter, r *http.Request) {
 		if insertErr != nil {
 			return mutationReply{}, insertErr
 		}
-		if quotaErr := s.checkQuotasTx(ctx, tx, p.accountID, budget); quotaErr != nil {
-			return mutationReply{}, quotaErr
-		}
 		resp, respErr := terminalVideoResponseFromRow(pub)
 		if respErr != nil {
 			return mutationReply{}, respErr
@@ -1412,7 +1315,10 @@ func (s *Server) publishTerminalVideo(w http.ResponseWriter, r *http.Request) {
 		if encErr != nil {
 			return mutationReply{}, encErr
 		}
-		return mutationReply{status: http.StatusCreated, body: body}, nil
+		// writeOnce owns admission: a newDomainWrite must fit
+		// both logical budgets (no receipt row is stored; this
+		// domain row is the binding).
+		return mutationReply{status: http.StatusCreated, body: body, newDomainWrite: true}, nil
 	})
 	s.writeMutationReply(w, r, reply, writeErr)
 }
@@ -2079,7 +1985,14 @@ func (s *Server) deleteTerminalPublication(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	key := r.Header.Get("Idempotency-Key")
-	reply, writeErr := s.writeOnce(r.Context(), p, http.MethodDelete, r.URL.Path, key, []byte("{}"), receiptFull, func(tx *sql.Tx) (mutationReply, error) {
+	// Visibility withdrawal is a terminal transition owned by the
+	// publication tombstone itself (resource identity): the body
+	// is constant and re-deletion is inert, so no receipt row is
+	// required and owner deletion stays possible at exhausted
+	// logical and physical-reserve capacity. The retained
+	// tombstone keeps the row (and its existing charge) until
+	// cleanup purges it.
+	reply, writeErr := s.writeOnce(r.Context(), p, http.MethodDelete, r.URL.Path, key, []byte("{}"), receiptResourceIdentity, func(tx *sql.Tx) (mutationReply, error) {
 		ctx := r.Context()
 		row := tx.QueryRowContext(ctx,
 			"SELECT "+terminalPublicationColumns+" FROM terminal_publications WHERE "+column+" = ? AND kind = ?",
@@ -2166,7 +2079,6 @@ func (s *Server) recordTerminalMark(w http.ResponseWriter, r *http.Request, kind
 		return
 	}
 	key := r.Header.Get("Idempotency-Key")
-	budget := storageBudget(s.cfg.StorageBudgetBytes)
 	reply, writeErr := s.writeOnce(r.Context(), p, http.MethodPost, r.URL.Path, key, rawBody, receiptFull, func(tx *sql.Tx) (mutationReply, error) {
 		ctx := r.Context()
 		row := tx.QueryRowContext(ctx,
@@ -2249,10 +2161,13 @@ func (s *Server) recordTerminalMark(w http.ResponseWriter, r *http.Request, kind
 		} else {
 			pub.saves++
 		}
-		if quotaErr := s.checkQuotasTx(ctx, tx, p.accountID, budget); quotaErr != nil {
-			return mutationReply{}, quotaErr
+		encoded, markErr := mark()
+		if markErr != nil {
+			return mutationReply{}, markErr
 		}
-		return mark()
+		// writeOnce's receipt pass admits the final view
+		// growth plus this receipt in one aggregate scan.
+		return encoded, nil
 	})
 	s.writeMutationReply(w, r, reply, writeErr)
 }
@@ -2265,18 +2180,15 @@ func (s *Server) runTerminalCleanup(ctx context.Context) {
 	now := s.now().Unix()
 	cutoff := now - int64(receiptRetention/time.Second)
 	purgeable := `(deleted_at IS NOT NULL AND deleted_at < ?) OR expires_at < ?`
-	stmts := []string{
-		`DELETE FROM terminal_video_species WHERE publication_id IN
-			(SELECT id FROM terminal_publications WHERE ` + purgeable + ` LIMIT 100)`,
-		`DELETE FROM terminal_views WHERE publication_id IN
-			(SELECT id FROM terminal_publications WHERE ` + purgeable + ` LIMIT 100)`,
+	// One bounded parent deletion: the foreign keys cascade to
+	// terminal_video_species and terminal_views in the same
+	// statement, so children can never be deleted ahead of a
+	// retained parent.
+	if _, err := s.db.ExecContext(ctx,
 		`DELETE FROM terminal_publications WHERE id IN
-			(SELECT id FROM terminal_publications WHERE ` + purgeable + ` LIMIT 100)`,
-	}
-	for _, stmt := range stmts {
-		if _, err := s.db.ExecContext(ctx, stmt, cutoff, cutoff); err != nil {
-			s.log.Debug("terminal cleanup batch failed", slog.String("error", err.Error()))
-		}
+			(SELECT id FROM terminal_publications WHERE `+purgeable+` LIMIT 100)`,
+		cutoff, cutoff); err != nil {
+		s.log.Debug("terminal cleanup batch failed", slog.String("error", err.Error()))
 	}
 	week, ok := terminalWeekFor(s.now())
 	if !ok {

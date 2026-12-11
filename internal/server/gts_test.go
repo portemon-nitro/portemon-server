@@ -85,12 +85,29 @@ func gtsWanted(species int, gender string, minLevel, maxLevel int) map[string]an
 
 func gtsCommon(h *svcHandle, playthroughID, operationID, tradeSeq, label string) map[string]any {
 	return map[string]any{
-		"operation_id":      operationID,
-		"creation_epoch":    h.epoch,
-		"playthrough_id":    playthroughID,
-		"trade_seq":         tradeSeq,
-		"local_save_sha256": sha256Hex([]byte("gts-local-" + label)),
+		"operation_id":       operationID,
+		"creation_epoch":     h.epoch,
+		"playthrough_id":     playthroughID,
+		"trade_seq":          tradeSeq,
+		"attempt_generation": "0",
+		"local_save_sha256":  sha256Hex([]byte("gts-local-" + label)),
 	}
+}
+
+// gtsWithAttemptGeneration rewrites the attempt_generation of
+// an already-encoded body, preserving every other byte-level
+// field, for journaling a fresh attempt after a cancel bumped
+// the playthrough generation.
+func gtsWithAttemptGeneration(t *testing.T, body []byte, generation string) []byte {
+	t.Helper()
+	var decoded map[string]any
+	decodeInto(t, body, &decoded)
+	decoded["attempt_generation"] = generation
+	encoded, err := json.Marshal(decoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return encoded
 }
 
 func gtsDepositBody(t *testing.T, h *svcHandle, playthroughID, listingID, operationID, tradeSeq, trainer string, mon gtsTestMon, wanted map[string]any) []byte {
@@ -150,9 +167,14 @@ func gtsBigMon(attempt int) map[string]any {
 
 func gtsExchangeBody(t *testing.T, h *svcHandle, playthroughID, operationID, tradeSeq string, mon, offered gtsTestMon) []byte {
 	t.Helper()
+	return gtsExchangeBodyWithDigest(t, h, playthroughID, operationID, tradeSeq, mon, gtsMonSHA(offered))
+}
+
+func gtsExchangeBodyWithDigest(t *testing.T, h *svcHandle, playthroughID, operationID, tradeSeq string, mon gtsTestMon, offeredSHA string) []byte {
+	t.Helper()
 	body := gtsCommon(h, playthroughID, operationID, tradeSeq, "exchange-"+operationID)
 	body["mon"] = mon.wire()
-	body["offered_sha256"] = gtsMonSHA(offered)
+	body["offered_sha256"] = offeredSHA
 	encoded, err := json.Marshal(body)
 	if err != nil {
 		t.Fatal(err)
@@ -271,6 +293,17 @@ func gtsHeadSeq(t *testing.T, h *svcHandle, accountID, playthroughID string) int
 	return seq.Int64
 }
 
+// gtsPreflightPlaythrough registers (idempotently) and reads
+// the playthrough identity through the public endpoint a
+// client uses before escrow: it returns the coherent trade
+// head, attempt generation, and recovery epoch.
+func gtsPreflightPlaythrough(t *testing.T, h *svcHandle, token, playthroughID string) map[string]any {
+	t.Helper()
+	status, _, data := onlineDo(t, h, http.MethodPost, "/v1/playthroughs/"+playthroughID+"/online-state", []byte(`{}`), mutationHeaders(token, h.epoch, randomKey(t)))
+	expectStatus(t, "preflight playthrough", status, http.StatusOK, data)
+	return giftDecodeObject(t, data)
+}
+
 func gtsOnlineState(t *testing.T, h *svcHandle, token, playthroughID string) map[string]any {
 	t.Helper()
 	status, _, data := onlineDo(t, h, http.MethodGet, "/v1/playthroughs/"+playthroughID+"/online-state", nil, readHeaders(token))
@@ -373,6 +406,10 @@ func gtsGetOperation(t *testing.T, h *svcHandle, token, operationID string) (int
 
 func gtsMustDeposit(t *testing.T, h *svcHandle, token, playthroughID, listingID, operationID, tradeSeq, trainer string, mon gtsTestMon, wanted map[string]any) []byte {
 	t.Helper()
+	// Identity admission precedes escrow: the public preflight
+	// is idempotent, so fixtures deposit only against an
+	// admitted playthrough.
+	gtsPreflightPlaythrough(t, h, token, playthroughID)
 	body := gtsDepositBody(t, h, playthroughID, listingID, operationID, tradeSeq, trainer, mon, wanted)
 	status, data := gtsDoOp(t, h, token, "/v1/gts/listings", body, operationID)
 	expectStatus(t, "deposit listing", status, http.StatusCreated, data)
@@ -459,6 +496,7 @@ func TestGTSOfflineDepositSearchExchangeAndClaim(t *testing.T) {
 		t.Errorf("egg deposit = %d, want 400 (body: %s)", st, d)
 	}
 
+	gtsPreflightPlaythrough(t, h, seller.DeviceToken, sellerPT)
 	depositBody := gtsDepositBody(t, h, sellerPT, listingID, depositOp, "0", "SellerTrainer", offered, wanted)
 	status, data = gtsDoOp(t, h, seller.DeviceToken, "/v1/gts/listings", depositBody, depositOp)
 	expectStatus(t, "deposit without any cloud save", status, http.StatusCreated, data)
@@ -582,10 +620,30 @@ func TestGTSOfflineDepositSearchExchangeAndClaim(t *testing.T) {
 	}
 
 	// The buyer fulfils from an unsynced playthrough; the exact
-	// offered digest binds the exchange to this listing.
+	// offered digest binds the exchange to this listing. The
+	// buyer learns the digest exclusively from the public
+	// listing projections above (search and detail), never from
+	// the seller's fixture bytes.
+	gtsPreflightPlaythrough(t, h, buyer.DeviceToken, buyerPT)
 	buyerMon := gtsTestMon{label: "buyer-mon", species: 133, level: 20, gender: "female"}
 	exchangeOp := uuidpkg.New().String()
-	exchangeBody := gtsExchangeBody(t, h, buyerPT, exchangeOp, "0", buyerMon, offered)
+	offeredSHA := gtsShallowStr(foundListing, "offered_sha256")
+	if offeredSHA == "" {
+		t.Fatalf("public search listing carries no offered_sha256 commitment: %v", foundListing)
+	}
+	if detailSHA := gtsShallowStr(pubListing, "offered_sha256"); detailSHA != offeredSHA {
+		t.Fatalf("public detail offered_sha256 = %q, want the search commitment %q", detailSHA, offeredSHA)
+	}
+	exchangeBody := gtsExchangeBodyWithDigest(t, h, buyerPT, exchangeOp, "0", buyerMon, offeredSHA)
+	// A deliberately wrong commitment is refused and moves no head.
+	wrongBody := gtsExchangeBodyWithDigest(t, h, buyerPT, exchangeOp, "0", buyerMon,
+		"0000000000000000000000000000000000000000000000000000000000000000")
+	if st, d := gtsDoOp(t, h, buyer.DeviceToken, "/v1/gts/listings/"+listingID+"/exchange", wrongBody, exchangeOp); st != http.StatusConflict || errorBodyOf(t, d).Code != "gts_listing_changed" {
+		t.Fatalf("exchange with wrong offered digest = %d (%s), want 409 gts_listing_changed", st, d)
+	}
+	if head := gtsHeadSeq(t, h, buyer.AccountID, buyerPT); head != 0 {
+		t.Fatalf("buyer head after wrong-digest exchange = %d, want 0", head)
+	}
 	status, data = gtsDoOp(t, h, buyer.DeviceToken, "/v1/gts/listings/"+listingID+"/exchange", exchangeBody, exchangeOp)
 	expectStatus(t, "exchange from unsynced buyer playthrough", status, http.StatusCreated, data)
 	exchangeOutcome := gtsOutcomeOf(t, data)
@@ -702,6 +760,8 @@ func TestGTSAtomicMatchWithdrawAndReplay(t *testing.T) {
 	twoOp := uuidpkg.New().String()
 	oneMon := gtsTestMon{label: "race-one", species: 133, level: 9, gender: "male"}
 	twoMon := gtsTestMon{label: "race-two", species: 133, level: 30, gender: "female"}
+	gtsPreflightPlaythrough(t, h, buyerOne.DeviceToken, buyerOnePT)
+	gtsPreflightPlaythrough(t, h, buyerTwo.DeviceToken, buyerTwoPT)
 	oneBody := gtsExchangeBody(t, h, buyerOnePT, oneOp, "0", oneMon, offered)
 	twoBody := gtsExchangeBody(t, h, buyerTwoPT, twoOp, "0", twoMon, offered)
 	pair := runRace(
@@ -786,6 +846,7 @@ func TestGTSAtomicMatchWithdrawAndReplay(t *testing.T) {
 		{label: "level-too-high", species: 133, level: 55, gender: "male"},
 	}
 	mismatchPT := uuidpkg.New().String()
+	gtsPreflightPlaythrough(t, h, buyerOne.DeviceToken, mismatchPT)
 	for _, bad := range mismatches {
 		op := uuidpkg.New().String()
 		body := gtsExchangeBody(t, h, mismatchPT, op, "0", bad, mismatchMon)
@@ -804,6 +865,7 @@ func TestGTSAtomicMatchWithdrawAndReplay(t *testing.T) {
 	// Self-match is refused even through another playthrough of
 	// the same account.
 	selfPT := uuidpkg.New().String()
+	gtsPreflightPlaythrough(t, h, seller.DeviceToken, selfPT)
 	selfOp := uuidpkg.New().String()
 	goodMon := gtsTestMon{label: "self-mon", species: 133, level: 15, gender: "male"}
 	selfBody := gtsExchangeBody(t, h, selfPT, selfOp, "0", goodMon, mismatchMon)
@@ -823,6 +885,7 @@ func TestGTSAtomicMatchWithdrawAndReplay(t *testing.T) {
 	withdrawOp := uuidpkg.New().String()
 	withdrawBody := gtsSimpleBody(t, h, sellerPT3, withdrawOp, "1")
 	raceBuyerPT := uuidpkg.New().String()
+	gtsPreflightPlaythrough(t, h, buyerTwo.DeviceToken, raceBuyerPT)
 	raceExchangeOp := uuidpkg.New().String()
 	raceBody := gtsExchangeBody(t, h, raceBuyerPT, raceExchangeOp, "0",
 		gtsTestMon{label: "withdraw-race-mon", species: 133, level: 15, gender: "female"}, offered3)
@@ -913,6 +976,7 @@ func TestGTSHistorySavesAndDirectTradeInterleave(t *testing.T) {
 	wanted := gtsWanted(133, "any", 5, 50)
 	listingID := uuidpkg.New().String()
 	depositOp := uuidpkg.New().String()
+	gtsPreflightPlaythrough(t, h, sellerAcct.DeviceToken, sellerPT)
 	depositBody := gtsDepositBody(t, h, sellerPT, listingID, depositOp, "0", "HistSeller", offered, wanted)
 	status, data := gtsDoOp(t, h, sellerAcct.DeviceToken, "/v1/gts/listings", depositBody, depositOp)
 	expectStatus(t, "deposit", status, http.StatusCreated, data)
@@ -1003,6 +1067,7 @@ func TestGTSHistorySavesAndDirectTradeInterleave(t *testing.T) {
 	// the synchronous exchange produced.
 	buyerMon := gtsTestMon{label: "hist-buyer-mon", species: 133, level: 20, gender: "female"}
 	exchangeOp := uuidpkg.New().String()
+	gtsPreflightPlaythrough(t, h, buyerAcct.DeviceToken, buyerPT)
 	exchangeBody := gtsExchangeBody(t, h, buyerPT, exchangeOp, "0", buyerMon, offered)
 	status, data = gtsDoOp(t, h, buyerAcct.DeviceToken, "/v1/gts/listings/"+listingID+"/exchange", exchangeBody, exchangeOp)
 	expectStatus(t, "buyer exchange after synchronous interleave", status, http.StatusCreated, data)

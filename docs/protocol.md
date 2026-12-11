@@ -147,7 +147,14 @@ are limited to ten per minute per account and per IP.
 
 Playthrough IDs are client-supplied account-owned UUIDs. A playthrough
 identity can exist without cloud payload bytes. Writes require a UUID
-`Idempotency-Key` header.
+`Idempotency-Key` header. `POST /v1/playthroughs/{id}/online-state`
+with `{}` admits the identity if absent (under the per-account
+identity cap and the physical reserve) and returns the same
+online-state shape as the GET; registration is contracted by
+playthrough identity, not by request key or bytes, and stores no
+receipt, so a retry after a lost response simply re-reads the
+current state. It refuses a deleted save and an old-epoch
+indeterminate listing exactly as new ownership mutations do.
 
 `PUT /v1/saves/{id}` accepts exactly
 `{base_revision,trade_seq,game_id,save_schema,payload_codec,payload_base64,sha256,metadata}`
@@ -168,7 +175,8 @@ updates require the exact current revision and the current
 | `GET /v1/saves/{id}` | Bearer | 200 saved envelope plus `{revision,updated_at,device_id,online_state}` |
 | `GET /v1/saves/{id}/versions` | Bearer | 200 `{versions:[…]}`, newest first, at most five |
 | `DELETE /v1/saves/{id}` `{base_revision,trade_seq}` | Bearer + epoch + key | 200 `{save_id,revision,deleted:true}` |
-| `GET /v1/playthroughs/{id}/online-state` | Bearer | 200 `{playthrough_id,trade_seq,active_trade_id,recovery_epoch}` |
+| `GET /v1/playthroughs/{id}/online-state` | Bearer | 200 `{playthrough_id,trade_seq,active_trade_id,attempt_generation,recovery_epoch}` |
+| `POST /v1/playthroughs/{id}/online-state` | Bearer + epoch | 200 same state shape (admits the identity if absent; see Asynchronous exchanges) |
 
 List paging uses `after` (exclusive lexical save-ID cursor) and
 `limit` (1–100, default 100). `next_after` is the last returned ID when
@@ -592,7 +600,11 @@ through the active revision's ordered gift ids. `/v1/info` lists
   claim returns `201`; replaying the same gift for the same
   playthrough under a fresh key returns the exact stored receipt
   with `200`, even after the week ends and in another language (the
-  variant frozen at first claim wins). A new claim that is not the
+  variant frozen at first claim wins). The entitlement
+  (account, playthrough, gift) is the idempotency contract: a
+  claim key creates no key/body binding and never conflicts, at
+  any capacity level, so lost-response recovery reads the
+  entitlement `GET` below rather than replaying the claim. A new claim that is not the
   current offer — wrong gift, stale week, or stale revision — is
   `409 gift_not_active` and creates nothing. Claiming works for a
   playthrough with no cloud save bytes and never changes the trade
@@ -626,17 +638,43 @@ the synchronous `active_trade_id`.
 
 Every mutation carries `operation_id` (also the `Idempotency-Key`
 header), `creation_epoch`, `playthrough_id`, the expected head as
-`trade_seq` (canonical decimal string), and `local_save_sha256`.
-The first committed decision returns `201`; resending the exact
-original bytes under the same operation returns the stored
-decision with `200` and no second effect, from any current paired
-device of the same account. The same operation id with different
-bytes is `409 idempotency_conflict`; another account's operation
-is `404`. The outcome object carries `operation_id`, `listing_id`,
+`trade_seq` (canonical decimal string), the playthrough's current
+`attempt_generation` (canonical decimal string, read with the
+head from `/transfers` or online-state before escrow), and
+`local_save_sha256`. Before journaling or escrowing anything,
+the client admits the playthrough identity with
+`POST /v1/playthroughs/{id}/online-state` and reads `trade_seq`
+and `attempt_generation` from that coherent response; an
+ownership mutation or cancel for a playthrough with no admitted
+identity is `404` -- a definitive pre-mutation refusal, never an
+implicit generation-zero creation inside the mutation -- so the
+recovery identity whose generation fences an attempt always
+exists before the client removes its record. The first
+committed decision returns `201`; resending the exact original
+bytes under the same operation returns the stored decision with
+`200` and no second effect, from any current paired device of
+the same account. Against a retained operation row, the same
+operation id with different bytes is `409 idempotency_conflict`;
+another account's operation is `404`. An aborted attempt writes
+no operation row, so its id carries no retained binding: the
+client allocates a fresh operation UUID for every fresh
+attempt -- after an abort, and whenever it refreshes the head or
+generation -- and never reuses an operation id or edits a
+journaled request in place. A journal's identity is its
+`(creation_epoch, playthrough_id, operation_id,
+attempt_generation, request_sha256)`; the client verifies a
+returned abort against all of them before restoring escrow.
+Reusing an aborted id is unsupported client behavior the server
+cannot detect (there is no abort row to detect it with): a
+fresh valid request under a reused id is treated as a new
+operation at the current generation, and a retained committed
+row then takes precedence over any delayed older-generation
+original under that id (`409 idempotency_conflict`), so the
+older bytes can still never commit. The outcome object carries `operation_id`, `listing_id`,
 `kind` (`gts_deposit`, `gts_exchange`, `gts_withdraw`,
 `gts_claim`), `state` (`committed`), `playthrough_id`,
 `service_id`, `creation_epoch`, `expected_trade_seq`,
-`resulting_trade_seq`, `local_save_sha256`, `request_sha256`,
+`resulting_trade_seq`, `attempt_generation`, `local_save_sha256`, `request_sha256`,
 `decision_sha256`, and the `outgoing`/`incoming` records (or
 `null`). A record is `{mon_schema, mon_base64, sha256, preview}`
 under the existing `gen4-mon-v1` schema: decoded bytes are
@@ -653,6 +691,11 @@ and no legality of the record is promised.
   avatar_id, language, country, region}`, `mon`, and `wanted
   {species, gender, min_level, max_level}` (species 1-493, gender
   `any|male|female|genderless`, inclusive levels 1-100). The
+  profile is the shared public trainer profile (trainer name
+  1-32 scalars with no control or bidirectional-control code
+  points; a region requires a country; `report_ref` is
+  server-derived, never client-supplied) — the same validation
+  Terminal and Tower apply. The
   deposit advances the depositor's head by one and stores the
   record as the listing's exclusive escrow; a second outstanding
   listing is `409 gts_deposit_exists`.
@@ -667,7 +710,9 @@ and no legality of the record is promised.
   `report_ref` (never the account id or the record's OT).
   `GET /v1/gts/listings/{id}` returns one such public preview, or
   `404` once the listing is fulfilled, withdrawn, claimed,
-  banned, stale-epoch, or unknown.
+  banned, stale-epoch, or unknown. Both public shapes carry
+  `offered_sha256`, the offered record's digest commitment the
+  buyer must present to exchange; record bytes never appear.
 - `POST /v1/gts/listings/{id}/exchange` fulfils an open listing.
   The body adds `mon` and `offered_sha256` (the exact offered
   digest). The buyer's record must satisfy the wanted species,
@@ -691,13 +736,54 @@ and no legality of the record is promised.
 - `GET /v1/gts/operations/{id}` returns the caller's own stored
   outcome (404 for another account or an unknown id).
 - `POST /v1/gts/operations/{id}/cancel` with `{creation_epoch,
-  playthrough_id, request_sha256}` and `Idempotency-Key` equal
-  to the id is the durable fence: in the current epoch it
-  records an `aborted` outcome for that exact original request
-  (no head change), so a late original request can never commit
-  afterwards; against an existing operation with a matching hash
-  it returns that exact decision instead. A stale-epoch fence
-  for a missing operation is `409 gts_unknown`, never an abort.
+  playthrough_id, request_sha256, original_request_base64}` and
+  `Idempotency-Key` equal to the id is the durable fence. The
+  original request's exact journaled bytes travel in
+  `original_request_base64` (canonical base64, at most the
+  96 KiB operation body limit). The cancel envelope's own body
+  bound derives from that limit -- the base64 length of a
+  maximal original plus a small allowance for the envelope
+  members -- so every original the ownership endpoints admit
+  can be carried, while the inner original keeps the 96 KiB
+  limit unchanged. The server recomputes their
+  digest against `request_sha256` and extracts the operation,
+  playthrough, epoch, trade sequence, and attempt generation
+  from those verified bytes, so no fenced field is ever merely
+  asserted by the caller. In the current epoch the cancel
+  advances the playthrough's monotonic attempt generation by
+  one (an in-place update of the existing playthrough row) and
+  returns the deterministic `aborted` decision for that exact
+  original request. The fence is generation-wide, not
+  per-operation: it aborts every attempt journaled at the
+  older generation, from any paired device of the account, and
+  every such attempt -- including the late original itself,
+  whenever it arrives -- replays its own identical abort
+  decision and can never commit, at any trade head and at any
+  capacity. A cancel for a playthrough with no admitted
+  identity (no preflight ever succeeded) is `404` and fences
+  nothing. No operation
+  row is written for a fence, so fencing is never refused by
+  the operation cap or the logical budgets (the counter bump
+  is admitted under the emergency physical reserve), and
+  arbitrarily many attempts may be fenced at an unchanged head.
+  Against an existing operation with a matching hash the cancel
+  returns that exact stored decision instead. A stale-epoch
+  fence for a missing operation is `409 gts_unknown`, never an
+  abort, and an attempt generation ahead of the server's is
+  `409 gts_attempt_unknown`. Re-cancelling re-derives the
+  identical abort decision without another bump. A generation
+  fence creates no operation row, so `GET /v1/gts/operations/{id}`
+  stays `404` for a fenced attempt: the cancel response (or the
+  late original's abort response) is the known-abort evidence,
+  never the 404. Decisions stored before the generation fence
+  existed carry no `attempt_generation` member and remain
+  readable verbatim through the outcome and history reads. The
+  generation-bearing request shape is the first supported
+  write format: no deployed client has ever journaled a
+  pre-generation request, so exact retries of such requests
+  and their cancels are unsupported rather than adapted to.
+  A missing generation is never defaulted to zero for a new
+  ownership mutation.
 - `POST /v1/gts/operations/{id}/applied` with
   `{decision_sha256, trade_seq, resulting_local_save_sha256}`
   records local application of a committed outcome. The first
@@ -706,12 +792,18 @@ and no legality of the record is promised.
 - `GET /v1/playthroughs/{id}/gts` returns the owner's outstanding
   listing (with its full records) or a null listing.
   `GET /v1/playthroughs/{id}/transfers?after=<seq>&limit=50`
-  returns `{entries, current_trade_seq, active_trade_id,
-  gts_state, next_after}`; each entry is `{kind,
+  returns `{entries, current_trade_seq, attempt_generation,
+  active_trade_id, gts_state, next_after}`; each entry is `{kind,
   resulting_trade_seq, decision}` with `kind` one of
   `direct_trade`, `gts_deposit`, `gts_exchange`, `gts_withdraw`,
   `gts_claim`, the synchronous decision embedded exactly as the
-  legacy trade summary. The legacy
+  legacy trade summary. A GTS entry's decision is the stored
+  canonical outcome encoding verbatim — byte-identical to the
+  operation endpoint's response in its outcome fields — and its
+  `decision_sha256` is the lowercase hex SHA-256 of that same
+  canonical encoding with the `decision_sha256` member empty
+  (no trailing whitespace), verifiable by blanking the member
+  and hashing the bytes. The legacy
   `GET /v1/playthroughs/{id}/trades` keeps its original shape
   while a playthrough has no committed asynchronous operations,
   and otherwise refuses with `409 transfer_protocol_required`.
@@ -740,7 +832,10 @@ the eventual fulfilled record and terminal decision, charged at
 exact stored bytes plus 4096 per listing/operation row against
 the shared account and aggregate budgets. Exchanges charge the
 buyer. Committed terminal claims and withdrawals are never
-refused for a new discretionary charge. A banned publisher's
+refused for a new discretionary charge, and neither is the
+generation fence for a request that never committed (an
+in-place attempt-generation bump under the emergency physical
+reserve; it writes no row). A banned publisher's
 listing is invisible and cannot be matched, while a
 counterparty's already-committed outcome stays readable.
 
@@ -754,7 +849,13 @@ no endpoint here advances a trade sequence. `/v1/info` lists
 `global_terminal` in `features`. Example payloads live under
 `testdata/protocol/terminal/`.
 
-Every publication carries the caller's profile
+Every publication carries the caller's profile, and creates
+under `Idempotency-Key` equal to its `publication_id` (any other
+key is `400`): the immutable publication row -- id, owner, exact
+request hash -- is then the whole replay binding at every
+capacity level, with no separate alias-key semantics. An exact
+retry returns the stored publication; the same publication id
+with different bytes is `409 idempotency_conflict`.
 `{game_id, trainer_name, avatar_id, language, country, region}`
 (`game_id` heartgold/soulsilver; trainer name 1-32 scalars with
 no control or bidirectional-control code points, preserved
@@ -818,6 +919,9 @@ Repeating the exact request — the same idempotency key and
 body, or the same publication id and bytes while the record is
 retained — returns the stored record with no second effect;
 the same id with different bytes is `409 idempotency_conflict`.
+No receipt row is stored for a publication: this guarantee
+lasts exactly while the publication row is retained, and after
+retention purge the same id is simply a new publication.
 Creation charges the publication (4096 plus exact payload and
 profile bytes) against the shared account and aggregate
 budgets and the physical reserve; refusals publish nothing.
@@ -842,7 +946,10 @@ most 256 retained rows in total.
   are `404` everywhere, including a well-formed unused number.
 - `DELETE` on a box, dress-up, or video route is owner-only
   (another account's record is `404`), hides the record
-  immediately, and is idempotent for the owner. Payloads are
+  immediately, and is idempotent for the owner. The tombstone
+  row itself owns the deletion decision (no receipt row is
+  required), so hiding a publication stays possible at
+  exhausted storage capacity. Payloads are
   reclaimed by bounded cleanup after a seven-day tombstone;
   expired records are reclaimed the same way.
 - `POST /v1/terminal/boxes/{id}/view`,
@@ -903,7 +1010,11 @@ totals there too.
   returns the caller's own selection plus aggregated counts of
   non-banned opted-in locations; no account appears by name.
   A publication's profile location is exactly what its
-  uploader submitted. The location row charges 1024 bytes.
+  uploader submitted. The location row charges 1024 bytes plus
+  a pre-funded reserve for its own later clear receipt, so
+  clearing stays possible at exhausted capacity while a
+  delayed retry of an earlier clear still cannot undo a newer
+  location.
 
 ## Wi-Fi Battle Tower rooms
 
@@ -945,7 +1056,11 @@ reconstruction of any earlier service's ranking algorithm.
   current rank (`409 tower_rank_changed` otherwise); practice
   may name any rank and room. Only one challenge is open per
   playthrough (`409 tower_challenge_active`). No cloud save
-  bytes are needed or read.
+  bytes are needed or read. The challenge row itself (owner,
+  playthrough, exact request hash) is the whole replay
+  binding -- no receipt row is stored -- for exactly its
+  retention lifetime; an exact replay returns the stored
+  challenge and changed bytes under the same id conflict.
 - `GET /v1/wifi-tower/challenges/{id}` (Bearer, owner only)
   returns the exact frozen snapshot. Other accounts get
   `404`.
@@ -963,8 +1078,15 @@ reconstruction of any earlier service's ranking algorithm.
   idempotency_conflict`, and any second decision is `409
   tower_challenge_closed`.
 - `POST /v1/wifi-tower/challenges/{id}/abandon` `{}` (Bearer +
-  epoch + key) closes an open challenge with no rank change;
-  an exact retry returns the same closed challenge.
+  epoch + key) closes an open challenge with no rank change.
+  Abandon is contracted by challenge identity: no key or
+  request hash is recorded for it (a challenge closed by
+  maintenance expiry has no closing key at all), and any
+  abandon -- fresh key, re-spaced body, exhausted quota --
+  observes or records the challenge's single terminal
+  transition and returns the same terminal challenge at every
+  capacity level.
+  Abandoning a completed challenge is `409 tower_challenge_closed`.
 
 Each frozen snapshot holds exactly seven ordered entries. A
 `published` entry is `{kind, team_id, profile, team,

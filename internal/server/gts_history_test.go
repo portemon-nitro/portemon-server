@@ -1,10 +1,13 @@
 package server
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json/v2"
 	"net/http"
-	"strings"
+	"strconv"
 	"testing"
 
 	uuidpkg "github.com/portemon-nitro/portemon-server/internal/uuid"
@@ -25,6 +28,17 @@ func seedHistoryPlaythrough(t *testing.T, h *svcHandle, owner accountResponse) s
 func seedGTSOperation(t *testing.T, h *svcHandle, accountID, playthroughID string, seq int64, decision []byte) {
 	t.Helper()
 	zeros := make([]byte, 32)
+	// Canonical decisions carry their real digest; synthetic
+	// corrupt-sequence fixtures keep the zero digest and fail
+	// the sequence proof before any decision is read.
+	var wire gtsOutcomeWire
+	if err := json.Unmarshal(decision, &wire, json.RejectUnknownMembers(true)); err == nil {
+		if _, digestHex, encErr := encodeGTSOutcome(wire); encErr == nil {
+			if decoded, decErr := hex.DecodeString(digestHex); decErr == nil {
+				zeros = decoded
+			}
+		}
+	}
 	if _, err := h.db.ExecContext(context.Background(),
 		`INSERT INTO gts_operations (id, account_id, playthrough_id, creation_epoch, kind, listing_id,
 			request_sha256, state, expected_seq, resulting_seq, decision, decision_sha256, created_at)
@@ -71,43 +85,74 @@ func TestGTSHistoryPageRespectsResponseByteCap(t *testing.T) {
 	owner := mustCreateAccount(t, h, "HistCap", "hist-cap-phone")
 	playthroughID := seedHistoryPlaythrough(t, h, owner)
 
-	bigDecision := func(label string) []byte {
-		body, err := json.Marshal(map[string]any{"label": label, "padding": strings.Repeat("x", 90_000)})
+	// Canonical decisions at the largest encodable shape (two
+	// maximum-size records): each is ~44 KiB, so the 256 KiB
+	// page cap fits five per page.
+	raw := bytes.Repeat([]byte("h"), 16384)
+	mon := &gtsMonWire{
+		MonSchema: tradeRecordSchema,
+		MonBase64: base64.StdEncoding.EncodeToString(raw),
+		SHA256:    sha256Hex(raw),
+		Preview: gtsPreviewWire{
+			Species: 25, Form: 0, Level: 10, Gender: "male",
+			Nickname: "Hist", OTName: "Hist", HeldItem: 0,
+		},
+	}
+	bigDecision := func(seq int64) []byte {
+		expected := strconv.FormatInt(seq-1, 10)
+		resulting := strconv.FormatInt(seq, 10)
+		body, _, err := encodeGTSOutcome(gtsOutcomeWire{
+			OperationID: uuidpkg.New().String(), Kind: "gts_deposit", State: "committed",
+			PlaythroughID: playthroughID, ServiceID: h.serviceID, CreationEpoch: h.epoch,
+			ExpectedTradeSeq: &expected, ResultingTradeSeq: &resulting,
+			Outgoing: mon, Incoming: mon,
+		})
 		if err != nil {
 			t.Fatal(err)
 		}
 		return body
 	}
-	for seq := int64(1); seq <= 3; seq++ {
-		seedGTSOperation(t, h, owner.AccountID, playthroughID, seq, bigDecision("big"))
+	const total = 8
+	for seq := int64(1); seq <= total; seq++ {
+		seedGTSOperation(t, h, owner.AccountID, playthroughID, seq, bigDecision(seq))
 	}
-	setHistoryHead(t, h, owner.AccountID, playthroughID, 3)
+	setHistoryHead(t, h, owner.AccountID, playthroughID, total)
 
 	status, data, page := gtsTransfers(t, h, owner.DeviceToken, playthroughID, "?limit=50")
 	expectStatus(t, "capped first page", status, http.StatusOK, data)
-	if len(page.Entries) != 2 {
-		t.Fatalf("capped page entries = %d, want 2 fitting under the body cap (body %d bytes)", len(page.Entries), len(data))
+	if len(data) > maxOutcomeBodyLimit {
+		t.Fatalf("capped page body = %d bytes, over the %d cap", len(data), maxOutcomeBodyLimit)
 	}
-	if page.Entries[0].ResultingTradeSeq != "1" || page.Entries[1].ResultingTradeSeq != "2" {
-		t.Fatalf("capped page seqs = %q,%q, want 1,2", page.Entries[0].ResultingTradeSeq, page.Entries[1].ResultingTradeSeq)
+	if len(page.Entries) != 5 {
+		t.Fatalf("capped page entries = %d, want 5 fitting under the body cap (body %d bytes)", len(page.Entries), len(data))
 	}
-	if page.NextAfter == nil || *page.NextAfter != "2" {
-		t.Fatalf("capped page next_after = %v, want \"2\"", page.NextAfter)
+	for i, entry := range page.Entries {
+		if entry.ResultingTradeSeq != strconv.Itoa(i+1) {
+			t.Fatalf("capped page entry %d seq = %q, want %d", i, entry.ResultingTradeSeq, i+1)
+		}
+	}
+	if page.NextAfter == nil || *page.NextAfter != "5" {
+		t.Fatalf("capped page next_after = %v, want \"5\"", page.NextAfter)
 	}
 
-	status, data, page = gtsTransfers(t, h, owner.DeviceToken, playthroughID, "?after=2&limit=50")
+	status, data, page = gtsTransfers(t, h, owner.DeviceToken, playthroughID, "?after=5&limit=50")
 	expectStatus(t, "page after cap", status, http.StatusOK, data)
-	if len(page.Entries) != 1 || page.Entries[0].ResultingTradeSeq != "3" {
-		t.Fatalf("after-cap page = %+v, want only seq 3", page.Entries)
+	if len(page.Entries) != 3 {
+		t.Fatalf("after-cap page entries = %d, want the remaining 3 (body %d bytes)", len(page.Entries), len(data))
+	}
+	for i, entry := range page.Entries {
+		if entry.ResultingTradeSeq != strconv.Itoa(i+6) {
+			t.Fatalf("after-cap entry %d seq = %q, want %d", i, entry.ResultingTradeSeq, i+6)
+		}
 	}
 	if page.NextAfter != nil {
 		t.Fatalf("final page next_after = %q, want null", *page.NextAfter)
 	}
 
-	status, data, page = gtsTransfers(t, h, owner.DeviceToken, playthroughID, "?after=3&limit=50")
+	status, data, page = gtsTransfers(t, h, owner.DeviceToken, playthroughID, "?after=8&limit=50")
 	expectStatus(t, "page past head", status, http.StatusOK, data)
-	if len(page.Entries) != 0 || page.CurrentTradeSeq != "3" || page.NextAfter != nil {
-		t.Fatalf("past-head page = %+v seq=%q next=%v, want empty at head 3", page.Entries, page.CurrentTradeSeq, page.NextAfter)
+	if len(page.Entries) != 0 || page.CurrentTradeSeq != "8" || page.NextAfter != nil {
+		t.Fatalf("past-head page = %+v seq=%q next=%v, want empty at head 8", page.Entries, page.CurrentTradeSeq, page.NextAfter)
 	}
 }
 

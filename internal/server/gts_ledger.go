@@ -30,11 +30,19 @@ const (
 	// admission projection at deposit time; committed terminal
 	// transitions themselves are never quota-refused.
 	gtsIncomingReserveBytes          = maxTradeRecordBytes + gtsRowChargeBytes
-	gtsFutureOperationReserveBytes   = (96 << 10) + gtsRowChargeBytes
+	gtsFutureOperationReserveBytes   = gtsOperationBodyLimit + gtsRowChargeBytes
 	gtsDepositProjectionReserveBytes = gtsIncomingReserveBytes + gtsFutureOperationReserveBytes
 	gtsMaxOperationsPerAccount       = 4096
 	gtsMaxOutstandingListingsPerAcct = 1024
 	gtsOperationBodyLimit            = 96 << 10
+	// gtsCancelBodyLimit bounds the cancel envelope: the
+	// base64 of a maximal original request plus a small
+	// allowance for the canonical envelope members (three
+	// UUID/hex fields and their JSON syntax). Derived from
+	// the operation limit so the envelope can always carry
+	// every original the ownership endpoints admit.
+	gtsCancelEnvelopeAllowance = 1024
+	gtsCancelBodyLimit         = 4*((gtsOperationBodyLimit+2)/3) + gtsCancelEnvelopeAllowance
 )
 
 const (
@@ -77,16 +85,6 @@ type gtsMonWire struct {
 	Preview   gtsPreviewWire `json:"preview"`
 }
 
-type gtsProfileWire struct {
-	GameID      string `json:"game_id"`
-	TrainerName string `json:"trainer_name"`
-	AvatarID    string `json:"avatar_id"`
-	Language    string `json:"language"`
-	Country     int    `json:"country"`
-	Region      int    `json:"region"`
-	ReportRef   string `json:"report_ref"`
-}
-
 type gtsWantedWire struct {
 	Species  int    `json:"species"`
 	Gender   string `json:"gender"`
@@ -99,15 +97,19 @@ type gtsWantedWire struct {
 // digest member empty; the acknowledgement endpoint later checks
 // that digest without ever rewriting the decision.
 type gtsOutcomeWire struct {
-	OperationID       string      `json:"operation_id"`
-	ListingID         *string     `json:"listing_id"`
-	Kind              string      `json:"kind"`
-	State             string      `json:"state"`
-	PlaythroughID     string      `json:"playthrough_id"`
-	ServiceID         string      `json:"service_id"`
-	CreationEpoch     string      `json:"creation_epoch"`
-	ExpectedTradeSeq  *string     `json:"expected_trade_seq"`
-	ResultingTradeSeq *string     `json:"resulting_trade_seq"`
+	OperationID       string  `json:"operation_id"`
+	ListingID         *string `json:"listing_id"`
+	Kind              string  `json:"kind"`
+	State             string  `json:"state"`
+	PlaythroughID     string  `json:"playthrough_id"`
+	ServiceID         string  `json:"service_id"`
+	CreationEpoch     string  `json:"creation_epoch"`
+	ExpectedTradeSeq  *string `json:"expected_trade_seq"`
+	ResultingTradeSeq *string `json:"resulting_trade_seq"`
+	// AttemptGeneration is omitted (not null) in decisions
+	// stored before the generation fence existed, so their
+	// canonical re-encoding stays byte-identical.
+	AttemptGeneration *string     `json:"attempt_generation,omitempty"`
 	LocalSaveSHA256   *string     `json:"local_save_sha256"`
 	RequestSHA256     string      `json:"request_sha256"`
 	DecisionSHA256    string      `json:"decision_sha256"`
@@ -150,8 +152,12 @@ type gtsListingRow struct {
 	incomingPreviewJSON sql.NullString
 }
 
-func (l gtsListingRow) profile() gtsProfileWire {
-	return gtsProfileWire{
+// profile projects the stored public trainer profile columns
+// verbatim: rows stored under earlier validation rules remain
+// readable exactly as written (see profile.go for the shared
+// input contract new deposits are validated against).
+func (l gtsListingRow) profile() publicTrainerProfile {
+	return publicTrainerProfile{
 		GameID:      l.gameID,
 		TrainerName: l.trainerName,
 		AvatarID:    l.avatarID,
@@ -239,6 +245,34 @@ const gtsListingColumns = `id, owner_account_id, owner_playthrough_id, creation_
 	trainer_name, avatar_id, language, country, region, report_ref, created_at,
 	fulfilled_at, withdrawn_at, claimed_at, buyer_account_id, buyer_playthrough_id, buyer_operation_id,
 	incoming_blob, incoming_sha256, incoming_preview_json`
+
+// gtsPublicListingColumns is the narrow projection the public
+// listing responses consume: identity, state, preview, offered
+// digest commitment, wanted constraints, and the public
+// profile. The escrowed record blob and owner/settlement
+// metadata never leave the database on a public browse path;
+// the 32-byte digest is the buyer's exchange commitment
+// (offered_sha256), not private seller state.
+const gtsPublicListingColumns = `l.id, l.creation_epoch, l.game_id, l.state,
+	l.offered_preview_json,
+	l.wanted_species, l.wanted_gender, l.wanted_min_level, l.wanted_max_level,
+	l.trainer_name, l.avatar_id, l.language, l.country, l.region, l.report_ref, l.created_at,
+	l.offered_sha256`
+
+func scanGTSListingPublic(row interface{ Scan(dest ...any) error }) (gtsListingRow, error) {
+	var l gtsListingRow
+	err := row.Scan(
+		&l.id, &l.creationEpoch, &l.gameID, &l.state,
+		&l.offeredPreviewJSON,
+		&l.wantedSpecies, &l.wantedGender, &l.wantedMinLevel, &l.wantedMaxLevel,
+		&l.trainerName, &l.avatarID, &l.language, &l.country, &l.region, &l.reportRef, &l.createdAt,
+		&l.offeredSHA)
+	if err != nil {
+		return l, err
+	}
+	l.offeredSHA = append([]byte(nil), l.offeredSHA...)
+	return l, nil
+}
 
 func scanGTSListing(row interface{ Scan(dest ...any) error }) (gtsListingRow, error) {
 	var l gtsListingRow
@@ -546,4 +580,21 @@ func (s *Server) gtsOutstandingCountTx(ctx context.Context, tx *sql.Tx, accountI
 		"SELECT COUNT(*) FROM gts_listings WHERE owner_account_id = ? AND state IN ('open', 'fulfilled')",
 		accountID).Scan(&count)
 	return count, err
+}
+
+// gtsAttemptGenerationTx loads the playthrough's current
+// attempt generation inside a mutation transaction. An absent
+// row reports found=false: no cancel can have fenced it yet.
+func gtsAttemptGenerationTx(ctx context.Context, tx *sql.Tx, accountID, playthroughID string) (int64, bool, error) {
+	var generation int64
+	err := tx.QueryRowContext(ctx,
+		"SELECT gts_attempt_generation FROM playthroughs WHERE account_id = ? AND playthrough_id = ?",
+		accountID, playthroughID).Scan(&generation)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	return generation, true, nil
 }

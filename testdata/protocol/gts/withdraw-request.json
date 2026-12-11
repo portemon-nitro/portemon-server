@@ -3,5 +3,6 @@
   "creation_epoch": "00000000-0000-4000-8000-000000000003",
   "playthrough_id": "00000000-0000-4000-8000-000000000001",
   "trade_seq": "1",
+  "attempt_generation": "0",
   "local_save_sha256": "6865b73c8ee9a483ac1f4ea59f80d7a929625ad747c07db1d88729a2db2b1245"
 }

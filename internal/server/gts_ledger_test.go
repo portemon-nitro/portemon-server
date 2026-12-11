@@ -228,7 +228,7 @@ func FuzzGTSDepositEnvelope(f *testing.F) {
 		if _, err := validateGTSWanted(req.Wanted); err != nil {
 			return
 		}
-		if _, err := validateGTSProfile(req.Profile); err != nil {
+		if _, err := validatePublicTrainerProfileInput(req.Profile); err != nil {
 			return
 		}
 	})

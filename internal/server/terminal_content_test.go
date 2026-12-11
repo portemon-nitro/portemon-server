@@ -167,7 +167,16 @@ func terminalVideoBody(t *testing.T, publicationID, trainer string, country, reg
 
 func terminalPost(t *testing.T, h *svcHandle, token, path string, body []byte) (int, []byte) {
 	t.Helper()
-	status, _, data := onlineDo(t, h, http.MethodPost, path, body, mutationHeaders(token, h.epoch, randomKey(t)))
+	// Publication creation binds the idempotency key to the
+	// publication id; other terminal mutations use a fresh key.
+	key := randomKey(t)
+	var probe struct {
+		PublicationID string `json:"publication_id"`
+	}
+	if json.Unmarshal(body, &probe) == nil && canonicalUUID(probe.PublicationID) {
+		key = probe.PublicationID
+	}
+	status, _, data := onlineDo(t, h, http.MethodPost, path, body, mutationHeaders(token, h.epoch, key))
 	return status, data
 }
 
@@ -354,7 +363,7 @@ func TestTerminalBoxAndDressUpSharing(t *testing.T) {
 	// publishes a thirty-slot box and a Dress-Up composition.
 	boxID := uuidpkg.New().String()
 	boxBody := terminalBoxBody(t, boxID, "SharedTrainer", "AliceBox", 1, 2)
-	boxKey := randomKey(t)
+	boxKey := boxID // publication creation requires key == publication_id
 	status, data := terminalPostKey(t, h, alice.DeviceToken, "/v1/terminal/boxes", boxBody, boxKey)
 	if status == http.StatusNotFound {
 		t.Fatalf("box publication endpoint is missing: POST /v1/terminal/boxes = 404 (%s)", data)
@@ -371,7 +380,7 @@ func TestTerminalBoxAndDressUpSharing(t *testing.T) {
 	status, data = terminalPostKey(t, h, alice.DeviceToken, "/v1/terminal/boxes", boxBody, boxKey)
 	terminalExpectCreated(t, "alice retries box publication", status, data)
 	changedBox := terminalBoxBody(t, boxID, "SharedTrainer", "ChangedBox", 1, 2)
-	status, data = terminalPost(t, h, alice.DeviceToken, "/v1/terminal/boxes", changedBox)
+	status, data = terminalPostKey(t, h, alice.DeviceToken, "/v1/terminal/boxes", changedBox, boxID)
 	expectStatus(t, "same publication id with a different box", status, http.StatusConflict, data)
 
 	bobBoxID := uuidpkg.New().String()

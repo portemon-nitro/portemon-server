@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -26,11 +27,12 @@ import (
 // bytes; it is never re-executed.
 
 type gtsCommonRequest struct {
-	OperationID     *string `json:"operation_id"`
-	CreationEpoch   *string `json:"creation_epoch"`
-	PlaythroughID   *string `json:"playthrough_id"`
-	TradeSeq        *string `json:"trade_seq"`
-	LocalSaveSHA256 *string `json:"local_save_sha256"`
+	OperationID       *string `json:"operation_id"`
+	CreationEpoch     *string `json:"creation_epoch"`
+	PlaythroughID     *string `json:"playthrough_id"`
+	TradeSeq          *string `json:"trade_seq"`
+	AttemptGeneration *string `json:"attempt_generation"`
+	LocalSaveSHA256   *string `json:"local_save_sha256"`
 }
 
 type gtsPreviewRequest struct {
@@ -52,15 +54,6 @@ type gtsMonRequest struct {
 	Preview   *gtsPreviewRequest `json:"preview"`
 }
 
-type gtsProfileRequest struct {
-	GameID      *string `json:"game_id"`
-	TrainerName *string `json:"trainer_name"`
-	AvatarID    *string `json:"avatar_id"`
-	Language    *string `json:"language"`
-	Country     *int    `json:"country"`
-	Region      *int    `json:"region"`
-}
-
 type gtsWantedRequest struct {
 	Species  *int    `json:"species"`
 	Gender   *string `json:"gender"`
@@ -70,11 +63,11 @@ type gtsWantedRequest struct {
 
 type gtsDepositRequest struct {
 	gtsCommonRequest
-	ListingID *string            `json:"listing_id"`
-	GameID    *string            `json:"game_id"`
-	Profile   *gtsProfileRequest `json:"profile"`
-	Mon       *gtsMonRequest     `json:"mon"`
-	Wanted    *gtsWantedRequest  `json:"wanted"`
+	ListingID *string                    `json:"listing_id"`
+	GameID    *string                    `json:"game_id"`
+	Profile   *publicTrainerProfileInput `json:"profile"`
+	Mon       *gtsMonRequest             `json:"mon"`
+	Wanted    *gtsWantedRequest          `json:"wanted"`
 }
 
 type gtsExchangeRequest struct {
@@ -87,6 +80,14 @@ type gtsCancelRequest struct {
 	CreationEpoch *string `json:"creation_epoch"`
 	PlaythroughID *string `json:"playthrough_id"`
 	RequestSHA256 *string `json:"request_sha256"`
+	// OriginalRequestBase64 carries the exact original request
+	// bytes (canonical base64, bounded by the operation body
+	// limit). The server recomputes their digest, verifies it
+	// against RequestSHA256, and extracts the operation,
+	// playthrough, epoch, trade sequence and attempt generation
+	// from those verified bytes -- every fenced field is bound
+	// by the hash, never asserted separately.
+	OriginalRequestBase64 *string `json:"original_request_base64"`
 }
 
 type gtsAppliedRequest struct {
@@ -96,18 +97,19 @@ type gtsAppliedRequest struct {
 }
 
 type validatedGTSOperation struct {
-	operationID     string
-	creationEpoch   string
-	playthroughID   string
-	expectedSeq     int64
-	localSaveSHA256 string
+	operationID       string
+	creationEpoch     string
+	playthroughID     string
+	expectedSeq       int64
+	attemptGeneration int64
+	localSaveSHA256   string
 }
 
 func validateGTSCommon(common gtsCommonRequest) (validatedGTSOperation, error) {
 	var out validatedGTSOperation
 	if common.OperationID == nil || common.CreationEpoch == nil || common.PlaythroughID == nil ||
-		common.TradeSeq == nil || common.LocalSaveSHA256 == nil {
-		return out, invalidRequest("operation_id, creation_epoch, playthrough_id, trade_seq, and local_save_sha256 are required")
+		common.TradeSeq == nil || common.AttemptGeneration == nil || common.LocalSaveSHA256 == nil {
+		return out, invalidRequest("operation_id, creation_epoch, playthrough_id, trade_seq, attempt_generation, and local_save_sha256 are required")
 	}
 	if !canonicalUUID(*common.OperationID) {
 		return out, invalidRequest("operation_id must be a canonical UUID")
@@ -122,15 +124,20 @@ func validateGTSCommon(common gtsCommonRequest) (validatedGTSOperation, error) {
 	if !ok {
 		return out, invalidRequest("trade_seq must be a canonical decimal string")
 	}
+	generation, ok := parseDecimalString(*common.AttemptGeneration)
+	if !ok {
+		return out, invalidRequest("attempt_generation must be a canonical decimal string")
+	}
 	if !validSHA256Hex(*common.LocalSaveSHA256) {
 		return out, invalidRequest("local_save_sha256 must be lowercase hex")
 	}
 	out = validatedGTSOperation{
-		operationID:     *common.OperationID,
-		creationEpoch:   *common.CreationEpoch,
-		playthroughID:   *common.PlaythroughID,
-		expectedSeq:     seq,
-		localSaveSHA256: *common.LocalSaveSHA256,
+		operationID:       *common.OperationID,
+		creationEpoch:     *common.CreationEpoch,
+		playthroughID:     *common.PlaythroughID,
+		expectedSeq:       seq,
+		attemptGeneration: generation,
+		localSaveSHA256:   *common.LocalSaveSHA256,
 	}
 	return out, nil
 }
@@ -234,41 +241,13 @@ func validateGTSWanted(req *gtsWantedRequest) (gtsWantedWire, error) {
 	return out, nil
 }
 
-func validateGTSProfile(req *gtsProfileRequest) (gtsProfileWire, error) {
-	var out gtsProfileWire
-	if req == nil || req.GameID == nil || req.TrainerName == nil || req.AvatarID == nil ||
-		req.Language == nil || req.Country == nil || req.Region == nil {
-		return out, invalidRequest("all profile fields are required")
-	}
-	if !giftGames[*req.GameID] {
-		return out, invalidRequest("profile game_id is not supported")
-	}
-	if !validateDisplayName(*req.TrainerName, 1) {
-		return out, invalidRequest("profile trainer_name is malformed")
-	}
-	if !validOnlineIdentifier(*req.AvatarID) {
-		return out, invalidRequest("profile avatar_id is malformed")
-	}
-	if !giftLanguages[*req.Language] {
-		return out, invalidRequest("profile language is not supported")
-	}
-	if *req.Country < 0 || *req.Country > 255 || *req.Region < 0 || *req.Region > 255 {
-		return out, invalidRequest("profile country and region are out of range")
-	}
-	out = gtsProfileWire{
-		GameID:      *req.GameID,
-		TrainerName: *req.TrainerName,
-		AvatarID:    *req.AvatarID,
-		Language:    *req.Language,
-		Country:     *req.Country,
-		Region:      *req.Region,
-	}
-	return out, nil
-}
-
 // gtsMutationPreamble authenticates and admits one bounded
-// mutation body, returning the exact bytes for digesting.
-func (s *Server) gtsMutationPreamble(w http.ResponseWriter, r *http.Request) (principal, []byte, func(), bool) {
+// mutation body, returning the exact bytes for digesting. The
+// limit is a parameter because the cancel envelope must carry
+// the base64 of a maximal original request (see
+// gtsCancelBodyLimit); every other route passes the plain
+// operation limit.
+func (s *Server) gtsMutationPreamble(w http.ResponseWriter, r *http.Request, limit int64) (principal, []byte, func(), bool) {
 	p, ok := s.requireAuth(w, r)
 	if !ok {
 		return principal{}, nil, nil, false
@@ -287,7 +266,7 @@ func (s *Server) gtsMutationPreamble(w http.ResponseWriter, r *http.Request) (pr
 		return principal{}, nil, nil, false
 	}
 	release := func() { <-s.uploadSem }
-	rawBody, err := readRawBody(w, r, gtsOperationBodyLimit)
+	rawBody, err := readRawBody(w, r, limit)
 	if err != nil {
 		release()
 		s.writeError(w, r, err)
@@ -376,9 +355,10 @@ func gtsExistingOutcome(op gtsOperationRow, found bool, p principal, requestHash
 	return http.StatusOK, op.decision, true, nil
 }
 
-func (s *Server) gtsNewOutcome(operationID, kind, playthroughID string, listingID *string, expected int64, localSaveSHA string, requestHash []byte, outgoing, incoming *gtsMonWire) ([]byte, string, error) {
+func (s *Server) gtsNewOutcome(operationID, kind, playthroughID string, listingID *string, expected, generation int64, localSaveSHA string, requestHash []byte, outgoing, incoming *gtsMonWire) ([]byte, string, error) {
 	resulting := strconv.FormatInt(expected+1, 10)
 	expectedText := strconv.FormatInt(expected, 10)
+	generationText := strconv.FormatInt(generation, 10)
 	outcome := gtsOutcomeWire{
 		OperationID:       operationID,
 		ListingID:         listingID,
@@ -389,6 +369,7 @@ func (s *Server) gtsNewOutcome(operationID, kind, playthroughID string, listingI
 		CreationEpoch:     s.meta.RecoveryEpoch,
 		ExpectedTradeSeq:  &expectedText,
 		ResultingTradeSeq: &resulting,
+		AttemptGeneration: &generationText,
 		LocalSaveSHA256:   &localSaveSHA,
 		RequestSHA256:     hex.EncodeToString(requestHash),
 		Outgoing:          outgoing,
@@ -397,8 +378,66 @@ func (s *Server) gtsNewOutcome(operationID, kind, playthroughID string, listingI
 	return encodeGTSOutcome(outcome)
 }
 
+// gtsAbortDecision renders the deterministic aborted decision
+// for one verified original request. The cancel endpoint and a
+// late-arriving fenced original derive byte-identical decisions
+// because every field encodes values extracted from the exact
+// original bytes (or, for the late original, from the request
+// being refused, whose hash is the same).
+func (s *Server) gtsAbortDecision(common validatedGTSOperation, requestHash []byte) ([]byte, error) {
+	expectedText := strconv.FormatInt(common.expectedSeq, 10)
+	generationText := strconv.FormatInt(common.attemptGeneration, 10)
+	outcome := gtsOutcomeWire{
+		OperationID:       common.operationID,
+		Kind:              gtsKindAbort,
+		State:             gtsStateAborted,
+		PlaythroughID:     common.playthroughID,
+		ServiceID:         s.meta.ServiceID,
+		CreationEpoch:     s.meta.RecoveryEpoch,
+		ExpectedTradeSeq:  &expectedText,
+		AttemptGeneration: &generationText,
+		RequestSHA256:     hex.EncodeToString(requestHash),
+	}
+	decision, _, err := encodeGTSOutcome(outcome)
+	return decision, err
+}
+
+// gtsGenerationGuard resolves the attempt-generation fence for
+// one new operation inside its mutation transaction, after the
+// immutable-outcome lookup and the epoch check. A generation
+// behind the playthrough's current generation was fenced by a
+// later cancel: the attempt replays its deterministic abort
+// decision and can never commit. A generation ahead was never
+// issued by this server for the playthrough and is refused. An
+// equal generation proceeds. An absent playthrough row is
+// refused: identity admission is the pre-escrow preflight
+// (POST /v1/playthroughs/{id}/online-state), never an implicit
+// generation-zero creation inside an ownership mutation, so
+// the identity whose generation fences the attempt is always
+// admitted before the client removes its record.
+func (s *Server) gtsGenerationGuard(ctx context.Context, tx *sql.Tx, accountID string, common validatedGTSOperation, requestHash []byte) (int, []byte, bool, error) {
+	current, found, loadErr := gtsAttemptGenerationTx(ctx, tx, accountID, common.playthroughID)
+	if loadErr != nil {
+		return 0, nil, true, loadErr
+	}
+	if !found {
+		return 0, nil, true, notFoundError()
+	}
+	if common.attemptGeneration < current {
+		decision, err := s.gtsAbortDecision(common, requestHash)
+		if err != nil {
+			return 0, nil, true, err
+		}
+		return http.StatusOK, decision, true, nil
+	}
+	if common.attemptGeneration > current {
+		return 0, nil, true, conflictError("gts_attempt_unknown", "attempt generation does not match the current generation for this playthrough")
+	}
+	return 0, nil, false, nil
+}
+
 func (s *Server) createGTSListing(w http.ResponseWriter, r *http.Request) {
-	p, rawBody, releaseUpload, ok := s.gtsMutationPreamble(w, r)
+	p, rawBody, releaseUpload, ok := s.gtsMutationPreamble(w, r, gtsOperationBodyLimit)
 	if !ok {
 		return
 	}
@@ -421,11 +460,15 @@ func (s *Server) createGTSListing(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, invalidRequest("listing_id must be a canonical UUID"))
 		return
 	}
-	if req.GameID == nil || !giftGames[*req.GameID] {
+	if req.GameID == nil || !supportedGames[*req.GameID] {
 		s.writeError(w, r, invalidRequest("game_id is not supported"))
 		return
 	}
-	profile, err := validateGTSProfile(req.Profile)
+	// The GTS profile is the shared public trainer profile
+	// (profile.go): same wire shape, same validation, same
+	// region-requires-country rule as Terminal and Tower. The
+	// report reference is filled from the moderation row below.
+	profile, err := validatePublicTrainerProfileInput(req.Profile)
 	if err != nil {
 		s.writeError(w, r, err)
 		return
@@ -459,8 +502,8 @@ func (s *Server) createGTSListing(w http.ResponseWriter, r *http.Request) {
 		if common.creationEpoch != s.meta.RecoveryEpoch {
 			return 0, nil, gtsUnknownError()
 		}
-		if err := s.ensurePlaythroughTx(ctx, tx, p.accountID, common.playthroughID); err != nil {
-			return 0, nil, err
+		if status, body, handled, guardErr := s.gtsGenerationGuard(ctx, tx, p.accountID, common, requestHash); handled {
+			return status, body, guardErr
 		}
 		if err := requireSaveNotDeletedTx(ctx, tx, p.accountID, common.playthroughID); err != nil {
 			return 0, nil, err
@@ -538,7 +581,7 @@ func (s *Server) createGTSListing(w http.ResponseWriter, r *http.Request) {
 			return 0, nil, err
 		}
 		decision, digestHex, err := s.gtsNewOutcome(common.operationID, gtsKindDeposit, common.playthroughID, &listingID,
-			common.expectedSeq, common.localSaveSHA256, requestHash, &mon, nil)
+			common.expectedSeq, common.attemptGeneration, common.localSaveSHA256, requestHash, &mon, nil)
 		if err != nil {
 			return 0, nil, err
 		}
@@ -580,7 +623,7 @@ func (s *Server) exchangeGTSListing(w http.ResponseWriter, r *http.Request, list
 		s.writeError(w, r, notFoundError())
 		return
 	}
-	p, rawBody, releaseUpload, ok := s.gtsMutationPreamble(w, r)
+	p, rawBody, releaseUpload, ok := s.gtsMutationPreamble(w, r, gtsOperationBodyLimit)
 	if !ok {
 		return
 	}
@@ -622,6 +665,9 @@ func (s *Server) exchangeGTSListing(w http.ResponseWriter, r *http.Request, list
 		if common.creationEpoch != s.meta.RecoveryEpoch {
 			return 0, nil, gtsUnknownError()
 		}
+		if status, body, handled, guardErr := s.gtsGenerationGuard(ctx, tx, p.accountID, common, requestHash); handled {
+			return status, body, guardErr
+		}
 		listing, err := loadGTSListingTx(ctx, tx, listingID)
 		if errors.Is(err, sql.ErrNoRows) {
 			return 0, nil, notFoundError()
@@ -653,9 +699,6 @@ func (s *Server) exchangeGTSListing(w http.ResponseWriter, r *http.Request, list
 		if !gtsMonSatisfies(listing.wanted(), mon.Preview) {
 			return 0, nil, gtsMismatchError()
 		}
-		if err := s.ensurePlaythroughTx(ctx, tx, p.accountID, common.playthroughID); err != nil {
-			return 0, nil, err
-		}
 		if err := requireSaveNotDeletedTx(ctx, tx, p.accountID, common.playthroughID); err != nil {
 			return 0, nil, err
 		}
@@ -685,7 +728,7 @@ func (s *Server) exchangeGTSListing(w http.ResponseWriter, r *http.Request, list
 		// conditional step: exactly one racer moves the listing
 		// out of open, and the loser's transaction rolls back.
 		decision, digestHex, err := s.gtsNewOutcome(common.operationID, gtsKindExchange, common.playthroughID, &listingID,
-			common.expectedSeq, common.localSaveSHA256, requestHash, &mon, &offeredMon)
+			common.expectedSeq, common.attemptGeneration, common.localSaveSHA256, requestHash, &mon, &offeredMon)
 		if err != nil {
 			return 0, nil, err
 		}
@@ -735,7 +778,7 @@ func (s *Server) gtsTerminalOperation(w http.ResponseWriter, r *http.Request, li
 		s.writeError(w, r, notFoundError())
 		return
 	}
-	p, rawBody, releaseUpload, ok := s.gtsMutationPreamble(w, r)
+	p, rawBody, releaseUpload, ok := s.gtsMutationPreamble(w, r, gtsOperationBodyLimit)
 	if !ok {
 		return
 	}
@@ -766,6 +809,9 @@ func (s *Server) gtsTerminalOperation(w http.ResponseWriter, r *http.Request, li
 		}
 		if common.creationEpoch != s.meta.RecoveryEpoch {
 			return 0, nil, gtsUnknownError()
+		}
+		if status, body, handled, guardErr := s.gtsGenerationGuard(ctx, tx, p.accountID, common, requestHash); handled {
+			return status, body, guardErr
 		}
 		listing, err := loadGTSListingTx(ctx, tx, listingID)
 		if errors.Is(err, sql.ErrNoRows) {
@@ -809,7 +855,7 @@ func (s *Server) gtsTerminalOperation(w http.ResponseWriter, r *http.Request, li
 			incoming = mon
 		}
 		decision, digestHex, err := s.gtsNewOutcome(common.operationID, kind, common.playthroughID, &listingID,
-			common.expectedSeq, common.localSaveSHA256, requestHash, outgoing, incoming)
+			common.expectedSeq, common.attemptGeneration, common.localSaveSHA256, requestHash, outgoing, incoming)
 		if err != nil {
 			return 0, nil, err
 		}
@@ -855,12 +901,30 @@ func (s *Server) gtsTerminalOperation(w http.ResponseWriter, r *http.Request, li
 	})
 }
 
+// parseGTSOriginalCommon extracts the common operation fields
+// from exact original request bytes for cancel verification.
+// Members beyond the common shape (mon payloads, listing ids)
+// are ignored here: the SHA-256 over the exact bytes, verified
+// by the caller, binds them, and the mutation handlers' strict
+// decoders remain the shape authority for execution.
+func parseGTSOriginalCommon(raw []byte) (validatedGTSOperation, error) {
+	var common gtsCommonRequest
+	if err := json.Unmarshal(raw, &common); err != nil {
+		return validatedGTSOperation{}, invalidRequest("original request is malformed")
+	}
+	return validateGTSCommon(common)
+}
+
 func (s *Server) cancelGTSOperation(w http.ResponseWriter, r *http.Request, operationID string) {
 	if !canonicalUUID(operationID) {
 		s.writeError(w, r, notFoundError())
 		return
 	}
-	p, rawBody, releaseUpload, ok := s.gtsMutationPreamble(w, r)
+	// The envelope carries the exact original request in
+	// base64, so its bound derives from the operation limit
+	// (gtsCancelBodyLimit), not the plain operation limit;
+	// the inner original keeps the operation limit unchanged.
+	p, rawBody, releaseUpload, ok := s.gtsMutationPreamble(w, r, gtsCancelBodyLimit)
 	if !ok {
 		return
 	}
@@ -871,16 +935,40 @@ func (s *Server) cancelGTSOperation(w http.ResponseWriter, r *http.Request, oper
 		return
 	}
 	if req.CreationEpoch == nil || req.PlaythroughID == nil || req.RequestSHA256 == nil ||
+		req.OriginalRequestBase64 == nil ||
 		!canonicalUUID(*req.CreationEpoch) || !canonicalUUID(*req.PlaythroughID) || !validSHA256Hex(*req.RequestSHA256) {
-		s.writeError(w, r, invalidRequest("creation_epoch, playthrough_id, and request_sha256 are required"))
+		s.writeError(w, r, invalidRequest("creation_epoch, playthrough_id, request_sha256, and original_request_base64 are required"))
+		return
+	}
+	originalRaw, apiErr := decodeCanonicalBase64(*req.OriginalRequestBase64, gtsOperationBodyLimit)
+	if apiErr != nil {
+		s.writeError(w, r, apiErr)
+		return
+	}
+	if len(originalRaw) == 0 {
+		s.writeError(w, r, invalidRequest("original_request_base64 must not decode to empty bytes"))
+		return
+	}
+	originalSum := sha256.Sum256(originalRaw)
+	if hex.EncodeToString(originalSum[:]) != *req.RequestSHA256 {
+		s.writeError(w, r, invalidRequest("original request does not match request_sha256"))
+		return
+	}
+	original, parseErr := parseGTSOriginalCommon(originalRaw)
+	if parseErr != nil {
+		s.writeError(w, r, parseErr)
+		return
+	}
+	if original.operationID != operationID || original.playthroughID != *req.PlaythroughID ||
+		original.creationEpoch != *req.CreationEpoch {
+		s.writeError(w, r, invalidRequest("original request does not match the cancel request"))
 		return
 	}
 	if r.Header.Get("Idempotency-Key") != operationID {
 		s.writeError(w, r, invalidRequest("Idempotency-Key must equal the operation id"))
 		return
 	}
-	requestHash, _ := hex.DecodeString(*req.RequestSHA256)
-	budget := storageBudget(s.cfg.StorageBudgetBytes)
+	requestHash := originalSum[:]
 	s.runGTSMutation(w, r, p, func(ctx context.Context, tx *sql.Tx) (int, []byte, error) {
 		existing, found, loadErr := loadGTSOperationTx(ctx, tx, operationID)
 		if loadErr != nil {
@@ -898,36 +986,54 @@ func (s *Server) cancelGTSOperation(w http.ResponseWriter, r *http.Request, oper
 		if *req.CreationEpoch != s.meta.RecoveryEpoch {
 			return 0, nil, gtsUnknownError()
 		}
-		if err := s.ensurePlaythroughTx(ctx, tx, p.accountID, *req.PlaythroughID); err != nil {
-			return 0, nil, err
+		// The fence is the playthrough's monotonic attempt
+		// generation, advanced in place on its existing row:
+		// no new operation row, no discretionary charge, and
+		// no bounded pool to exhaust. Arbitrarily many
+		// journaled attempts can be fenced at an unchanged
+		// trade head, each at the cost of one counter
+		// increment, admitted under the emergency physical
+		// reserve like every other recovery transition. The
+		// identity was admitted by the pre-escrow preflight
+		// before the client journaled the attempt, so an
+		// absent row has no generation to advance and the
+		// fence refuses (404): nothing was ever escrowed
+		// against an unadmitted identity.
+		current, genFound, genErr := gtsAttemptGenerationTx(ctx, tx, p.accountID, *req.PlaythroughID)
+		if genErr != nil {
+			return 0, nil, genErr
 		}
-		if err := s.gtsOperationSlotAvailableTx(ctx, tx, p.accountID, 1); err != nil {
-			return 0, nil, err
+		if !genFound {
+			return 0, nil, notFoundError()
 		}
-		outcome := gtsOutcomeWire{
-			OperationID:   operationID,
-			Kind:          gtsKindAbort,
-			State:         gtsStateAborted,
-			PlaythroughID: *req.PlaythroughID,
-			ServiceID:     s.meta.ServiceID,
-			CreationEpoch: s.meta.RecoveryEpoch,
-			RequestSHA256: *req.RequestSHA256,
+		if original.attemptGeneration > current {
+			return 0, nil, conflictError("gts_attempt_unknown", "attempt generation does not match the current generation for this playthrough")
 		}
-		decision, digestHex, err := encodeGTSOutcome(outcome)
+		if original.attemptGeneration == current {
+			if err := s.checkEmergencyReserve(); err != nil {
+				return 0, nil, err
+			}
+			res, execErr := tx.ExecContext(ctx,
+				`UPDATE playthroughs SET gts_attempt_generation = ?
+				 WHERE account_id = ? AND playthrough_id = ? AND gts_attempt_generation = ?`,
+				current+1, p.accountID, *req.PlaythroughID, current)
+			if execErr != nil {
+				return 0, nil, execErr
+			}
+			affected, err := res.RowsAffected()
+			if err != nil {
+				return 0, nil, err
+			}
+			if affected != 1 {
+				return 0, nil, conflictError("gts_attempt_unknown", "attempt generation does not match the current generation for this playthrough")
+			}
+		}
+		// Already behind the current generation: a previous
+		// cancel (possibly this same retry after a lost
+		// response) fenced the attempt; re-derive the identical
+		// abort decision without another bump.
+		decision, err := s.gtsAbortDecision(original, requestHash)
 		if err != nil {
-			return 0, nil, err
-		}
-		digestBytes, _ := hex.DecodeString(digestHex)
-		now := s.now().Unix()
-		if err := insertGTSOperationTx(ctx, tx, gtsOperationRow{
-			id: operationID, accountID: p.accountID, playthroughID: *req.PlaythroughID,
-			creationEpoch: s.meta.RecoveryEpoch, kind: gtsKindAbort,
-			requestSHA: requestHash, state: gtsStateAborted,
-			decision: decision, decisionSHA: digestBytes, createdAt: now,
-		}); err != nil {
-			return 0, nil, err
-		}
-		if err := s.checkQuotasTx(ctx, tx, p.accountID, budget); err != nil {
 			return 0, nil, err
 		}
 		return http.StatusOK, decision, nil
@@ -947,7 +1053,7 @@ func (s *Server) applyGTSOperation(w http.ResponseWriter, r *http.Request, opera
 		s.writeError(w, r, notFoundError())
 		return
 	}
-	p, rawBody, releaseUpload, ok := s.gtsMutationPreamble(w, r)
+	p, rawBody, releaseUpload, ok := s.gtsMutationPreamble(w, r, gtsOperationBodyLimit)
 	if !ok {
 		return
 	}
@@ -1066,14 +1172,15 @@ func (s *Server) readGTSOperation(w http.ResponseWriter, r *http.Request, operat
 // --- public and owner projections ---
 
 type gtsPublicListingWire struct {
-	ListingID     string         `json:"listing_id"`
-	State         string         `json:"state"`
-	CreationEpoch string         `json:"creation_epoch"`
-	GameID        string         `json:"game_id"`
-	Preview       gtsPreviewWire `json:"preview"`
-	Profile       gtsProfileWire `json:"profile"`
-	Wanted        gtsWantedWire  `json:"wanted"`
-	CreatedAt     string         `json:"created_at"`
+	ListingID     string               `json:"listing_id"`
+	State         string               `json:"state"`
+	CreationEpoch string               `json:"creation_epoch"`
+	GameID        string               `json:"game_id"`
+	Preview       gtsPreviewWire       `json:"preview"`
+	OfferedSHA256 string               `json:"offered_sha256"`
+	Profile       publicTrainerProfile `json:"profile"`
+	Wanted        gtsWantedWire        `json:"wanted"`
+	CreatedAt     string               `json:"created_at"`
 }
 
 type gtsOwnerListingWire struct {
@@ -1087,12 +1194,16 @@ func (s *Server) gtsPublicListing(listing gtsListingRow) (gtsPublicListingWire, 
 	if err != nil {
 		return gtsPublicListingWire{}, err
 	}
+	if len(listing.offeredSHA) != 32 {
+		return gtsPublicListingWire{}, fmt.Errorf("exchange listing offered digest is malformed")
+	}
 	return gtsPublicListingWire{
 		ListingID:     listing.id,
 		State:         listing.effectiveState(s.meta.RecoveryEpoch),
 		CreationEpoch: listing.creationEpoch,
 		GameID:        listing.gameID,
 		Preview:       preview,
+		OfferedSHA256: hex.EncodeToString(listing.offeredSHA),
 		Profile:       listing.profile(),
 		Wanted:        listing.wanted(),
 		CreatedAt:     formatUnix(listing.createdAt),
@@ -1130,14 +1241,6 @@ func decodeGTSCursor(cursor string) (string, bool) {
 		return "", false
 	}
 	return string(raw), true
-}
-
-func gtsAliasedColumns(alias string) string {
-	parts := strings.Split(gtsListingColumns, ",")
-	for i := range parts {
-		parts[i] = alias + "." + strings.TrimSpace(parts[i])
-	}
-	return strings.Join(parts, ", ")
 }
 
 func (s *Server) searchGTSListings(w http.ResponseWriter, r *http.Request) {
@@ -1247,7 +1350,7 @@ func (s *Server) searchGTSListings(w http.ResponseWriter, r *http.Request) {
 		}
 		cursor = decoded
 	}
-	query := `SELECT ` + gtsAliasedColumns("l") + ` FROM gts_listings l
+	query := `SELECT ` + gtsPublicListingColumns + ` FROM gts_listings l
 		JOIN account_moderation m ON m.account_id = l.owner_account_id
 		WHERE l.state = 'open' AND l.creation_epoch = ? AND m.banned_at IS NULL
 		AND l.offered_species = ? AND l.offered_level >= ? AND l.offered_level <= ?
@@ -1280,7 +1383,7 @@ func (s *Server) searchGTSListings(w http.ResponseWriter, r *http.Request) {
 	}
 	var listings []gtsListingRow
 	for rows.Next() {
-		listing, scanErr := scanGTSListing(rows)
+		listing, scanErr := scanGTSListingPublic(rows)
 		if scanErr != nil {
 			_ = rows.Close()
 			s.log.Error("search exchanges scan failed",
@@ -1333,11 +1436,11 @@ func (s *Server) readGTSListing(w http.ResponseWriter, r *http.Request, listingI
 	}
 	var listing gtsListingRow
 	row := s.db.QueryRowContext(r.Context(),
-		`SELECT `+gtsAliasedColumns("l")+` FROM gts_listings l
+		`SELECT `+gtsPublicListingColumns+` FROM gts_listings l
 		 JOIN account_moderation m ON m.account_id = l.owner_account_id
 		 WHERE l.id = ? AND l.state = 'open' AND l.creation_epoch = ? AND m.banned_at IS NULL`,
 		listingID, s.meta.RecoveryEpoch)
-	listing, err := scanGTSListing(row)
+	listing, err := scanGTSListingPublic(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		s.writeError(w, r, notFoundError())
 		return
@@ -1436,10 +1539,14 @@ func (s *Server) readOwnGTSListing(w http.ResponseWriter, r *http.Request, playt
 
 // --- unified transfer history ---
 
+// Decision carries the stored bytes verbatim: for GTS entries
+// that is the canonical encoded outcome whose digest the
+// operation row retains, never a decode/re-encode round trip
+// through an untyped tree.
 type gtsTransferEntryWire struct {
-	Kind              string `json:"kind"`
-	ResultingTradeSeq string `json:"resulting_trade_seq"`
-	Decision          any    `json:"decision"`
+	Kind              string         `json:"kind"`
+	ResultingTradeSeq string         `json:"resulting_trade_seq"`
+	Decision          jsontext.Value `json:"decision"`
 }
 
 type gtsTransfersResponse struct {
@@ -1447,7 +1554,10 @@ type gtsTransfersResponse struct {
 	CurrentTradeSeq string                 `json:"current_trade_seq"`
 	ActiveTradeID   *string                `json:"active_trade_id"`
 	GTSState        *gtsStateWire          `json:"gts_state"`
-	NextAfter       *string                `json:"next_after"`
+	// AttemptGeneration is the playthrough's current GTS
+	// attempt generation, read with the head before escrow.
+	AttemptGeneration string  `json:"attempt_generation"`
+	NextAfter         *string `json:"next_after"`
 }
 
 func (s *Server) listGTSTransfers(w http.ResponseWriter, r *http.Request, playthroughID string) {
@@ -1505,11 +1615,11 @@ func (s *Server) listGTSTransfers(w http.ResponseWriter, r *http.Request, playth
 	// extends the single-connection transaction.
 	out, apiErr := func() (gtsTransfersResponse, *apiError) {
 		defer func() { _ = tx.Rollback() }()
-		var currentSeq int64
+		var currentSeq, generation int64
 		var active sql.NullString
 		err = tx.QueryRowContext(ctx,
-			"SELECT trade_seq, active_trade_id FROM playthroughs WHERE account_id = ? AND playthrough_id = ?",
-			p.accountID, playthroughID).Scan(&currentSeq, &active)
+			"SELECT trade_seq, active_trade_id, gts_attempt_generation FROM playthroughs WHERE account_id = ? AND playthrough_id = ?",
+			p.accountID, playthroughID).Scan(&currentSeq, &active, &generation)
 		if errors.Is(err, sql.ErrNoRows) {
 			return gtsTransfersResponse{}, notFoundError()
 		}
@@ -1612,8 +1722,9 @@ func (s *Server) listGTSTransfers(w http.ResponseWriter, r *http.Request, playth
 			return gtsTransfersResponse{}, unavailableError()
 		}
 		out := gtsTransfersResponse{
-			Entries:         []gtsTransferEntryWire{},
-			CurrentTradeSeq: strconv.FormatInt(currentSeq, 10),
+			Entries:           []gtsTransferEntryWire{},
+			CurrentTradeSeq:   strconv.FormatInt(currentSeq, 10),
+			AttemptGeneration: strconv.FormatInt(generation, 10),
 		}
 		if active.Valid {
 			value := active.String
@@ -1650,7 +1761,7 @@ func (s *Server) listGTSTransfers(w http.ResponseWriter, r *http.Request, playth
 				return gtsTransfersResponse{}, unavailableError()
 			}
 			expectedSeq++
-			var decisionValue any
+			var decisionValue jsontext.Value
 			if ref.kind == "direct_trade" {
 				trade, loadErr := loadTradeWith(ctx, tx, ref.refID)
 				if loadErr != nil {
@@ -1658,15 +1769,22 @@ func (s *Server) listGTSTransfers(w http.ResponseWriter, r *http.Request, playth
 						slog.String("request_id", requestIDFrom(r)), slog.String("error", loadErr.Error()))
 					return gtsTransfersResponse{}, unavailableError()
 				}
-				decisionValue = buildTradeSummary(trade, p.accountID, s.meta.RecoveryEpoch)
+				summaryBody, encErr := encodeReply(buildTradeSummary(trade, p.accountID, s.meta.RecoveryEpoch))
+				if encErr != nil {
+					s.log.Error("list transfer history failed",
+						slog.String("request_id", requestIDFrom(r)), slog.String("error", encErr.Error()))
+					return gtsTransfersResponse{}, unavailableError()
+				}
+				decisionValue = jsontext.Value(bytes.TrimSpace(summaryBody))
 			} else {
 				// Fetch the decision only for an entry this page
 				// may emit, and verify it is the row the identity
 				// page named.
 				var kind string
 				var decision []byte
+				var decisionSHA []byte
 				loadErr := tx.QueryRowContext(ctx,
-					"SELECT kind, decision FROM gts_operations WHERE id = ?", ref.refID).Scan(&kind, &decision)
+					"SELECT kind, decision, decision_sha256 FROM gts_operations WHERE id = ?", ref.refID).Scan(&kind, &decision, &decisionSHA)
 				if loadErr != nil {
 					s.log.Error("list transfer history failed",
 						slog.String("request_id", requestIDFrom(r)), slog.String("error", loadErr.Error()))
@@ -1678,11 +1796,24 @@ func (s *Server) listGTSTransfers(w http.ResponseWriter, r *http.Request, playth
 						slog.String("error", fmt.Sprintf("operation %s kind %s, want %s", ref.refID, kind, ref.kind)))
 					return gtsTransfersResponse{}, unavailableError()
 				}
-				if err := json.Unmarshal(decision, &decisionValue); err != nil {
+				// Verify the stored bytes are exactly the
+				// canonical encoding of the typed decision and
+				// match the retained digest, then embed the
+				// stored bytes themselves as raw JSON.
+				var decoded gtsOutcomeWire
+				if err := json.Unmarshal(decision, &decoded, json.RejectUnknownMembers(true)); err != nil {
 					s.log.Error("list transfer history failed",
 						slog.String("request_id", requestIDFrom(r)), slog.String("error", err.Error()))
 					return gtsTransfersResponse{}, unavailableError()
 				}
+				canonical, digestHex, encErr := encodeGTSOutcome(decoded)
+				if encErr != nil || !bytes.Equal(bytes.TrimSpace(canonical), bytes.TrimSpace(decision)) || digestHex != hex.EncodeToString(decisionSHA) {
+					s.log.Error("transfer history decision digest conflict",
+						slog.String("request_id", requestIDFrom(r)),
+						slog.String("error", fmt.Sprintf("operation %s decision does not match its canonical encoding/digest", ref.refID)))
+					return gtsTransfersResponse{}, unavailableError()
+				}
+				decisionValue = jsontext.Value(bytes.TrimSpace(decision))
 			}
 			candidate := append(append([]gtsTransferEntryWire{}, out.Entries...), gtsTransferEntryWire{
 				Kind:              ref.kind,

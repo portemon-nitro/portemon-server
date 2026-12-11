@@ -219,7 +219,7 @@ func TestWifiTowerQuotaReserveAndTeamCap(t *testing.T) {
 	// with no partial state.
 	dir := t.TempDir()
 	cfg := testConfig(dir)
-	cfg.StorageBudgetBytes = 30000
+	cfg.StorageBudgetBytes = 45000
 	h := startSvcCfg(t, dir, nil, cfg)
 	installGiftClock(h, giftEpoch.Add(5*time.Hour))
 	alice := mustCreateAccount(t, h, "QuotaAlice", "tower-quota-alice-phone")

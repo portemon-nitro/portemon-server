@@ -76,7 +76,11 @@ type onlineStateResponse struct {
 	TradeSeq      string        `json:"trade_seq"`
 	ActiveTradeID *string       `json:"active_trade_id"`
 	GTSState      *gtsStateWire `json:"gts_state"`
-	RecoveryEpoch string        `json:"recovery_epoch"`
+	// AttemptGeneration is the playthrough's current GTS
+	// attempt generation: the value a journaled operation
+	// must carry, read alongside the trade head before escrow.
+	AttemptGeneration string `json:"attempt_generation"`
+	RecoveryEpoch     string `json:"recovery_epoch"`
 }
 
 type saveRecordResponse struct {
@@ -551,7 +555,6 @@ func (s *Server) putSave(w http.ResponseWriter, r *http.Request, saveID string) 
 		s.writeError(w, r, err)
 		return
 	}
-	budget := storageBudget(s.cfg.StorageBudgetBytes)
 	reply, writeErr := s.writeOnce(r.Context(), p, http.MethodPut, r.URL.Path, key, rawBody, receiptFull, func(tx *sql.Tx) (mutationReply, error) {
 		ctx := r.Context()
 		// A new version grows the files by up to the payload;
@@ -596,7 +599,7 @@ func (s *Server) putSave(w http.ResponseWriter, r *http.Request, saveID string) 
 				string(metadataJSON), env.tradeSeq, p.deviceID, now)
 			return insertErr
 		}
-		pruneAndQuota := func(newRevision int64) error {
+		pruneVersions := func(newRevision int64) error {
 			cutoff := newRevision - retainedRevisions
 			if cutoff > 0 {
 				if _, execErr := tx.ExecContext(ctx,
@@ -605,7 +608,22 @@ func (s *Server) putSave(w http.ResponseWriter, r *http.Request, saveID string) 
 					return execErr
 				}
 			}
-			return s.checkQuotasTx(ctx, tx, p.accountID, budget)
+			return nil
+		}
+		// The reply is returned to writeOnce, whose single
+		// admission pass covers the final save growth plus the
+		// pending full receipt together.
+		finish := func(revisionText string) (mutationReply, error) {
+			body, encErr := encodeReply(savePutResponseBody{
+				SaveID:   saveID,
+				Revision: revisionText,
+				SHA256:   env.shaHex,
+				TradeSeq: strconv.FormatInt(env.tradeSeq, 10),
+			})
+			if encErr != nil {
+				return mutationReply{}, encErr
+			}
+			return mutationReply{status: http.StatusOK, body: body}, nil
 		}
 		if errors.Is(headErr, sql.ErrNoRows) {
 			if env.baseRevision != 0 {
@@ -627,19 +645,10 @@ func (s *Server) putSave(w http.ResponseWriter, r *http.Request, saveID string) 
 			if err := insertVersion(1); err != nil {
 				return mutationReply{}, err
 			}
-			if err := pruneAndQuota(1); err != nil {
+			if err := pruneVersions(1); err != nil {
 				return mutationReply{}, err
 			}
-			body, encErr := encodeReply(savePutResponseBody{
-				SaveID:   saveID,
-				Revision: "1",
-				SHA256:   env.shaHex,
-				TradeSeq: strconv.FormatInt(env.tradeSeq, 10),
-			})
-			if encErr != nil {
-				return mutationReply{}, encErr
-			}
-			return mutationReply{status: http.StatusOK, body: body}, nil
+			return finish("1")
 		}
 		if headErr != nil {
 			return mutationReply{}, headErr
@@ -657,7 +666,7 @@ func (s *Server) putSave(w http.ResponseWriter, r *http.Request, saveID string) 
 		if err := insertVersion(newRevision); err != nil {
 			return mutationReply{}, err
 		}
-		if err := pruneAndQuota(newRevision); err != nil {
+		if err := pruneVersions(newRevision); err != nil {
 			return mutationReply{}, err
 		}
 		res, execErr := tx.ExecContext(ctx,
@@ -670,16 +679,7 @@ func (s *Server) putSave(w http.ResponseWriter, r *http.Request, saveID string) 
 		if affected != 1 {
 			return mutationReply{}, revisionConflictError()
 		}
-		body, encErr := encodeReply(savePutResponseBody{
-			SaveID:   saveID,
-			Revision: strconv.FormatInt(newRevision, 10),
-			SHA256:   env.shaHex,
-			TradeSeq: strconv.FormatInt(env.tradeSeq, 10),
-		})
-		if encErr != nil {
-			return mutationReply{}, encErr
-		}
-		return mutationReply{status: http.StatusOK, body: body}, nil
+		return finish(strconv.FormatInt(newRevision, 10))
 	})
 	s.writeMutationReply(w, r, reply, writeErr)
 }
@@ -852,11 +852,21 @@ func (s *Server) loadSaveVersion(ctx context.Context, accountID, saveID string, 
 
 func (s *Server) onlineState(ctx context.Context, accountID, playthroughID string) (onlineStateResponse, bool, error) {
 	var out onlineStateResponse
-	var seq int64
+	var seq, generation int64
 	var active sql.NullString
+	var listingID, listingState, listingEpoch sql.NullString
+	// One statement, one committed snapshot: the trade head and
+	// the outstanding listing join under the unique partial
+	// index, so the pair can never straddle a deposit, claim,
+	// or withdrawal that committed between two queries.
 	err := s.db.QueryRowContext(ctx,
-		"SELECT trade_seq, active_trade_id FROM playthroughs WHERE account_id = ? AND playthrough_id = ?",
-		accountID, playthroughID).Scan(&seq, &active)
+		`SELECT p.trade_seq, p.active_trade_id, l.id, l.state, l.creation_epoch, p.gts_attempt_generation
+		 FROM playthroughs p
+		 LEFT JOIN gts_listings l
+		   ON l.owner_account_id = p.account_id AND l.owner_playthrough_id = p.playthrough_id
+		  AND l.state IN ('open', 'fulfilled')
+		 WHERE p.account_id = ? AND p.playthrough_id = ?`,
+		accountID, playthroughID).Scan(&seq, &active, &listingID, &listingState, &listingEpoch, &generation)
 	if errors.Is(err, sql.ErrNoRows) {
 		return out, false, nil
 	}
@@ -869,16 +879,17 @@ func (s *Server) onlineState(ctx context.Context, accountID, playthroughID strin
 		value := active.String
 		out.ActiveTradeID = &value
 	}
+	out.AttemptGeneration = strconv.FormatInt(generation, 10)
 	out.RecoveryEpoch = s.meta.RecoveryEpoch
-	gtsState, gtsFound, gtsErr := gtsStateWith(ctx, s.db, accountID, playthroughID, s.meta.RecoveryEpoch)
-	if gtsErr != nil {
-		return out, false, gtsErr
-	}
-	if gtsFound {
+	if listingID.Valid {
+		state := listingState.String
+		if listingEpoch.String != s.meta.RecoveryEpoch {
+			state = gtsStateIndeterminate
+		}
 		out.GTSState = &gtsStateWire{
-			ListingID:     gtsState.ListingID,
-			State:         gtsState.State,
-			CreationEpoch: gtsState.CreationEpoch,
+			ListingID:     listingID.String,
+			State:         state,
+			CreationEpoch: listingEpoch.String,
 		}
 	}
 	return out, true, nil
@@ -983,9 +994,10 @@ func (s *Server) getSave(w http.ResponseWriter, r *http.Request, saveID string) 
 		view.OnlineState = &state
 	} else {
 		emptyState := onlineStateResponse{
-			PlaythroughID: saveID,
-			TradeSeq:      "0",
-			RecoveryEpoch: s.meta.RecoveryEpoch,
+			PlaythroughID:     saveID,
+			TradeSeq:          "0",
+			AttemptGeneration: "0",
+			RecoveryEpoch:     s.meta.RecoveryEpoch,
 		}
 		view.OnlineState = &emptyState
 	}
@@ -1191,6 +1203,85 @@ func scanListRecord(rows *sql.Rows) (saveRecordResponse, error) {
 		record.DeviceID = &value
 	}
 	return record, nil
+}
+
+// registerOnlineState is the pre-escrow admission step for a
+// playthrough identity: POST /v1/playthroughs/{id}/online-state
+// with an empty object admits the identity if absent (the
+// same creation owner presence and save admission use, under
+// the identity cap and the physical reserve) and returns the
+// coherent online state -- trade head, attempt generation,
+// and recovery epoch -- that a journaled exchange attempt
+// must carry. Registration is contracted by resource
+// identity, not by request key or bytes: re-registering an
+// admitted identity is inert and returns its current state,
+// so no receipt row is stored and a retry after a lost
+// response simply re-reads the state. A deleted save and an
+// old-epoch indeterminate listing refuse admission exactly as
+// they refuse new ownership mutations; an active synchronous
+// trade does not refuse the read (its id rides in the state)
+// but still refuses the mutations themselves.
+func (s *Server) registerOnlineState(w http.ResponseWriter, r *http.Request, playthroughID string) {
+	p, ok := s.requireAuth(w, r)
+	if !ok {
+		return
+	}
+	if !s.requireEpoch(w, r) {
+		return
+	}
+	if !s.normalAllowed(w, r, p) {
+		return
+	}
+	if !canonicalUUID(playthroughID) {
+		s.writeError(w, r, invalidRequest("playthrough_id must be a canonical UUID"))
+		return
+	}
+	rawBody, err := readRawBody(w, r, defaultBodyLimit)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	var empty emptyRequest
+	if err := decodeJSONBytes(rawBody, &empty); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	ctx := r.Context()
+	err = store.Write(ctx, s.db, func(tx *sql.Tx) error {
+		if err := requireDeviceValidTx(ctx, tx, p, s.meta.RecoveryEpoch); err != nil {
+			return err
+		}
+		if err := requireSaveNotDeletedTx(ctx, tx, p.accountID, playthroughID); err != nil {
+			return err
+		}
+		if _, found, genErr := gtsAttemptGenerationTx(ctx, tx, p.accountID, playthroughID); genErr != nil {
+			return genErr
+		} else if found {
+			return s.requireNoGTSIndeterminateTx(ctx, tx, p.accountID, playthroughID)
+		}
+		return s.ensurePlaythroughTx(ctx, tx, p.accountID, playthroughID)
+	})
+	if err != nil {
+		var apiErr *apiError
+		if errors.As(err, &apiErr) {
+			s.writeError(w, r, err)
+		} else {
+			s.log.Error("register playthrough failed", slog.String("request_id", requestIDFrom(r)), slog.String("error", err.Error()))
+			s.writeError(w, r, unavailableError())
+		}
+		return
+	}
+	state, found, err := s.onlineState(ctx, p.accountID, playthroughID)
+	if err != nil {
+		s.log.Error("get online state failed", slog.String("request_id", requestIDFrom(r)), slog.String("error", err.Error()))
+		s.writeError(w, r, unavailableError())
+		return
+	}
+	if !found {
+		s.writeError(w, r, notFoundError())
+		return
+	}
+	s.writeJSON(w, r, http.StatusOK, state)
 }
 
 func (s *Server) getOnlineState(w http.ResponseWriter, r *http.Request, playthroughID string) {

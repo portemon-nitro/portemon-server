@@ -65,6 +65,13 @@ belong to startup recovery.
   `foreign_keys(1)`, and `busy_timeout=5000` through the DSN.
 - `store.Write` is the only transaction helper: the callback runs once,
   errors roll back, and success is returned only after commit.
+- One connection serializes statements, not multi-statement reads: an
+  authoritative projection assembled from several queries (trade head
+  plus outstanding listing, history page plus its fence) must be read
+  from one database snapshot — a single joined statement or one read
+  transaction — and detached before the response is written. Two
+  individually valid queries can otherwise compose a state that never
+  committed.
 - Migrations are embedded SQL files (`001_core.sql`, then increasing
   numbers) applied in order, each with its ledger row in the same
   transaction. Ledger checksums are SHA-256 over the file bytes;
@@ -129,11 +136,18 @@ admitted inside the mutation transaction. Receipt replay
 without a stored response body is reserved for operations
 whose durable domain row is the immutable decision for the
 request and itself binds the owner and exact request hash
-(publications, gift entitlements, tower records); their
-compact hash binding may be skipped on quota/reserve refusal
-because the domain row carries the binding, but never on a
-real storage error. Mutable operations never re-execute on a
-retry: they keep full bounded receipts. Save deletion, a
+(publications -- whose creation routes require the idempotency
+key to equal the publication id -- and tower records); those
+store no receipt row at all, the retained domain row is the
+sole binding for its retention lifetime, and writeOnce
+refuses a new write to them over quota in its single
+post-mutation pass. `writeOnce` is the single admission owner for
+every mode: callbacks never pre-admit.
+Operations contracted by resource identity instead (gift
+entitlements, publication tombstones, tower abandon of an
+already-terminal challenge) store no receipt at all.
+Mutable operations never re-execute on a retry: they keep
+full bounded receipts. Save deletion, a
 storage-releasing operation, admits its receipt against the
 small emergency reserve and net charge reduction, so
 reclamation stays possible below the discretionary floor.

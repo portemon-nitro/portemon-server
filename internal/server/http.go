@@ -602,11 +602,14 @@ func (s *Server) routeFeature(w http.ResponseWriter, r *http.Request) bool {
 		s.listGTSTransfers(w, r, rest[1])
 		return true
 	case len(rest) == 3 && rest[0] == "playthroughs" && rest[2] == "online-state":
-		if r.Method != http.MethodGet {
-			s.methodNotAllowed(w, r, http.MethodGet)
-			return true
+		switch r.Method {
+		case http.MethodGet:
+			s.getOnlineState(w, r, rest[1])
+		case http.MethodPost:
+			s.registerOnlineState(w, r, rest[1])
+		default:
+			s.methodNotAllowed(w, r, "GET, POST")
 		}
-		s.getOnlineState(w, r, rest[1])
 		return true
 	case len(rest) == 3 && rest[0] == "playthroughs" && rest[2] == "trades":
 		if r.Method != http.MethodGet {
