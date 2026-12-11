@@ -215,13 +215,25 @@ account of the rules:
 - **Mutation receipts.** Ordinary receipts charge 4096 bytes
   per row plus their exact stored response bytes in the same
   budgets, admitted (with the physical reserve) inside the
-  mutation transaction before commit. Operations whose durable
-  domain record owns the response store only a compact
-  hash-bound receipt with no response body; when the budgets
-  or reserve refuse even that row, the committed domain reply
-  is returned without growing storage, so a known replay never
-  fails on receipt growth and repeated publications or claims
-  cannot amplify stored bytes.
+  mutation transaction before commit; a retry replays the
+  stored reply and never re-runs the effect. That full receipt
+  is mandatory for mutable operations, however small (Geonet
+  location, weekly rankings, terminal marks/deletion): a
+  delayed retry must not undo a later deliberate change or
+  rewrite rows. Only operations whose durable domain record is
+  the immutable, request-hash-binding decision (a terminal
+  publication, a gift entitlement, a tower challenge/result/
+  abandon record) may instead store a compact hash-bound
+  receipt with no response body and re-derive the reply;
+  their callback must be inert when the decision exists. When
+  budgets or reserve refuse even that compact row, the
+  committed domain reply still returns (the domain row carries
+  the binding), so a known replay never fails on receipt
+  growth and repeated publications or claims cannot amplify
+  stored bytes; any other admission failure aborts. Save
+  deletion keeps full replay but admits its small receipt
+  under the emergency reserve when it genuinely reduces
+  logical usage, even above the normal budgets.
 - **Ephemeral cleanup.** Expired mutation receipts, expired
   pairings (after a day past expiry), and consumed pairings
   (after a week, keeping the no-double-claim answer meanwhile)

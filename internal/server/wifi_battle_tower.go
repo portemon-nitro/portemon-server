@@ -31,14 +31,20 @@ const (
 	towerTeamReserveBytes   = 16384
 	towerChallengeReserve   = towerResultReserveBytes + towerTeamReserveBytes
 	towerMaxActiveTeams     = 20
-	towerMaxRetained        = 256
-	towerCandidateBound     = 100
-	towerSnapshotMaxBytes   = 128 << 10
-	towerTeamMaxBytes       = 16 << 10
-	towerChallengeLifetime  = 30 * 86400
-	towerTeamLifetime       = 90 * 86400
-	towerSnapshotRetention  = 30 * 86400
-	towerChallengeRetention = 90 * 86400
+	// towerMaxActiveChallenges bounds simultaneously open
+	// challenges per account across all playthroughs (ranked,
+	// practice, and old-epoch indeterminate alike), separately
+	// from the per-playthrough single-open rule and the
+	// retained-row cap below.
+	towerMaxActiveChallenges = 20
+	towerMaxRetained         = 256
+	towerCandidateBound      = 100
+	towerSnapshotMaxBytes    = 128 << 10
+	towerTeamMaxBytes        = 16 << 10
+	towerChallengeLifetime   = 30 * 86400
+	towerTeamLifetime        = 90 * 86400
+	towerSnapshotRetention   = 30 * 86400
+	towerChallengeRetention  = 90 * 86400
 )
 
 const towerTeamSchema = "gen4-tower-team-v1"
@@ -372,7 +378,7 @@ func towerChargesTx(ctx context.Context, tx *sql.Tx, accountID string) (int64, i
 		return 0, 0, err
 	}
 	const challengeCharge = "COALESCE(SUM(? + length(snapshot) + " +
-		"CASE WHEN state = 'open' THEN reserved_charge ELSE length(COALESCE(result_json, '')) END), 0)"
+		"CASE WHEN state = 'open' THEN reserved_charge ELSE length(CAST(COALESCE(result_json, '') AS BLOB)) END), 0)"
 	var accountChallenges, globalChallenges int64
 	if err := tx.QueryRowContext(ctx,
 		"SELECT "+challengeCharge+" FROM tower_challenges WHERE account_id = ?",
@@ -384,7 +390,7 @@ func towerChargesTx(ctx context.Context, tx *sql.Tx, accountID string) (int64, i
 		int64(towerRowChargeBytes)).Scan(&globalChallenges); err != nil {
 		return 0, 0, err
 	}
-	const teamCharge = "COALESCE(SUM(? + length(team_json) + length(profile_json)), 0)"
+	const teamCharge = "COALESCE(SUM(? + length(CAST(team_json AS BLOB)) + length(CAST(profile_json AS BLOB))), 0)"
 	var accountTeams, globalTeams int64
 	if err := tx.QueryRowContext(ctx,
 		"SELECT "+teamCharge+" FROM tower_teams WHERE owner_account_id = ?",
@@ -478,12 +484,18 @@ func (s *Server) getTowerState(w http.ResponseWriter, r *http.Request, playthrou
 		return
 	}
 	now := s.now().Unix()
+	// Discovery uses the same effective-state rule as admission
+	// and reads: a current-epoch open challenge counts only
+	// before expiry, while an old-epoch open challenge stays
+	// current (indeterminate) regardless of expiry, so its owner
+	// can always discover the ID that explicit abandon closes.
 	var current sql.NullString
 	err = s.db.QueryRowContext(ctx,
 		`SELECT id FROM tower_challenges
-		 WHERE account_id = ? AND playthrough_id = ? AND state = 'open' AND expires_at > ?
+		 WHERE account_id = ? AND playthrough_id = ? AND state = 'open'
+		   AND (creation_epoch <> ? OR expires_at > ?)
 		 ORDER BY created_at DESC LIMIT 1`,
-		p.accountID, playthroughID, now).Scan(&current)
+		p.accountID, playthroughID, s.meta.RecoveryEpoch, now).Scan(&current)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		s.log.Error("read tower current challenge failed", slog.String("request_id", requestIDFrom(r)), slog.String("error", err.Error()))
 		s.writeError(w, r, unavailableError())
@@ -542,19 +554,25 @@ func (s *Server) listTowerRooms(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, unavailableError())
 		return
 	}
-	defer func() { _ = rows.Close() }()
 	counts := map[int]int{}
+	var scanErr error
 	for rows.Next() {
 		var room, count int
-		if scanErr := rows.Scan(&room, &count); scanErr != nil {
-			s.log.Error("list tower rooms scan failed", slog.String("request_id", requestIDFrom(r)), slog.String("error", scanErr.Error()))
-			s.writeError(w, r, unavailableError())
-			return
+		if err := rows.Scan(&room, &count); err != nil {
+			scanErr = err
+			break
 		}
 		counts[room] = count
 	}
-	if err := rows.Err(); err != nil {
-		s.log.Error("list tower rooms failed", slog.String("request_id", requestIDFrom(r)), slog.String("error", err.Error()))
+	rowErr := rows.Err()
+	_ = rows.Close()
+	if scanErr != nil {
+		s.log.Error("list tower rooms scan failed", slog.String("request_id", requestIDFrom(r)), slog.String("error", scanErr.Error()))
+		s.writeError(w, r, unavailableError())
+		return
+	}
+	if rowErr != nil {
+		s.log.Error("list tower rooms failed", slog.String("request_id", requestIDFrom(r)), slog.String("error", rowErr.Error()))
 		s.writeError(w, r, unavailableError())
 		return
 	}
@@ -592,40 +610,62 @@ func (s *Server) listTowerLeaders(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := s.now().Unix()
+	// One earliest eligible winner per room, selected in SQL and
+	// bounded at 30 rows: losing candidates are never scanned,
+	// and the result set is fully consumed and closed before
+	// the response is written.
 	rows, err := s.db.QueryContext(r.Context(),
-		`SELECT t.room, t.id, t.wins, t.profile_json, t.team_json FROM tower_teams t
-		 JOIN account_moderation m ON m.account_id = t.owner_account_id AND m.banned_at IS NULL
-		 WHERE t.rank = ? AND t.wins = 7 AND t.expires_at > ?
-		 ORDER BY t.room ASC, t.created_at ASC, t.id ASC`,
+		`SELECT room, id, wins, profile_json, team_json FROM (
+			SELECT t.room, t.id, t.wins, t.profile_json, t.team_json,
+				ROW_NUMBER() OVER (PARTITION BY t.room ORDER BY t.created_at ASC, t.id ASC) AS rn
+			 FROM tower_teams t
+			 JOIN account_moderation m ON m.account_id = t.owner_account_id AND m.banned_at IS NULL
+			 WHERE t.rank = ? AND t.wins = 7 AND t.expires_at > ?)
+		 WHERE rn = 1 ORDER BY room ASC LIMIT 30`,
 		rank, now)
 	if err != nil {
 		s.log.Error("list tower leaders failed", slog.String("request_id", requestIDFrom(r)), slog.String("error", err.Error()))
 		s.writeError(w, r, unavailableError())
 		return
 	}
-	defer func() { _ = rows.Close() }()
-	resp := towerLeadersResponse{Rank: rank, Leaders: []towerLeaderEntry{}}
-	seenRooms := map[int]bool{}
+	type leaderRow struct {
+		room, wins  int
+		teamID      string
+		profileJSON string
+		teamJSON    string
+	}
+	var leaderRows []leaderRow
+	var scanErr error
 	for rows.Next() {
-		var room, wins int
-		var teamID, profileJSON, teamJSON string
-		if scanErr := rows.Scan(&room, &teamID, &wins, &profileJSON, &teamJSON); scanErr != nil {
-			s.log.Error("list tower leaders scan failed", slog.String("request_id", requestIDFrom(r)), slog.String("error", scanErr.Error()))
-			s.writeError(w, r, unavailableError())
-			return
+		var row leaderRow
+		if err := rows.Scan(&row.room, &row.teamID, &row.wins, &row.profileJSON, &row.teamJSON); err != nil {
+			scanErr = err
+			break
 		}
-		if seenRooms[room] {
-			continue
-		}
-		seenRooms[room] = true
+		leaderRows = append(leaderRows, row)
+	}
+	rowErr := rows.Err()
+	_ = rows.Close()
+	if scanErr != nil {
+		s.log.Error("list tower leaders scan failed", slog.String("request_id", requestIDFrom(r)), slog.String("error", scanErr.Error()))
+		s.writeError(w, r, unavailableError())
+		return
+	}
+	if rowErr != nil {
+		s.log.Error("list tower leaders failed", slog.String("request_id", requestIDFrom(r)), slog.String("error", rowErr.Error()))
+		s.writeError(w, r, unavailableError())
+		return
+	}
+	resp := towerLeadersResponse{Rank: rank, Leaders: []towerLeaderEntry{}}
+	for _, row := range leaderRows {
 		var profile publicTrainerProfile
-		if profileErr := json.Unmarshal([]byte(profileJSON), &profile, json.RejectUnknownMembers(true)); profileErr != nil {
+		if profileErr := json.Unmarshal([]byte(row.profileJSON), &profile, json.RejectUnknownMembers(true)); profileErr != nil {
 			s.log.Error("list tower leaders profile decode failed", slog.String("request_id", requestIDFrom(r)), slog.String("error", profileErr.Error()))
 			s.writeError(w, r, unavailableError())
 			return
 		}
 		var team towerTeamRecord
-		if teamErr := json.Unmarshal([]byte(teamJSON), &team, json.RejectUnknownMembers(true)); teamErr != nil {
+		if teamErr := json.Unmarshal([]byte(row.teamJSON), &team, json.RejectUnknownMembers(true)); teamErr != nil {
 			s.log.Error("list tower leaders team decode failed", slog.String("request_id", requestIDFrom(r)), slog.String("error", teamErr.Error()))
 			s.writeError(w, r, unavailableError())
 			return
@@ -635,16 +675,8 @@ func (s *Server) listTowerLeaders(w http.ResponseWriter, r *http.Request) {
 			species = append(species, mon.Species)
 		}
 		resp.Leaders = append(resp.Leaders, towerLeaderEntry{
-			Room: room, Rank: rank, Wins: wins, TeamID: teamID, Profile: profile, Species: species,
+			Room: row.room, Rank: rank, Wins: row.wins, TeamID: row.teamID, Profile: profile, Species: species,
 		})
-		if len(resp.Leaders) >= 30 {
-			break
-		}
-	}
-	if err := rows.Err(); err != nil {
-		s.log.Error("list tower leaders failed", slog.String("request_id", requestIDFrom(r)), slog.String("error", err.Error()))
-		s.writeError(w, r, unavailableError())
-		return
 	}
 	s.writeJSON(w, r, http.StatusOK, resp)
 }
@@ -776,7 +808,7 @@ func (s *Server) createTowerChallenge(w http.ResponseWriter, r *http.Request, pl
 	// reserved for the frozen snapshot and stored result.
 	requestHash := sha256.Sum256(rawBody)
 	budget := storageBudget(s.cfg.StorageBudgetBytes)
-	reply, writeErr := s.writeOnce(r.Context(), p, http.MethodPost, r.URL.Path, key, rawBody, true, func(tx *sql.Tx) (mutationReply, error) {
+	reply, writeErr := s.writeOnce(r.Context(), p, http.MethodPost, r.URL.Path, key, rawBody, receiptDomainOwned, func(tx *sql.Tx) (mutationReply, error) {
 		ctx := r.Context()
 		now := s.now().Unix()
 		existing, found, loadErr := loadTowerChallengeTx(ctx, tx, challengeID)
@@ -830,6 +862,22 @@ func (s *Server) createTowerChallenge(w http.ResponseWriter, r *http.Request, pl
 		}
 		if activeCount > 0 {
 			return mutationReply{}, conflictError("tower_challenge_active", "a tower challenge is already open for this playthrough")
+		}
+		// Per-account active cap across all playthroughs, using
+		// the same effective-state rule as discovery: current-
+		// epoch open rows count only before expiry; old-epoch
+		// open rows always count while indeterminate. Known-ID
+		// replay above precedes this check, so it stays possible
+		// at the cap.
+		var accountActive int
+		if err := tx.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM tower_challenges
+			 WHERE account_id = ? AND state = 'open' AND (creation_epoch <> ? OR expires_at > ?)`,
+			p.accountID, s.meta.RecoveryEpoch, now).Scan(&accountActive); err != nil {
+			return mutationReply{}, err
+		}
+		if accountActive >= towerMaxActiveChallenges {
+			return mutationReply{}, quotaError("active tower challenge limit reached")
 		}
 		if err := tx.QueryRowContext(ctx,
 			"SELECT COUNT(*) FROM tower_challenges WHERE account_id = ?",
@@ -1079,7 +1127,7 @@ func (s *Server) submitTowerResult(w http.ResponseWriter, r *http.Request, chall
 	// challenge creation); the validated team record is still
 	// canonically encoded for storage inside the transaction.
 	requestHash := sha256.Sum256(rawBody)
-	reply, writeErr := s.writeOnce(r.Context(), p, http.MethodPost, r.URL.Path, key, rawBody, true, func(tx *sql.Tx) (mutationReply, error) {
+	reply, writeErr := s.writeOnce(r.Context(), p, http.MethodPost, r.URL.Path, key, rawBody, receiptDomainOwned, func(tx *sql.Tx) (mutationReply, error) {
 		ctx := r.Context()
 		now := s.now().Unix()
 		ch, found, loadErr := loadTowerChallengeTx(ctx, tx, challengeID)
@@ -1253,7 +1301,7 @@ func (s *Server) abandonTowerChallenge(w http.ResponseWriter, r *http.Request, c
 	}
 	key := r.Header.Get("Idempotency-Key")
 	requestHash := sha256.Sum256(rawBody)
-	reply, writeErr := s.writeOnce(r.Context(), p, http.MethodPost, r.URL.Path, key, rawBody, true, func(tx *sql.Tx) (mutationReply, error) {
+	reply, writeErr := s.writeOnce(r.Context(), p, http.MethodPost, r.URL.Path, key, rawBody, receiptDomainOwned, func(tx *sql.Tx) (mutationReply, error) {
 		ctx := r.Context()
 		now := s.now().Unix()
 		ch, found, loadErr := loadTowerChallengeTx(ctx, tx, challengeID)
@@ -1290,11 +1338,16 @@ func (s *Server) abandonTowerChallenge(w http.ResponseWriter, r *http.Request, c
 			}
 			return mutationReply{status: http.StatusOK, body: body}, nil
 		}
-		// Open, including an old-epoch indeterminate challenge that
-		// only an explicit abandon can close.
+		// Open. Only a current-epoch challenge past its lifetime
+		// closes as automatic expiry at the original deadline.
+		// An old-epoch indeterminate challenge — however far past
+		// that deadline — closes only through this explicit
+		// abandon decision at now, with its key/hash retained, so
+		// terminal retention runs from the actual decision and an
+		// exact retry keeps working.
 		newState := "abandoned"
 		terminalAt := now
-		if ch.expiresAt <= now {
+		if ch.creationEpoch == s.meta.RecoveryEpoch && ch.expiresAt <= now {
 			newState = "expired"
 			terminalAt = ch.expiresAt
 		}

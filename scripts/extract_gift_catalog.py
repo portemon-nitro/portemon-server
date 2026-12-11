@@ -181,10 +181,17 @@ def shiny_checksum(pid, tid, sid):
 
 
 def ability_policy(pk, gift_type, pid):
-    # The source byte is the raw ability id. The generation
-    # permission follows the PID: a fixed PID fixes the slot by
-    # its low bit, a generated PID leaves the slot to the
-    # generated parity, and the Manaphy egg may take either slot.
+    # The source byte is the raw ability id, and it is
+    # authoritative for ordinary historical mon conversion: the
+    # HGSS conversion selects a PID and recalculates gender
+    # without re-deriving the ability (SetMonPersonality, not
+    # UpdateMonAbility), and the PKHeX PGT conversion retains
+    # the forced ability when generating a new PID. The mode is
+    # derived slot metadata only: a fixed PID fixes which slot
+    # the raw id occupies, a generated PID leaves the nominal
+    # permission to the generated parity, and the Manaphy egg
+    # may take either slot. A generator must not override the
+    # raw ability_id from the mode.
     if gift_type == 7:
         mode = "any_12"
     elif pid > 1:
@@ -321,7 +328,21 @@ def main():
     parser.add_argument("--archive", required=True, help="pinned EventsGallery tarball")
     parser.add_argument("--out", required=True, help="output catalog directory")
     parser.add_argument("--archive-sha256", default="", help="expected tarball SHA-256 (verified when given)")
+    parser.add_argument("--supplement", default=str(Path(__file__).resolve().with_name("gift_supplement.json")),
+                        help="curated supplemental gift records merged into the catalog (default: gift_supplement.json beside this script; empty string disables)")
     args = parser.parse_args()
+
+    # Curated supplements are first-class source input for
+    # distributions with no archived card (e.g. the Ranger
+    # Manaphy Egg). They are merged deterministically below so a
+    # rebuild can never silently drop a scheduled gift.
+    supplement = {"gifts": [], "sources": []}
+    if args.supplement:
+        supplement_path = Path(args.supplement)
+        if not supplement_path.is_file():
+            print(f"supplement file missing: {supplement_path}", file=sys.stderr)
+            return 1
+        supplement = json.loads(supplement_path.read_text(encoding="utf-8"))
 
     archive_bytes = Path(args.archive).read_bytes()
     archive_sha = hashlib.sha256(archive_bytes).hexdigest()
@@ -513,6 +534,36 @@ def main():
 
     gifts.sort(key=lambda g: g["gift_id"])
 
+    # Merge curated supplemental records: same gift shape as
+    # generated records, template digests recomputed (and
+    # checked when the supplement carries one), IDs must not
+    # collide with archived gifts.
+    generated_ids = {g["gift_id"] for g in gifts}
+    for supp in supplement.get("gifts", []):
+        if supp["gift_id"] in generated_ids:
+            print(f"supplement gift_id collides with archived gift: {supp['gift_id']}", file=sys.stderr)
+            return 1
+        for variant in supp.get("variants", []):
+            if "template" in variant:
+                canonical = json.dumps(variant["template"], sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+                digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+                if variant.get("template_sha256", digest) != digest:
+                    print(f"supplement template_sha256 mismatch for {supp['gift_id']}", file=sys.stderr)
+                    return 1
+                variant["template_sha256"] = digest
+        first_variant = supp["variants"][0] if supp.get("variants") else {}
+        supp["_template"] = first_variant.get("template")
+        supp["_decoded"] = {"gift_type": 7 if supp.get("gift_type_detail") == "ManaphyEgg" else 0,
+                             "item_id": 0, "item_sub_id": 0}
+        supp["_disposition"] = "supplemental"
+        gifts.append(supp)
+        generated_ids.add(supp["gift_id"])
+    gifts.sort(key=lambda g: g["gift_id"])
+    for source in supplement.get("sources", []):
+        if source.get("gift_id") not in generated_ids:
+            print(f"supplement source names unknown gift: {source.get('gift_id')}", file=sys.stderr)
+            return 1
+
     def priority(g):
         template = g["_template"]
         campaign_low = g["campaign"].lower()
@@ -550,6 +601,8 @@ def main():
         ),
         "candidate_path_count": len(entries),
         "file_candidate_count": sum(1 for e in entries if e["disposition"] != "directory"),
+        "supplemental_gift_count": len(supplement.get("gifts", [])),
+        "supplemental_sources": supplement.get("sources", []),
         "entries": entries,
     }
     rotation = {
@@ -559,6 +612,21 @@ def main():
     templates = {"gift_schema": "gen4-gift-v1", "gifts": gifts}
 
     out = Path(args.out)
+    # The schedule is editable operational state, not extraction
+    # output: an existing rotation.json in the output directory
+    # is preserved verbatim (its revisions may already have
+    # taken effect) after validating every scheduled ID against
+    # the generated gift set. Rebuilding templates/manifest
+    # never rewrites effective schedule history.
+    existing_rotation = out / "rotation.json"
+    if existing_rotation.is_file():
+        preserved = json.loads(existing_rotation.read_text(encoding="utf-8"))
+        for revision in preserved.get("revisions", []):
+            for gift_id in revision.get("ordered_gift_ids", []):
+                if gift_id not in generated_ids:
+                    print(f"preserved rotation schedules unknown gift: {gift_id}", file=sys.stderr)
+                    return 1
+        rotation = preserved
     out.mkdir(parents=True, exist_ok=True)
     for name, payload in (("manifest.json", manifest), ("rotation.json", rotation), ("templates.json", templates)):
         text = json.dumps(payload, indent=1, sort_keys=True, ensure_ascii=False) + "\n"

@@ -552,7 +552,7 @@ func (s *Server) putSave(w http.ResponseWriter, r *http.Request, saveID string) 
 		return
 	}
 	budget := storageBudget(s.cfg.StorageBudgetBytes)
-	reply, writeErr := s.writeOnce(r.Context(), p, http.MethodPut, r.URL.Path, key, rawBody, false, func(tx *sql.Tx) (mutationReply, error) {
+	reply, writeErr := s.writeOnce(r.Context(), p, http.MethodPut, r.URL.Path, key, rawBody, receiptFull, func(tx *sql.Tx) (mutationReply, error) {
 		ctx := r.Context()
 		// A new version grows the files by up to the payload;
 		// charge that worst case against the reserve before any
@@ -728,7 +728,7 @@ func (s *Server) deleteSave(w http.ResponseWriter, r *http.Request, saveID strin
 		s.writeError(w, r, invalidRequest("trade_seq must be a canonical decimal string"))
 		return
 	}
-	reply, writeErr := s.writeOnce(r.Context(), p, http.MethodDelete, r.URL.Path, key, rawBody, false, func(tx *sql.Tx) (mutationReply, error) {
+	reply, writeErr := s.writeOnce(r.Context(), p, http.MethodDelete, r.URL.Path, key, rawBody, receiptReclamation, func(tx *sql.Tx) (mutationReply, error) {
 		ctx := r.Context()
 		head, err := tradeHeadTx(ctx, tx, p.accountID, saveID)
 		if errors.Is(err, sql.ErrNoRows) {

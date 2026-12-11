@@ -323,8 +323,8 @@ func loadGTSOperationTx(ctx context.Context, tx *sql.Tx, operationID string) (gt
 // discretionary charge.
 func gtsChargesTx(ctx context.Context, tx *sql.Tx, accountID string) (int64, int64, error) {
 	listingCharge := fmt.Sprintf(`COALESCE(SUM(%d + length(offered_blob)
-		+ COALESCE(length(incoming_blob), 0) + length(offered_preview_json)
-		+ COALESCE(length(incoming_preview_json), 0)
+		+ COALESCE(length(incoming_blob), 0) + length(CAST(offered_preview_json AS BLOB))
+		+ COALESCE(length(CAST(incoming_preview_json AS BLOB)), 0)
 		+ CASE state WHEN 'open' THEN %d WHEN 'fulfilled' THEN %d ELSE 0 END), 0)`,
 		int64(gtsRowChargeBytes), int64(gtsDepositProjectionReserveBytes), int64(gtsFutureOperationReserveBytes))
 	var accountListings, globalListings int64
@@ -336,16 +336,14 @@ func gtsChargesTx(ctx context.Context, tx *sql.Tx, accountID string) (int64, int
 		"SELECT "+listingCharge+" FROM gts_listings").Scan(&globalListings); err != nil {
 		return 0, 0, err
 	}
-	opCharge := fmt.Sprintf(`COALESCE(SUM(%d + length(o.decision)), 0)`, int64(gtsRowChargeBytes))
+	opCharge := fmt.Sprintf(`COALESCE(SUM(%d + length(decision)), 0)`, int64(gtsRowChargeBytes))
 	var accountOps, globalOps int64
 	if err := tx.QueryRowContext(ctx,
-		`SELECT `+opCharge+` FROM gts_operations o
-		 LEFT JOIN gts_listings l ON l.id = o.listing_id WHERE o.account_id = ?`, accountID).Scan(&accountOps); err != nil {
+		`SELECT `+opCharge+` FROM gts_operations WHERE account_id = ?`, accountID).Scan(&accountOps); err != nil {
 		return 0, 0, err
 	}
 	if err := tx.QueryRowContext(ctx,
-		`SELECT `+opCharge+` FROM gts_operations o
-		 LEFT JOIN gts_listings l ON l.id = o.listing_id`).Scan(&globalOps); err != nil {
+		`SELECT `+opCharge+` FROM gts_operations`).Scan(&globalOps); err != nil {
 		return 0, 0, err
 	}
 	return accountListings + accountOps, globalListings + globalOps, nil

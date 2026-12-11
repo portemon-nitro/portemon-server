@@ -195,7 +195,7 @@ func publicTrainerProfileTx(ctx context.Context, tx *sql.Tx, accountID string, i
 // per-row charges for rankings and location. Both the account
 // and the aggregate budget consume the same charge.
 func terminalChargesTx(ctx context.Context, tx *sql.Tx, accountID string) (int64, int64, error) {
-	const pubCharge = "COALESCE(SUM(? + length(payload) + length(profile_json)), 0)"
+	const pubCharge = "COALESCE(SUM(? + length(payload) + length(CAST(profile_json AS BLOB))), 0)"
 	var accountPub, globalPub int64
 	if err := tx.QueryRowContext(ctx,
 		"SELECT "+pubCharge+" FROM terminal_publications WHERE owner_account_id = ?",
@@ -279,6 +279,29 @@ const terminalPublicationColumnsP = `p.id, p.owner_account_id, p.kind, p.game_id
 	p.payload, p.payload_sha256, p.request_sha256, p.created_at, p.expires_at, p.deleted_at,
 	p.video_number, p.box_name, p.category, p.wallpaper, p.species, p.backdrop, p.facility,
 	p.country, p.region, p.views, p.saves`
+
+// terminalHeaderColumnsP is the narrow projection consumed by
+// header browsing (list and top): exactly the scalar/profile
+// fields terminalHeaderFromRow and the list cursors read, never
+// the payload or digests. Full payload columns are loaded only
+// by the authorized detail/receipt paths.
+const terminalHeaderColumnsP = `p.id, p.kind, p.profile_json, p.video_number,
+	p.box_name, p.category, p.wallpaper, p.species, p.backdrop, p.facility,
+	p.views, p.saves, p.created_at`
+
+// scanTerminalHeader scans one terminalHeaderColumnsP row into
+// the header subset of terminalPublicationRow.
+func scanTerminalHeader(row interface{ Scan(dest ...any) error }) (terminalPublicationRow, error) {
+	var pub terminalPublicationRow
+	err := row.Scan(
+		&pub.id, &pub.kind, &pub.profileJSON, &pub.videoNumber,
+		&pub.boxName, &pub.category, &pub.wallpaper, &pub.species,
+		&pub.backdrop, &pub.facility, &pub.views, &pub.saves, &pub.createdAt)
+	if err != nil {
+		return terminalPublicationRow{}, err
+	}
+	return pub, nil
+}
 
 func scanTerminalPublication(row interface{ Scan(dest ...any) error }) (terminalPublicationRow, error) {
 	var pub terminalPublicationRow
@@ -1187,7 +1210,7 @@ func (s *Server) publishTerminalBox(w http.ResponseWriter, r *http.Request) {
 	key := r.Header.Get("Idempotency-Key")
 	budget := storageBudget(s.cfg.StorageBudgetBytes)
 	requestHash := sha256.Sum256(rawBody)
-	reply, writeErr := s.writeOnce(r.Context(), p, http.MethodPost, r.URL.Path, key, rawBody, true, func(tx *sql.Tx) (mutationReply, error) {
+	reply, writeErr := s.writeOnce(r.Context(), p, http.MethodPost, r.URL.Path, key, rawBody, receiptDomainOwned, func(tx *sql.Tx) (mutationReply, error) {
 		ctx := r.Context()
 		profile, profileErr := publicTrainerProfileTx(ctx, tx, p.accountID, profileInput)
 		if profileErr != nil {
@@ -1257,7 +1280,7 @@ func (s *Server) publishTerminalDressUp(w http.ResponseWriter, r *http.Request) 
 	key := r.Header.Get("Idempotency-Key")
 	budget := storageBudget(s.cfg.StorageBudgetBytes)
 	requestHash := sha256.Sum256(rawBody)
-	reply, writeErr := s.writeOnce(r.Context(), p, http.MethodPost, r.URL.Path, key, rawBody, true, func(tx *sql.Tx) (mutationReply, error) {
+	reply, writeErr := s.writeOnce(r.Context(), p, http.MethodPost, r.URL.Path, key, rawBody, receiptDomainOwned, func(tx *sql.Tx) (mutationReply, error) {
 		ctx := r.Context()
 		profile, profileErr := publicTrainerProfileTx(ctx, tx, p.accountID, profileInput)
 		if profileErr != nil {
@@ -1326,7 +1349,7 @@ func (s *Server) publishTerminalVideo(w http.ResponseWriter, r *http.Request) {
 	key := r.Header.Get("Idempotency-Key")
 	budget := storageBudget(s.cfg.StorageBudgetBytes)
 	requestHash := sha256.Sum256(rawBody)
-	reply, writeErr := s.writeOnce(r.Context(), p, http.MethodPost, r.URL.Path, key, rawBody, true, func(tx *sql.Tx) (mutationReply, error) {
+	reply, writeErr := s.writeOnce(r.Context(), p, http.MethodPost, r.URL.Path, key, rawBody, receiptDomainOwned, func(tx *sql.Tx) (mutationReply, error) {
 		ctx := r.Context()
 		profile, profileErr := publicTrainerProfileTx(ctx, tx, p.accountID, profileInput)
 		if profileErr != nil {
@@ -1650,7 +1673,7 @@ func (s *Server) listTerminalPublications(w http.ResponseWriter, r *http.Request
 		return
 	}
 	now := s.now().Unix()
-	sqlQuery := `SELECT ` + terminalPublicationColumnsP + `
+	sqlQuery := `SELECT ` + terminalHeaderColumnsP + `
 		FROM terminal_publications p
 		JOIN account_moderation m ON m.account_id = p.owner_account_id AND m.banned_at IS NULL
 		WHERE p.kind = ? AND p.deleted_at IS NULL AND p.expires_at > ?`
@@ -1733,21 +1756,27 @@ func (s *Server) listTerminalPublications(w http.ResponseWriter, r *http.Request
 		s.writeError(w, r, unavailableError())
 		return
 	}
-	defer func() { _ = rows.Close() }()
 	var pubs []terminalPublicationRow
+	var scanErr error
 	for rows.Next() {
-		pub, scanErr := scanTerminalPublication(rows)
-		if scanErr != nil {
-			s.log.Error("list terminal publications scan failed",
-				slog.String("request_id", requestIDFrom(r)), slog.String("error", scanErr.Error()))
-			s.writeError(w, r, unavailableError())
-			return
+		pub, err := scanTerminalHeader(rows)
+		if err != nil {
+			scanErr = err
+			break
 		}
 		pubs = append(pubs, pub)
 	}
-	if err := rows.Err(); err != nil {
+	rowErr := rows.Err()
+	_ = rows.Close()
+	if scanErr != nil {
+		s.log.Error("list terminal publications scan failed",
+			slog.String("request_id", requestIDFrom(r)), slog.String("error", scanErr.Error()))
+		s.writeError(w, r, unavailableError())
+		return
+	}
+	if rowErr != nil {
 		s.log.Error("list terminal publications failed",
-			slog.String("request_id", requestIDFrom(r)), slog.String("error", err.Error()))
+			slog.String("request_id", requestIDFrom(r)), slog.String("error", rowErr.Error()))
 		s.writeError(w, r, unavailableError())
 		return
 	}
@@ -1971,7 +2000,7 @@ func (s *Server) listTerminalTopVideos(w http.ResponseWriter, r *http.Request) {
 	}
 	queryArgs := append([]any{now}, args...)
 	rows, err := s.db.QueryContext(r.Context(),
-		`SELECT p.`+strings.ReplaceAll(terminalPublicationColumns, ", ", ", p.")+`
+		`SELECT `+terminalHeaderColumnsP+`
 		 FROM terminal_publications p
 		 JOIN account_moderation m ON m.account_id = p.owner_account_id AND m.banned_at IS NULL
 		 WHERE p.kind = 'video' AND p.deleted_at IS NULL AND p.expires_at > ? `+facilityClause+`
@@ -1982,21 +2011,27 @@ func (s *Server) listTerminalTopVideos(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, unavailableError())
 		return
 	}
-	defer func() { _ = rows.Close() }()
 	var pubs []terminalPublicationRow
+	var scanErr error
 	for rows.Next() {
-		pub, scanErr := scanTerminalPublication(rows)
-		if scanErr != nil {
-			s.log.Error("list top terminal videos scan failed",
-				slog.String("request_id", requestIDFrom(r)), slog.String("error", scanErr.Error()))
-			s.writeError(w, r, unavailableError())
-			return
+		pub, err := scanTerminalHeader(rows)
+		if err != nil {
+			scanErr = err
+			break
 		}
 		pubs = append(pubs, pub)
 	}
-	if err := rows.Err(); err != nil {
+	rowErr := rows.Err()
+	_ = rows.Close()
+	if scanErr != nil {
+		s.log.Error("list top terminal videos scan failed",
+			slog.String("request_id", requestIDFrom(r)), slog.String("error", scanErr.Error()))
+		s.writeError(w, r, unavailableError())
+		return
+	}
+	if rowErr != nil {
 		s.log.Error("list top terminal videos failed",
-			slog.String("request_id", requestIDFrom(r)), slog.String("error", err.Error()))
+			slog.String("request_id", requestIDFrom(r)), slog.String("error", rowErr.Error()))
 		s.writeError(w, r, unavailableError())
 		return
 	}
@@ -2044,7 +2079,7 @@ func (s *Server) deleteTerminalPublication(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	key := r.Header.Get("Idempotency-Key")
-	reply, writeErr := s.writeOnce(r.Context(), p, http.MethodDelete, r.URL.Path, key, []byte("{}"), true, func(tx *sql.Tx) (mutationReply, error) {
+	reply, writeErr := s.writeOnce(r.Context(), p, http.MethodDelete, r.URL.Path, key, []byte("{}"), receiptFull, func(tx *sql.Tx) (mutationReply, error) {
 		ctx := r.Context()
 		row := tx.QueryRowContext(ctx,
 			"SELECT "+terminalPublicationColumns+" FROM terminal_publications WHERE "+column+" = ? AND kind = ?",
@@ -2132,7 +2167,7 @@ func (s *Server) recordTerminalMark(w http.ResponseWriter, r *http.Request, kind
 	}
 	key := r.Header.Get("Idempotency-Key")
 	budget := storageBudget(s.cfg.StorageBudgetBytes)
-	reply, writeErr := s.writeOnce(r.Context(), p, http.MethodPost, r.URL.Path, key, rawBody, true, func(tx *sql.Tx) (mutationReply, error) {
+	reply, writeErr := s.writeOnce(r.Context(), p, http.MethodPost, r.URL.Path, key, rawBody, receiptFull, func(tx *sql.Tx) (mutationReply, error) {
 		ctx := r.Context()
 		row := tx.QueryRowContext(ctx,
 			"SELECT "+terminalPublicationColumns+" FROM terminal_publications WHERE "+column+" = ? AND kind = ?",

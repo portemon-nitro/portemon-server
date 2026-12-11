@@ -389,7 +389,7 @@ func (s *Server) submitTerminalRankings(w http.ResponseWriter, r *http.Request, 
 	}
 	key := r.Header.Get("Idempotency-Key")
 	budget := storageBudget(s.cfg.StorageBudgetBytes)
-	reply, writeErr := s.writeOnce(r.Context(), p, r.Method, r.URL.Path, key, rawBody, true, func(tx *sql.Tx) (mutationReply, error) {
+	reply, writeErr := s.writeOnce(r.Context(), p, r.Method, r.URL.Path, key, rawBody, receiptFull, func(tx *sql.Tx) (mutationReply, error) {
 		ctx := r.Context()
 		profile, profileErr := publicTrainerProfileTx(ctx, tx, p.accountID, *req.Profile)
 		if profileErr != nil {
@@ -488,7 +488,7 @@ func (s *Server) putTerminalGeonet(w http.ResponseWriter, r *http.Request) {
 	}
 	key := r.Header.Get("Idempotency-Key")
 	budget := storageBudget(s.cfg.StorageBudgetBytes)
-	reply, writeErr := s.writeOnce(r.Context(), p, http.MethodPut, r.URL.Path, key, rawBody, true, func(tx *sql.Tx) (mutationReply, error) {
+	reply, writeErr := s.writeOnce(r.Context(), p, http.MethodPut, r.URL.Path, key, rawBody, receiptFull, func(tx *sql.Tx) (mutationReply, error) {
 		ctx := r.Context()
 		now := s.now().Unix()
 		if *req.Country == 0 {

@@ -125,17 +125,26 @@ than retained by backing arrays, and the container carries
 `GOMEMLIMIT` plus operator-set memory/CPU ceilings so admission
 refuses gracefully instead of relying on OOM. Admission failures
 happen *before* side effects: mutation-receipt growth is
-admitted inside the mutation transaction (domain-owned
-operations store only a compact hash binding and skip it when
-the budgets refuse, returning the committed domain reply),
+admitted inside the mutation transaction. Receipt replay
+without a stored response body is reserved for operations
+whose durable domain row is the immutable decision for the
+request and itself binds the owner and exact request hash
+(publications, gift entitlements, tower records); their
+compact hash binding may be skipped on quota/reserve refusal
+because the domain row carries the binding, but never on a
+real storage error. Mutable operations never re-execute on a
+retry: they keep full bounded receipts. Save deletion, a
+storage-releasing operation, admits its receipt against the
+small emergency reserve and net charge reduction, so
+reclamation stays possible below the discretionary floor.
 `withReceipt` releases its
 reservation on every exit path including panic, quota checks
 cover every charged account, and the physical free-space
 reserve gates every persistent-growth path (identities, friend
 edges, playthroughs, save versions, trade reservations/offers)
 with per-operation headroom — while revocation, recovery (small
-emergency floor), and terminal transitions stay possible below
-the discretionary reserve.
+emergency floor), save deletion (same floor), and terminal
+transitions stay possible below the discretionary reserve.
 
 The image, the persistent data mount, and every one-off
 lifecycle container share one numeric identity, uid/gid

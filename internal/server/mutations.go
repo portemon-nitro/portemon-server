@@ -34,25 +34,53 @@ const receiptRetention = 7 * 24 * time.Hour
 // account and aggregate budgets (see domainChargesTx).
 const mutationReceiptChargeBytes = 4096
 
+// receiptMode selects how writeOnce makes a mutation idempotent.
+// The distinction is ownership, made explicit at every call site:
+// a durable row is not by itself an immutable decision for the
+// current request, so replay-without-stored-bytes is only sound
+// when fn resolves reading an already-committed immutable
+// decision, never when it would re-execute a new effect.
+type receiptMode int
+
+const (
+	// receiptFull stores the bounded response body with the
+	// request-hash binding. A retry replays the stored reply
+	// without running fn; the same key with different bytes
+	// always conflicts. Mandatory for small mutable operations
+	// (Geonet, rankings, terminal marks/deletion) whose response
+	// is tiny and whose effect must never re-run on a retry.
+	receiptFull receiptMode = iota
+	// receiptDomainOwned is for operations whose own durable row
+	// is the immutable decision for this request identity and
+	// binds the owner and exact request hash (a terminal
+	// publication row, a gift entitlement, a tower challenge /
+	// result / abandon record): fn re-derives the reply from
+	// that record and must be inert when the decision already
+	// exists. The receipt row keeps only the hash binding, with
+	// no response body, so a known replay never needs new
+	// storage; when quota or reserve refusal blocks the compact
+	// row, the reply still commits because the domain row itself
+	// carries the binding. Any other admission failure (a real
+	// database error) aborts the transaction.
+	receiptDomainOwned
+	// receiptReclamation is a full receipt for a
+	// storage-releasing operation (save deletion). Admission
+	// uses the small emergency reserve instead of the
+	// discretionary floor, and a deletion that genuinely reduces
+	// logical usage is admitted even when the account or
+	// aggregate is already over its normal budget, so reclaiming
+	// storage stays possible exactly when it is needed.
+	receiptReclamation
+)
+
 // writeOnce runs fn inside one transaction together with its durable
 // receipt. A repeated request with the same scope, key, and exact
-// body replays the stored reply; the same key with different bytes
-// conflicts. Receipts older than the retention window are treated as
-// absent at lookup, so the underlying guards decide instead.
-//
-// When domainOwned is set, the durable domain record, not the
-// receipt, owns the response (a publication row, a gift receipt, a
-// tower challenge, an upserted ranking row, and so on): the stored
-// receipt keeps only the request hash binding the key, with no
-// response body, and an exact-key retry re-derives the reply from
-// the domain record through fn. The compact row is inserted only
-// when the shared budgets and the physical reserve admit it; when
-// they do not, the already-committed domain reply is returned
-// without growing storage, so a known replay never fails on
-// receipt growth. Ordinary operations keep a full-body receipt,
-// whose bytes plus its fixed charge are admitted in this same
-// transaction before the mutation commits.
-func (s *Server) writeOnce(ctx context.Context, p principal, method, path, key string, rawBody []byte, domainOwned bool, fn func(*sql.Tx) (mutationReply, error)) (mutationReply, error) {
+// body replays the stored reply (receiptFull/receiptReclamation) or
+// re-derives it from the immutable domain record (receiptDomainOwned);
+// the same key with different bytes conflicts. Receipts older than
+// the retention window are treated as absent at lookup, so the
+// underlying guards decide instead.
+func (s *Server) writeOnce(ctx context.Context, p principal, method, path, key string, rawBody []byte, mode receiptMode, fn func(*sql.Tx) (mutationReply, error)) (mutationReply, error) {
 	if !canonicalUUID(key) {
 		return mutationReply{}, invalidRequest("idempotency key must be a canonical UUID")
 	}
@@ -87,7 +115,7 @@ func (s *Server) writeOnce(ctx context.Context, p principal, method, path, key s
 					return conflictError("idempotency_conflict", "idempotency key was used with different request bytes")
 				}
 				bindingSeen = true
-				if !domainOwned && len(storedBody) > 0 {
+				if mode != receiptDomainOwned && len(storedBody) > 0 {
 					reply = mutationReply{status: storedStatus, body: storedBody}
 					return nil
 				}
@@ -102,6 +130,16 @@ func (s *Server) writeOnce(ctx context.Context, p principal, method, path, key s
 		} else if !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
+		// Reclamation admission compares the post-mutation charge
+		// against the pre-mutation one, captured before fn runs.
+		var beforeAccount, beforeGlobal int64
+		if mode == receiptReclamation {
+			var chargeErr error
+			beforeAccount, beforeGlobal, chargeErr = domainChargesTx(ctx, tx, p.accountID)
+			if chargeErr != nil {
+				return chargeErr
+			}
+		}
 		result, cbErr := fn(tx)
 		if cbErr != nil {
 			return cbErr
@@ -109,36 +147,47 @@ func (s *Server) writeOnce(ctx context.Context, p principal, method, path, key s
 		if status := result.status; status == 0 {
 			result.status = http.StatusOK
 		}
-		if domainOwned {
+		if mode == receiptDomainOwned {
 			if !bindingSeen {
-				// Compact hash-binding row only. When the shared
-				// budgets or the physical reserve refuse it, the
-				// domain reply still commits and returns: the
-				// domain record is the durable owner, and a
-				// later exact retry re-derives the same reply.
-				if admitErr := s.receiptAdmissionTx(ctx, tx, p.accountID, mutationReceiptChargeBytes, metadataGrowthHeadroom); admitErr == nil {
+				// Compact hash-binding row only. Quota or reserve
+				// refusal is the one admissible skip: the domain
+				// row already binds this key's request bytes, and
+				// an exact retry re-derives the same reply from it.
+				// Any other admission failure is a real storage
+				// error and aborts, never a silent success.
+				admitErr := s.receiptAdmissionTx(ctx, tx, p.accountID, mutationReceiptChargeBytes, metadataGrowthHeadroom)
+				if admitErr == nil {
 					if _, execErr := tx.ExecContext(ctx,
 						`INSERT INTO mutation_receipts (account_id, device_id, method, path, "key", request_hash, status, response, created_at)
 						 VALUES (?, ?, ?, ?, ?, ?, ?, X'', ?)`,
 						p.accountID, p.deviceID, method, path, key, requestHash[:], result.status, now); execErr != nil {
 						return execErr
 					}
+				} else if !isQuotaRefusal(admitErr) {
+					return admitErr
 				}
 			}
 			reply = result
 			return nil
 		}
-		// Full-body receipt: its growth is admitted in this
-		// transaction (physical reserve for the body, shared
-		// logical budgets for body plus fixed charge) before
-		// the mutation commits, so a committed operation never
-		// leaves an uncharged receipt behind.
-		if err := s.receiptAdmissionTx(ctx, tx, p.accountID, mutationReceiptChargeBytes+int64(len(result.body)), int64(len(result.body))); err != nil {
+		charge := int64(mutationReceiptChargeBytes) + int64(len(result.body))
+		if mode == receiptReclamation {
+			if err := s.reclamationAdmissionTx(ctx, tx, p.accountID, charge, beforeAccount, beforeGlobal); err != nil {
+				return err
+			}
+		} else if err := s.receiptAdmissionTx(ctx, tx, p.accountID, charge, int64(len(result.body))); err != nil {
+			// Full-body receipt: its growth is admitted in this
+			// transaction (physical reserve for the body, shared
+			// logical budgets for body plus fixed charge) before
+			// the mutation commits, so a committed operation never
+			// leaves an uncharged receipt behind.
 			return err
 		}
 		if _, execErr := tx.ExecContext(ctx,
 			`INSERT INTO mutation_receipts (account_id, device_id, method, path, "key", request_hash, status, response, created_at)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+			 ON CONFLICT (account_id, device_id, method, path, "key") DO UPDATE SET
+			   status = excluded.status, response = excluded.response, created_at = excluded.created_at`,
 			p.accountID, p.deviceID, method, path, key, requestHash[:], result.status, result.body, now); execErr != nil {
 			return execErr
 		}
@@ -169,6 +218,36 @@ func mutationReceiptChargesTx(ctx context.Context, tx *sql.Tx, accountID string)
 		return 0, 0, err
 	}
 	return accountBytes, globalBytes, nil
+}
+
+// isQuotaRefusal reports whether an admission failure is a
+// budget/reserve refusal (a typed quota error) rather than a
+// real storage failure.
+func isQuotaRefusal(err error) bool {
+	var apiErr *apiError
+	return errors.As(err, &apiErr) && apiErr.Code == "quota_exceeded"
+}
+
+// reclamationAdmissionTx admits the receipt of a
+// storage-releasing mutation: the small emergency reserve must
+// hold, and either the post-mutation charges plus the receipt
+// fit the normal budgets, or the mutation genuinely reduced
+// both charges relative to before it ran.
+func (s *Server) reclamationAdmissionTx(ctx context.Context, tx *sql.Tx, accountID string, charge, beforeAccount, beforeGlobal int64) error {
+	if err := s.checkEmergencyReserve(); err != nil {
+		return err
+	}
+	accountBytes, globalBytes, err := domainChargesTx(ctx, tx, accountID)
+	if err != nil {
+		return err
+	}
+	if accountBytes+charge <= maxAccountPayload && globalBytes+charge <= storageBudget(s.cfg.StorageBudgetBytes) {
+		return nil
+	}
+	if accountBytes+charge <= beforeAccount && globalBytes+charge <= beforeGlobal {
+		return nil
+	}
+	return quotaError("storage budget reached")
 }
 
 // receiptAdmissionTx is the single growth gate for receipt rows,

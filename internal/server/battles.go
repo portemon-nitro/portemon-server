@@ -530,7 +530,7 @@ func (s *Server) freezeAborted(b *battle, reason string) {
 // appended and the operation finishes in the same manager-lock
 // transition, so no participant stream can disagree with the
 // result frozen immediately afterwards.
-func (s *Server) publishBattleTerminal(binding sessionBinding, reservation sessionReservation, payload []byte) error {
+func (s *Server) publishBattleTerminal(binding sessionBinding, reservation sessionReservation, payload []byte, battleID string, result battleResult) error {
 	if !validEventPayload(payload) {
 		return invalidRequest("event payload must be a bounded JSON object")
 	}
@@ -566,16 +566,15 @@ func (s *Server) publishBattleTerminal(binding sessionBinding, reservation sessi
 	sess.reservation = nil
 	if sess.contract.Kind == "frontier" && sess.frontier != nil {
 		ch := sess.frontier
-		var terminal battleTerminalEvent
-		decodeErr := json.Unmarshal(payload, &terminal)
-		result := cloneBattleResult(terminal.Result)
+		// The typed result and battle id come straight from the
+		// producer that encoded payload; no decode round-trip.
+		result = cloneBattleResult(result)
 		ch.lastBattleResult = &result
 		indexText := ""
 		if ch.agreedNext != nil && ch.agreedNext.Kind == "battle" {
 			indexText = ch.agreedNext.BattleIndex
 		}
-		battleID := terminal.BattleID
-		if decodeErr == nil && result.Status == "finished" && ch.phase != frontierPhaseTerminal {
+		if result.Status == "finished" && ch.phase != frontierPhaseTerminal {
 			// A normal child releases the reservation and the
 			// challenge advances; the session stays active for
 			// the next facility barrier or child.
@@ -668,7 +667,7 @@ func (s *Server) terminateBattle(b *battle, status, reason string, winnerSide *i
 		s.freezeAborted(b, "session_closed")
 		return err
 	}
-	if pubErr := s.publishBattleTerminal(binding, reservation, payload); pubErr != nil {
+	if pubErr := s.publishBattleTerminal(binding, reservation, payload, battleID, candidate); pubErr != nil {
 		s.freezeAborted(b, "session_closed")
 		return pubErr
 	}

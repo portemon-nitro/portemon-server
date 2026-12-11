@@ -191,7 +191,7 @@ func syntheticEggGift() *giftDefinition {
 				IsEgg:                boolPtr(true),
 				FatefulEncounter:     boolPtr(true),
 				GenderPolicy:         &giftFixedValuePolicy{Mode: "fixed", Value: intPtr(2)},
-				AbilityPolicy:        &giftAbilityPolicy{Mode: "any_12", AbilityID: intPtr(67)},
+				AbilityPolicy:        &giftAbilityPolicy{Mode: "any_12", AbilityID: intPtr(93)},
 				NaturePolicy:         &giftFixedValuePolicy{Mode: "random_anti_shiny"},
 				PIDPolicy:            &giftPIDPolicy{Mode: "random_anti_shiny"},
 				ShinyPolicy:          &giftShinyPolicy{Mode: "random"},
@@ -511,8 +511,12 @@ func TestGiftCatalogIncludesRangerManaphyEgg(t *testing.T) {
 		t.Fatal(err)
 	}
 	policy, ok := snapshot["ability_policy"].(map[string]any)
-	if !ok || policy["mode"] != "any_12" || policy["ability_id"] != float64(67) {
-		t.Errorf("ranger egg ability policy = %v, want mode any_12 with ability_id 67 (Hydration)", snapshot["ability_policy"])
+	// Hydration is ability 93 in the pinned HGSS constants
+	// (ABILITY_HYDRATION 93; 67 is ABILITY_TORRENT), and it is
+	// Manaphy's only ability, synthesized by the pinned PKHeX
+	// PGT ManaphyEgg conversion.
+	if !ok || policy["mode"] != "any_12" || policy["ability_id"] != float64(93) {
+		t.Errorf("ranger egg ability policy = %v, want mode any_12 with ability_id 93 (Hydration)", snapshot["ability_policy"])
 	}
 	scheduled := false
 	for _, id := range catalog.revisions[len(catalog.revisions)-1].OrderedGiftIDs {

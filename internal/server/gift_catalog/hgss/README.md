@@ -34,6 +34,26 @@ to verify reproducibility:
         --archive-sha256 c2fdc22017e806bf4182461b1f5319dd45d1fd95e5e8ae8619864c267c1d8fe0 \
         --out internal/server/gift_catalog/hgss
 
+Distributions with no archived card (currently the Ranger Manaphy
+Egg) are first-class curated source input in
+`scripts/gift_supplement.json`: the extractor merges them into the
+generated catalog deterministically, recomputes their template
+digests, and records them under `supplemental_sources` in the
+manifest as a separate classification — never as a fabricated
+archive path or hash. The 603-path archive accounting is
+unchanged by supplements. A rebuild therefore reproduces the
+committed `templates.json` and `manifest.json` byte-for-byte,
+including the egg, whose ability is 93 (Hydration, Manaphy's
+only ability; 67 is Torrent) per the pinned PKHeX PGT ManaphyEgg
+conversion and HGSS constants.
+
+Rebuilding preserves an existing `rotation.json` in the output
+directory verbatim (after validating its gift IDs against the
+generated set): effective schedule revisions are operational
+history, not extraction output, and are never rewritten by a
+rebuild. Into a directory with no rotation yet, the extractor
+writes the default single-revision schedule.
+
 The decoder implements the PGT/PCD semantics directly: WC4 files in
 the archive carry the PK4 template already decoded, while an
 encrypted (PCD-form) template is decrypted exactly once. The stored

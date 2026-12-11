@@ -273,7 +273,7 @@ func (s *Server) claimGift(w http.ResponseWriter, r *http.Request, playthroughID
 		return
 	}
 	budget := storageBudget(s.cfg.StorageBudgetBytes)
-	reply, writeErr := s.writeOnce(r.Context(), p, http.MethodPost, r.URL.Path, key, rawBody, true, func(tx *sql.Tx) (mutationReply, error) {
+	reply, writeErr := s.writeOnce(r.Context(), p, http.MethodPost, r.URL.Path, key, rawBody, receiptDomainOwned, func(tx *sql.Tx) (mutationReply, error) {
 		ctx := r.Context()
 		// An existing receipt is the entitlement: replay it before
 		// any schedule, quota, reserve, or deleted-save check.
@@ -514,39 +514,56 @@ func (s *Server) listGiftReceipts(w http.ResponseWriter, r *http.Request, playth
 		s.writeError(w, r, unavailableError())
 		return
 	}
-	defer func() { _ = rows.Close() }()
-	out := giftListResponse{Gifts: []giftReceiptHeader{}}
-	var lastCreated, lastWeek int64
-	var lastGift string
-	fetched := int64(0)
+	// Consume the whole bounded result set and close it before
+	// any response is written: the single SQLite connection must
+	// never be held across network delivery, including on error
+	// paths. The cursor is derived from the last emitted row,
+	// never from the lookahead row.
+	type giftRow struct {
+		header    giftReceiptHeader
+		week      int64
+		createdAt int64
+	}
+	var fetched []giftRow
+	var scanErr error
 	for rows.Next() {
-		var header giftReceiptHeader
+		var row giftRow
 		var digest []byte
-		if scanErr := rows.Scan(&header.GiftID, &header.PlaythroughID, &header.VariantID,
-			&lastWeek, &header.RotationRevision, &lastCreated, &digest); scanErr != nil {
-			s.log.Error("list gift receipts scan failed",
-				slog.String("request_id", requestIDFrom(r)), slog.String("error", scanErr.Error()))
-			s.writeError(w, r, unavailableError())
-			return
-		}
-		fetched++
-		if fetched > limit {
+		if err := rows.Scan(&row.header.GiftID, &row.header.PlaythroughID, &row.header.VariantID,
+			&row.week, &row.header.RotationRevision, &row.createdAt, &digest); err != nil {
+			scanErr = err
 			break
 		}
-		header.Week = strconv.FormatInt(lastWeek, 10)
-		header.CreatedAt = formatUnix(lastCreated)
-		header.TemplateSHA256 = hex.EncodeToString(digest)
-		lastGift = header.GiftID
-		out.Gifts = append(out.Gifts, header)
+		row.header.Week = strconv.FormatInt(row.week, 10)
+		row.header.CreatedAt = formatUnix(row.createdAt)
+		row.header.TemplateSHA256 = hex.EncodeToString(digest)
+		fetched = append(fetched, row)
 	}
-	if err := rows.Err(); err != nil {
-		s.log.Error("list gift receipts failed",
-			slog.String("request_id", requestIDFrom(r)), slog.String("error", err.Error()))
+	rowErr := rows.Err()
+	_ = rows.Close()
+	if scanErr != nil {
+		s.log.Error("list gift receipts scan failed",
+			slog.String("request_id", requestIDFrom(r)), slog.String("error", scanErr.Error()))
 		s.writeError(w, r, unavailableError())
 		return
 	}
-	if fetched > limit && len(out.Gifts) > 0 {
-		cursor := encodeGiftCursor(lastCreated, lastWeek, lastGift)
+	if rowErr != nil {
+		s.log.Error("list gift receipts failed",
+			slog.String("request_id", requestIDFrom(r)), slog.String("error", rowErr.Error()))
+		s.writeError(w, r, unavailableError())
+		return
+	}
+	out := giftListResponse{Gifts: []giftReceiptHeader{}}
+	hasMore := int64(len(fetched)) > limit
+	if hasMore {
+		fetched = fetched[:limit]
+	}
+	for _, row := range fetched {
+		out.Gifts = append(out.Gifts, row.header)
+	}
+	if hasMore && len(fetched) > 0 {
+		last := fetched[len(fetched)-1]
+		cursor := encodeGiftCursor(last.createdAt, last.week, last.header.GiftID)
 		out.NextAfter = &cursor
 	}
 	s.writeJSON(w, r, http.StatusOK, out)

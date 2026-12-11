@@ -1,0 +1,109 @@
+{
+ "description": "Curated supplemental gift records merged into the generated catalog by scripts/extract_gift_catalog.py. These distributions have no standalone archived card in the pinned EventsGallery tarball, so they are maintained here as first-class source input instead of hand-edited into generated output. Archive-path accounting in manifest.json is unchanged by supplements.",
+ "gifts": [
+  {
+   "campaign": "Pokemon Ranger Manaphy Egg",
+   "canonical_variant_id": "eng",
+   "gift_id": "ranger-manaphy-egg",
+   "gift_type_detail": "ManaphyEgg",
+   "kind": "egg",
+   "variants": [
+    {
+     "compatibility": 384,
+     "filename_game_mask": null,
+     "gift_type_detail": "ManaphyEgg",
+     "language": "eng",
+     "original_card_id": 0,
+     "provenance": "reconstructed companion-game distribution (Pokemon Ranger Manaphy Egg; no standalone archived card): species 490, recipient trainer/language/origin, random PID/IV/nature following the pinned PKHeX PGT ManaphyEgg conversion (cd20cbed02fb817663cd52ee711418a5d4563a4c) and the pinned HGSS GiveEgg/ManaphyEgg path (pokeheartgold 6d2947303134256e90144b6aaedc5c3cf6a593d2); ability 93 Hydration (ABILITY_HYDRATION; 67 is ABILITY_TORRENT) is Manaphy's only ability",
+     "source_card_id": 0,
+     "source_region": "eng",
+     "template": {
+      "ability_policy": {
+       "ability_id": 93,
+       "mode": "any_12"
+      },
+      "ball_dppt": 4,
+      "ball_hgss": 4,
+      "ball_id": 4,
+      "contest": {},
+      "egg_location_effective": 3001,
+      "egg_location_source": 1,
+      "evs": {},
+      "fateful_encounter": true,
+      "form": 0,
+      "friendship": 120,
+      "gender_policy": {
+       "mode": "fixed",
+       "value": 2
+      },
+      "held_item_id": 0,
+      "is_egg": true,
+      "iv_policy": {
+       "mode": "random"
+      },
+      "language_policy": {
+       "mode": "fixed",
+       "value": "recipient"
+      },
+      "level": 1,
+      "met_level": 0,
+      "met_location_effective": null,
+      "met_location_source": 0,
+      "moves": [
+       {
+        "move_id": 294,
+        "pp": 20,
+        "pp_ups": 0
+       },
+       {
+        "move_id": 145,
+        "pp": 30,
+        "pp_ups": 0
+       },
+       {
+        "move_id": 346,
+        "pp": 15,
+        "pp_ups": 0
+       }
+      ],
+      "nature_policy": {
+       "mode": "random"
+      },
+      "nickname_policy": {
+       "is_nicknamed": false,
+       "mode": "template",
+       "value": ""
+      },
+      "origin_version": "unspecified",
+      "origin_version_id": 0,
+      "original_trainer_policy": {
+       "mode": "recipient"
+      },
+      "pid_policy": {
+       "mode": "random"
+      },
+      "ribbons": [],
+      "shiny_policy": {
+       "mode": "random"
+      },
+      "species_id": 490
+     },
+     "template_game_family": "hgss",
+     "variant_id": "eng"
+    }
+   ]
+  }
+ ],
+ "sources": [
+  {
+   "classification": "reconstructed companion-game distribution (no archived card)",
+   "evidence": [
+    "Pinned PKHeX PGT.cs ManaphyEgg conversion synthesizes Hydration (ability 93) for species 490; ABILITY_TORRENT is 67 and ABILITY_HYDRATION is 93 in the pinned HGSS include/constants/abilities.h",
+    "Pinned HGSS src/scrcmd_mystery_gift.c MGGive_ManaphyEgg calls GiveEgg rather than the ordinary mon conversion; recipient determines trainer, language, origin version, PID and IVs",
+    "Pokemon Ranger (Shadows of Almia / Guardian Signs) Manaphy Egg reward as the companion-game distribution"
+   ],
+   "gift_id": "ranger-manaphy-egg",
+   "source": "curated supplement scripts/gift_supplement.json; not an archive path and carrying no archive hash"
+  }
+ ]
+}

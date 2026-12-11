@@ -111,11 +111,17 @@ type giftFixedValuePolicy struct {
 }
 
 // giftAbilityPolicy separates the raw historical ability id stored
-// in the source template from the generation permission: in Gen
-// IV the ability slot follows the generated PID's low bit (a
-// fixed PID therefore fixes the slot, a generated PID leaves the
-// slot to the generated parity), and the Ranger Manaphy egg may
-// take either slot of its single-ability species.
+// in the source template from the derived slot permission. The
+// raw ability_id is authoritative for ordinary historical mon
+// conversion: the pinned HGSS conversion selects the PID and
+// recalculates gender without re-deriving the ability, and the
+// pinned PKHeX PGT conversion likewise retains the forced
+// ability when generating a new PID. The mode is derived
+// metadata describing which slot that raw id occupies for a
+// fixed PID (or, for a generated PID, the nominal slot
+// permission); a generator must not override ability_id from
+// the mode. The Ranger Manaphy egg takes either slot of its
+// single-ability species.
 type giftAbilityPolicy struct {
 	Mode      string `json:"mode"`
 	AbilityID *int   `json:"ability_id,omitempty"`
@@ -475,6 +481,12 @@ func validateGiftTemplate(gift *giftDefinition, variant *giftVariant) error {
 	}
 	if gift.GiftTypeDetail == "ManaphyEgg" && t.AbilityPolicy.Mode != "any_12" {
 		return fail("manaphy egg ability policy")
+	}
+	if gift.GiftTypeDetail == "ManaphyEgg" && *t.AbilityPolicy.AbilityID != 93 {
+		// Manaphy's only ability is Hydration, ability 93 in the
+		// pinned HGSS constants (67 is Torrent); the pinned PKHeX
+		// ManaphyEgg conversion synthesizes exactly that ability.
+		return fail("manaphy egg ability id")
 	}
 	pidMode := t.PIDPolicy.Mode
 	switch pidMode {

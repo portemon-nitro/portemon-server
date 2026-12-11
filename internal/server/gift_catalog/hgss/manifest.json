@@ -11116,5 +11116,18 @@
  "pkhex_commit": "cd20cbed02fb817663cd52ee711418a5d4563a4c",
  "rights_disposition": "No LICENSE file exists at the pinned EventsGallery root, so no lawful basis to redistribute raw WC4/PCD blobs or card presentation text was found. This catalog commits only normalized factual generation fields decoded from each source file, with per-path SHA-256 provenance and classification in this manifest.",
  "source_archive": "projectpokemon/EventsGallery",
- "source_commit": "f1f3095183ee54dca63216164adb1f278714ec55"
+ "source_commit": "f1f3095183ee54dca63216164adb1f278714ec55",
+ "supplemental_gift_count": 1,
+ "supplemental_sources": [
+  {
+   "classification": "reconstructed companion-game distribution (no archived card)",
+   "evidence": [
+    "Pinned PKHeX PGT.cs ManaphyEgg conversion synthesizes Hydration (ability 93) for species 490; ABILITY_TORRENT is 67 and ABILITY_HYDRATION is 93 in the pinned HGSS include/constants/abilities.h",
+    "Pinned HGSS src/scrcmd_mystery_gift.c MGGive_ManaphyEgg calls GiveEgg rather than the ordinary mon conversion; recipient determines trainer, language, origin version, PID and IVs",
+    "Pokemon Ranger (Shadows of Almia / Guardian Signs) Manaphy Egg reward as the companion-game distribution"
+   ],
+   "gift_id": "ranger-manaphy-egg",
+   "source": "curated supplement scripts/gift_supplement.json; not an archive path and carrying no archive hash"
+  }
+ ]
 }

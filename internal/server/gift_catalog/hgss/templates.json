@@ -19932,12 +19932,12 @@
      "gift_type_detail": "ManaphyEgg",
      "language": "eng",
      "original_card_id": 0,
-     "provenance": "reconstructed companion-game distribution (Ranger, Shadows of Almia, Guardian Signs share one egg reward); recipient determines trainer, language, version, PID and IVs at generation following the pinned PGT ManaphyEgg conversion; no standalone archived card",
+     "provenance": "reconstructed companion-game distribution (Pokemon Ranger Manaphy Egg; no standalone archived card): species 490, recipient trainer/language/origin, random PID/IV/nature following the pinned PKHeX PGT ManaphyEgg conversion (cd20cbed02fb817663cd52ee711418a5d4563a4c) and the pinned HGSS GiveEgg/ManaphyEgg path (pokeheartgold 6d2947303134256e90144b6aaedc5c3cf6a593d2); ability 93 Hydration (ABILITY_HYDRATION; 67 is ABILITY_TORRENT) is Manaphy's only ability",
      "source_card_id": 0,
      "source_region": "eng",
      "template": {
       "ability_policy": {
-       "ability_id": 67,
+       "ability_id": 93,
        "mode": "any_12"
       },
       "ball_dppt": 4,
@@ -20007,7 +20007,7 @@
       "species_id": 490
      },
      "template_game_family": "hgss",
-     "template_sha256": "912709a7425fecfff6bdfb8e6eda7a5767618fdcbcdb16a7716be1a0254bb5f5",
+     "template_sha256": "9ae8284fe62f16589213d35e2702de231daa4cbd4763c1c55cf4801faff22983",
      "variant_id": "eng"
     }
    ]
