@@ -1,30 +1,61 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Backup workflow: one consistent snapshot uploaded to one
-# encrypted restic repository in Backblaze B2, independent of the
-# host, plus retention maintenance and local status reporting.
+# Optional provider-neutral restic backup workflow: take one
+# consistent application snapshot, upload it to one encrypted
+# restic repository, run retention maintenance, and record local
+# status.
 #
-# The snapshot comes from the application itself: a one-off
-# container from PORTEMON_IMAGE with the data mount and the
-# scheduler staging mount (the deployment contract), or
-# PORTEMON_SERVER_BIN for local use. Restic and B2 credentials
-# stay in this backup execution environment, never in the
-# application container.
+# The durable backup contract owned by the application is the
+# verified local snapshot directory produced by its own
+# `snapshot --output DIR` command (manifest + database, published
+# atomically). This wrapper is only a convenience composition for
+# operators who choose restic as their copy/encryption tool: the
+# operator owns the destination, credentials, schedule, and
+# retention, supplied entirely through the backup execution
+# environment. Nothing here knows about any storage provider, and
+# no backup secret is ever passed to the application container.
 #
 # Modes:
-#   run       snapshot once, upload to B2, record status
-#   maintain  retention/check for the B2 repository
-#   status    print the B2 status record as JSON; nonzero when
+#   run       snapshot once, upload to the configured repository,
+#             record status
+#   maintain  retention/check for the configured repository
+#   status    print the status record as JSON; nonzero when
 #             stale or failed
 #
-# Non-secret configuration (repository URL, expected repository ID,
-# region, credential file locations) is read from the file named by
-# PORTEMON_BACKUP_CONFIG (default /etc/portemon/backup-config) and
-# parsed strictly: exactly the documented b2_* keys. Credential
-# files hold the key ID, secret key, and repository password
-# separately. Secrets are loaded only inside restic invocations
-# and are never passed to the snapshot subprocess.
+# Configuration (all from the environment of the backup execution
+# environment — there is no Portemon backup config file):
+#   PORTEMON_DATA_DIR                  data directory (required)
+#   PORTEMON_BACKUP_REPOSITORY_ID      expected restic repository
+#                                      id (required for run/maintain;
+#                                      verified with `restic cat
+#                                      config` before any upload; a
+#                                      missing repository is never
+#                                      auto-initialized)
+#   RESTIC_REPOSITORY or
+#   RESTIC_REPOSITORY_FILE             restic-native repository
+#                                      location (required)
+#   RESTIC_PASSWORD_FILE /
+#   RESTIC_PASSWORD_COMMAND / ...      restic-native password and
+#                                      backend credentials, inherited
+#                                      from the operator environment
+#   PORTEMON_IMAGE xor
+#   PORTEMON_SERVER_BIN                snapshot source: one-off
+#                                      container from the image, or
+#                                      a local binary (development)
+#   PORTEMON_BACKUP_STATE_DIR /
+#   PORTEMON_BACKUP_STAGING_DIR        scheduler-owned workflow
+#                                      state / staging parent
+#                                      (required in image mode)
+#   PORTEMON_BACKUP_RESERVE_BYTES      staging free-space reserve
+#   PORTEMON_BACKUP_READ_DATA          =1 forces `check --read-data`
+#
+# A local snapshot directory remains a complete backup with no
+# restic at all: copy the completed directory with whatever tool
+# the operator already trusts (NAS, SFTP, S3-compatible storage,
+# their own second disk) and restore it with the image's
+# `restore` command. Never copy the live database/WAL pair as a
+# substitute for the verified snapshot.
 
 fail() {
   printf 'error: %s\n' "$*" >&2
@@ -46,16 +77,16 @@ esac
 
 DATA_DIR="${PORTEMON_DATA_DIR:-}"
 [ -n "$DATA_DIR" ] || fail "PORTEMON_DATA_DIR is required"
-CONFIG_FILE="${PORTEMON_BACKUP_CONFIG:-/etc/portemon/backup-config}"
 # Snapshot run directories live under the staging parent
 # (PORTEMON_BACKUP_STAGING_DIR) in image mode: a
 # scheduler-controlled directory outside the app-owned data
 # mount. Only its runs/ child is handed to the application
 # identity (mode 0700, uid/gid 65532:65532) and mounted — into
-# the one-off snapshot container only — at /snapshot. The
-# serving container never sees the staging parent, and the
-# privileged scheduler never performs ownership changes or
-# recursive operations inside the serving data tree.
+# the one-off snapshot container only, at /snapshot — so the
+# non-root image user can traverse and write it. The serving
+# container never sees the staging parent, and the privileged
+# scheduler never performs ownership changes or recursive
+# operations inside the serving data tree.
 # Binary/local mode defaults to the historical location under
 # the data directory (single-principal developer use only).
 #
@@ -70,6 +101,7 @@ CONFIG_FILE="${PORTEMON_BACKUP_CONFIG:-/etc/portemon/backup-config}"
 STATE_DIR_EXPLICIT="${PORTEMON_BACKUP_STATE_DIR:-}"
 STATE_DIR="${PORTEMON_BACKUP_STATE_DIR:-$DATA_DIR/backup-staging}"
 STATUS_DIR="$STATE_DIR/status"
+STATUS_FILE="$STATUS_DIR/restic.json"
 LOCK_FILE="$STATE_DIR/.backup-workflow.lock"
 STAGING_DIR_EXPLICIT="${PORTEMON_BACKUP_STAGING_DIR:-}"
 STAGING_DIR="${PORTEMON_BACKUP_STAGING_DIR:-$DATA_DIR/backup-staging}"
@@ -99,6 +131,17 @@ CONTAINER_RUNTIME="${PORTEMON_CONTAINER_RUNTIME:-docker}"
 # symlink component must never redirect a privileged
 # operation. These checks run before any lock, directory
 # creation, or container invocation, and fail closed.
+#
+# Disjointness is judged on the resolved roots: the configured
+# data directory may be reached through a host symlink alias,
+# so it is canonicalized before comparison — an alias that
+# resolves onto the state or staging tree overlaps and is
+# refused. The scheduler roots themselves must be real
+# directories with no symlink components, owned by the
+# scheduler's own uid with no group/other access. This proves
+# the configured layout under the supported privilege model; it
+# does not (and cannot, from inside the wrapper) prove mount
+# namespace separation against a hostile host administrator.
 
 is_strict_dir() {
   python3 -c '
@@ -113,6 +156,41 @@ except OSError:
 if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
     sys.exit(1)
 if os.path.realpath(path) != path:
+    sys.exit(1)
+' "$1"
+}
+
+# canonical_dir prints the resolved path of an existing directory.
+canonical_dir() {
+  python3 -c '
+import os, stat, sys
+path = sys.argv[1]
+if not os.path.isabs(path):
+    sys.exit(1)
+try:
+    st = os.stat(path)
+except OSError:
+    sys.exit(1)
+if not stat.S_ISDIR(st.st_mode):
+    sys.exit(1)
+print(os.path.realpath(path))
+' "$1"
+}
+
+# is_scheduler_private_dir: a real directory owned by this
+# process's effective uid with no group/other permissions.
+is_scheduler_private_dir() {
+  python3 -c '
+import os, stat, sys
+try:
+    st = os.lstat(sys.argv[1])
+except OSError:
+    sys.exit(1)
+if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+    sys.exit(1)
+if st.st_uid != os.geteuid():
+    sys.exit(1)
+if stat.S_IMODE(st.st_mode) & 0o077:
     sys.exit(1)
 ' "$1"
 }
@@ -142,68 +220,53 @@ validate_image_mode_paths() {
     fail "PORTEMON_BACKUP_STATE_DIR must be an existing real directory with no symlink components: $STATE_DIR"
   is_strict_dir "$STAGING_DIR" ||
     fail "PORTEMON_BACKUP_STAGING_DIR must be an existing real directory with no symlink components: $STAGING_DIR"
+  # Resolve every root once, before any privileged operation,
+  # and use the resolved forms consistently from here on.
+  DATA_DIR="$(canonical_dir "$DATA_DIR")" ||
+    fail "PORTEMON_DATA_DIR must be an existing directory: $DATA_DIR"
+  STATE_DIR="$(canonical_dir "$STATE_DIR")" ||
+    fail "PORTEMON_BACKUP_STATE_DIR must be an existing directory: $STATE_DIR"
+  STAGING_DIR="$(canonical_dir "$STAGING_DIR")" ||
+    fail "PORTEMON_BACKUP_STAGING_DIR must be an existing directory: $STAGING_DIR"
   ! paths_overlap "$DATA_DIR" "$STATE_DIR" ||
     fail "state directory must be separate from the data directory: $STATE_DIR"
   ! paths_overlap "$DATA_DIR" "$STAGING_DIR" ||
     fail "staging directory must be separate from the data directory: $STAGING_DIR"
   ! paths_overlap "$STATE_DIR" "$STAGING_DIR" ||
     fail "state and staging directories must be separate from each other: $STATE_DIR / $STAGING_DIR"
+  # The roots the scheduler trusts must be its own and private:
+  # an app-owned (or any foreign-owned, group/world-accessible)
+  # directory is a misprovisioned scheduler root, refused
+  # before the lock file or any staging content is created.
+  is_scheduler_private_dir "$STATE_DIR" ||
+    fail "PORTEMON_BACKUP_STATE_DIR must be owned by the backup scheduler uid $(id -u) with mode 0700 (no group/other access): $STATE_DIR"
+  is_scheduler_private_dir "$STAGING_DIR" ||
+    fail "PORTEMON_BACKUP_STAGING_DIR must be owned by the backup scheduler uid $(id -u) with mode 0700 (no group/other access): $STAGING_DIR"
+  STATUS_DIR="$STATE_DIR/status"
+  STATUS_FILE="$STATUS_DIR/restic.json"
+  LOCK_FILE="$STATE_DIR/.backup-workflow.lock"
+  RUNS_DIR="$STAGING_DIR/runs"
 }
 
 if [ -n "$IMAGE" ]; then
   validate_image_mode_paths
 fi
 
+# The repository identity and location come from the operator's
+# own restic environment. This wrapper reads no credential files,
+# injects no provider keys, and passes no scheduler secret to
+# the application snapshot subprocess; restic picks up
+# RESTIC_PASSWORD_FILE / RESTIC_PASSWORD_COMMAND and any
+# backend credentials from its own environment.
+require_restic_config() {
+  [ -n "${PORTEMON_BACKUP_REPOSITORY_ID:-}" ] ||
+    fail "PORTEMON_BACKUP_REPOSITORY_ID is required in the backup environment (the expected restic repository id, from 'restic cat config')"
+  { [ -n "${RESTIC_REPOSITORY:-}" ] || [ -n "${RESTIC_REPOSITORY_FILE:-}" ]; } ||
+    fail "restic repository is not configured: set RESTIC_REPOSITORY or RESTIC_REPOSITORY_FILE in the backup environment (see the restic documentation for the chosen backend)"
+}
+
 now_rfc3339() {
   date -u +%Y-%m-%dT%H:%M:%SZ
-}
-
-declare -A CFG=()
-
-load_config() {
-  [ -f "$CONFIG_FILE" ] || fail "backup config not found: $CONFIG_FILE"
-  local line key value
-  while IFS= read -r line || [ -n "$line" ]; do
-    line="${line%$'\r'}"
-    case "$line" in
-    "" | \#*) continue ;;
-    esac
-    case "$line" in
-    *=*) ;;
-    *) fail "backup config line is not key=value: $line" ;;
-    esac
-    key="${line%%=*}"
-    value="${line#*=}"
-    case "$key" in
-    b2_repository | b2_repository_id | b2_region | b2_key_id_file | b2_secret_key_file | b2_password_file)
-      CFG["${key#b2_}"]="$value"
-      ;;
-    *)
-      fail "backup config has unknown key: $key"
-      ;;
-    esac
-  done <"$CONFIG_FILE"
-  local suffix
-  for suffix in repository repository_id region key_id_file secret_key_file password_file; do
-    [ -n "${CFG[$suffix]:-}" ] || fail "backup config is missing b2_$suffix"
-  done
-}
-
-cfg_get() {
-  printf '%s' "${CFG[$1]:-}"
-}
-
-resolve_cred_file() {
-  case "$1" in
-  /*) printf '%s' "$1" ;;
-  *)
-    if [ -n "${CREDENTIALS_DIRECTORY:-}" ] && [ -f "$CREDENTIALS_DIRECTORY/$1" ]; then
-      printf '%s' "$CREDENTIALS_DIRECTORY/$1"
-    else
-      printf '%s' "$1"
-    fi
-    ;;
-  esac
 }
 
 read_status_field() {
@@ -227,7 +290,7 @@ write_status_record() {
 import json, os, sys
 path, attempt, success, created, snap_id, outcome, error_code, service_id = sys.argv[1:9]
 record = {
-    "target": "b2",
+    "target": "restic",
     "last_attempt_at": attempt or None,
     "last_success_at": success or None,
     "snapshot_created_at": created or None,
@@ -254,8 +317,8 @@ acquire_workflow_lock() {
 # ensure_runs_dir creates the snapshot-output parent under the
 # scheduler-controlled staging directory. In image mode the
 # staging parent was validated above (scheduler-owned, outside
-# the data mount, no symlink components); only this runs/
-# child is handed to the application image identity so the
+# the data mount, no symlink components, resolved); only this
+# runs/ child is handed to the application image identity so the
 # one-off snapshot container can write there. A root scheduler
 # provisions it in one install -d operation (mode + owner
 # together, never a chown through an app-controlled path); a
@@ -294,24 +357,28 @@ ensure_runs_dir() {
 # configured binary directly (the caller runs as the data owner);
 # image mode runs the same CLI in a one-off container with the
 # data directory bind-mounted at /data (live database + the
-# maintenance lock it takes) and the scheduler staging parent
+# maintenance lock it takes) and the app-owned runs/ child
 # bind-mounted at /snapshot — the output mount exists only in
-# this one-off container, never in the serving container. The
-# Go snapshot accepts an arbitrary absolute output directory;
-# its staging sibling is created inside the app-owned runs/
-# child. Image mode always uses the image's own numeric user
-# (65532:65532) — never the scheduler's host uid — and no
-# network: the snapshot needs only the mounted files. The
-# scheduler may be privileged on the host (e.g. root) to read
-# the snapshot files afterwards for upload (after validating
-# they are the expected regular files), but it must never make
-# the application CLI run as itself.
+# this one-off container, never in the serving container, and
+# the scheduler-owned staging parent itself is never mounted:
+# its root-owned 0700 mode would make the mount root
+# untraversable for the non-root image user, while the runs/
+# child it contains is owned by that user. The Go snapshot
+# accepts an arbitrary absolute output directory; its staging
+# sibling is created inside the app-owned runs/ child. Image
+# mode always uses the image's own numeric user (65532:65532) —
+# never the scheduler's host uid — and no network: the snapshot
+# needs only the mounted files. The scheduler may be privileged
+# on the host (e.g. root) to read the snapshot files afterwards
+# for upload (after validating they are the expected regular
+# files), but it must never make the application CLI run as
+# itself.
 snapshot_step() {
   local output_dir="$1"
   if [ -n "$IMAGE" ]; then
     local container_output
     case "$output_dir" in
-    "$RUNS_DIR"/*) container_output="/snapshot/runs/${output_dir#"$RUNS_DIR"/}" ;;
+    "$RUNS_DIR"/*) container_output="/snapshot/${output_dir#"$RUNS_DIR"/}" ;;
     *) fail "snapshot output outside the staging runs directory: $output_dir" ;;
     esac
     timeout 300 "$CONTAINER_RUNTIME" run --rm --read-only --tmpfs /tmp:size=64m \
@@ -319,7 +386,7 @@ snapshot_step() {
       -e "PORTEMON_MODE=$APP_MODE" \
       -e PORTEMON_DATA_DIR=/data \
       -v "$DATA_DIR:/data" \
-      -v "$STAGING_DIR:/snapshot" \
+      -v "$RUNS_DIR:/snapshot" \
       "$IMAGE" snapshot --output "$container_output"
   else
     [ -n "$SERVER_BIN" ] || fail "set PORTEMON_SERVER_BIN or PORTEMON_IMAGE for the snapshot step"
@@ -467,38 +534,23 @@ print("" if value is None else value)
 }
 
 run_restic() {
-  local seconds="$1" repo="$2" password_file="$3" key_id="$4" secret_key="$5"
-  shift 5
+  local seconds="$1"
+  shift
   # --no-cache: restic keeps no persistent cache on this host,
   # so backup/maintenance cache growth cannot consume the
   # emergency reserve. Acceptable at this deployment's size.
+  # The repository and every credential come from restic's own
+  # environment, inherited untouched from the operator.
   timeout "$seconds" env \
     "GOMEMLIMIT=256MiB" \
-    "RESTIC_REPOSITORY=$repo" \
-    "RESTIC_PASSWORD_FILE=$password_file" \
-    "AWS_ACCESS_KEY_ID=$key_id" \
-    "AWS_SECRET_ACCESS_KEY=$secret_key" \
-    "$RESTIC_BIN" --no-cache -r "$repo" "$@"
+    "$RESTIC_BIN" --no-cache "$@"
 }
 
-# Sets KEY_ID SECRET_KEY PASSWORD_FILE, or returns 11.
-load_credentials() {
-  PASSWORD_FILE="$(resolve_cred_file "$(cfg_get password_file)")"
-  local key_file secret_file
-  key_file="$(resolve_cred_file "$(cfg_get key_id_file)")"
-  secret_file="$(resolve_cred_file "$(cfg_get secret_key_file)")"
-  KEY_ID="$(cat "$key_file" 2>/dev/null)" || return 11
-  SECRET_KEY="$(cat "$secret_file" 2>/dev/null)" || return 11
-  [ -f "$PASSWORD_FILE" ] || return 11
-  return 0
-}
-
-# verify_repository_identity REPO; 0 ok, 10 mismatch, 11 check failed.
+# verify_repository_identity; 0 ok, 10 mismatch, 11 check failed.
 verify_repository_identity() {
-  local repo="$1"
   local expected config_out actual
-  expected="$(cfg_get repository_id)"
-  config_out="$(run_restic 120 "$repo" "$PASSWORD_FILE" "$KEY_ID" "$SECRET_KEY" cat config 2>/dev/null)" || return 11
+  expected="$PORTEMON_BACKUP_REPOSITORY_ID"
+  config_out="$(run_restic 120 cat config 2>/dev/null)" || return 11
   actual="$(printf '%s' "$config_out" | python3 -c 'import json, sys; print(json.load(sys.stdin).get("id", ""))' 2>/dev/null)" || return 11
   [ -n "$actual" ] || return 11
   [ "$actual" = "$expected" ] || return 10
@@ -510,13 +562,10 @@ verify_repository_identity() {
 upload_snapshot() {
   local run_dir="$1" host="$2"
   validate_snapshot_files "$run_dir" || return 12
-  local repo
-  repo="$(cfg_get repository)"
-  load_credentials || return 11
-  verify_repository_identity "$repo" || return $?
+  verify_repository_identity || return $?
   local out_file
   out_file="$(mktemp "$STATE_DIR/.restic-backup.XXXXXX")" || return 12
-  if ! run_restic 600 "$repo" "$PASSWORD_FILE" "$KEY_ID" "$SECRET_KEY" \
+  if ! run_restic 600 \
     backup --json --host "$host" --tag application -- \
     "$run_dir/portemon.db" "$run_dir/manifest.json" >"$out_file" 2>/dev/null; then
     rm -f "$out_file"
@@ -576,7 +625,7 @@ prune_local_runs() {
 
 derive_service_id() {
   local service
-  service="$(read_status_field "$STATUS_DIR/b2.json" service_id)"
+  service="$(read_status_field "$STATUS_FILE" service_id)"
   if [ -n "$service" ]; then
     printf '%s' "$service"
     return 0
@@ -602,27 +651,24 @@ derive_service_id() {
 
 maintain_repository() {
   local host="$1"
-  local repo
-  repo="$(cfg_get repository)"
-  load_credentials || return 11
-  verify_repository_identity "$repo" || return $?
-  run_restic 1800 "$repo" "$PASSWORD_FILE" "$KEY_ID" "$SECRET_KEY" \
+  verify_repository_identity || return $?
+  run_restic 1800 \
     forget --host "$host" --tag application --group-by host,tags \
     --keep-hourly 24 --keep-daily 7 --keep-weekly 4 --prune >/dev/null 2>&1 || return 12
   if [ "${PORTEMON_BACKUP_READ_DATA:-}" = "1" ] || [ "$(date -u +%u)" = "1" ]; then
-    run_restic 1800 "$repo" "$PASSWORD_FILE" "$KEY_ID" "$SECRET_KEY" check --read-data >/dev/null 2>&1 || return 12
+    run_restic 1800 check --read-data >/dev/null 2>&1 || return 12
   else
-    run_restic 1800 "$repo" "$PASSWORD_FILE" "$KEY_ID" "$SECRET_KEY" check >/dev/null 2>&1 || return 12
+    run_restic 1800 check >/dev/null 2>&1 || return 12
   fi
   return 0
 }
 
 print_status() {
-  python3 - "$STATUS_DIR/b2.json" <<'PY'
+  python3 - "$STATUS_FILE" <<'PY'
 import json, sys
 
 record = {
-    "target": "b2",
+    "target": "restic",
     "last_attempt_at": None,
     "last_success_at": None,
     "snapshot_created_at": None,
@@ -640,13 +686,13 @@ if isinstance(stored, dict):
     for key in record:
         if key in stored:
             record[key] = stored[key]
-    record["target"] = "b2"
-print(json.dumps({"b2": record}))
+    record["target"] = "restic"
+print(json.dumps({"restic": record}))
 PY
 }
 
 status_is_stale() {
-  python3 - "$STATUS_DIR/b2.json" <<'PY'
+  python3 - "$STATUS_FILE" <<'PY'
 import datetime, json, sys
 
 now = datetime.datetime.now(datetime.timezone.utc)
@@ -689,7 +735,7 @@ run)
   else
     [ -n "$SERVER_BIN" ] && [ -x "$SERVER_BIN" ] || fail "server binary not found: $SERVER_BIN (set PORTEMON_SERVER_BIN or PORTEMON_IMAGE)"
   fi
-  load_config
+  require_restic_config
   acquire_workflow_lock
   mkdir -p "$STATUS_DIR"
 
@@ -697,10 +743,10 @@ run)
   run_dir="$RUNS_DIR/$operation_id"
 
   # Previous success facts, preserved across failures.
-  prev_success="$(read_status_field "$STATUS_DIR/b2.json" last_success_at)"
-  prev_created="$(read_status_field "$STATUS_DIR/b2.json" snapshot_created_at)"
-  prev_snap="$(read_status_field "$STATUS_DIR/b2.json" restic_snapshot_id)"
-  prev_service="$(read_status_field "$STATUS_DIR/b2.json" service_id)"
+  prev_success="$(read_status_field "$STATUS_FILE" last_success_at)"
+  prev_created="$(read_status_field "$STATUS_FILE" snapshot_created_at)"
+  prev_snap="$(read_status_field "$STATUS_FILE" restic_snapshot_id)"
+  prev_service="$(read_status_field "$STATUS_FILE" service_id)"
 
   attempt_at="$(now_rfc3339)"
   # Capacity preflight under the workflow lock, after the prior
@@ -708,25 +754,25 @@ run)
   # stable reason (preserving the last success) and exits
   # nonzero before any snapshot or maintenance work starts.
   if ! ensure_runs_dir; then
-    write_status_record "$STATUS_DIR/b2.json" "$attempt_at" \
+    write_status_record "$STATUS_FILE" "$attempt_at" \
       "$prev_success" "$prev_created" "$prev_snap" \
       "error" "snapshot_failed" "$prev_service"
     fail "snapshot staging directory unavailable; no snapshot was taken"
   fi
   if ! check_staging_space; then
-    write_status_record "$STATUS_DIR/b2.json" "$attempt_at" \
+    write_status_record "$STATUS_FILE" "$attempt_at" \
       "$prev_success" "$prev_created" "$prev_snap" \
       "error" "$BACKUP_SPACE_ERROR_CODE" "$prev_service"
     fail "backup staging preflight failed; no snapshot was taken"
   fi
   if ! snapshot_step "$run_dir"; then
-    write_status_record "$STATUS_DIR/b2.json" "$attempt_at" \
+    write_status_record "$STATUS_FILE" "$attempt_at" \
       "$prev_success" "$prev_created" "$prev_snap" \
       "error" "snapshot_failed" "$prev_service"
     fail "snapshot step failed; no destination was updated as successful"
   fi
   if ! validate_snapshot_files "$run_dir"; then
-    write_status_record "$STATUS_DIR/b2.json" "$attempt_at" \
+    write_status_record "$STATUS_FILE" "$attempt_at" \
       "$prev_success" "$prev_created" "$prev_snap" \
       "error" "snapshot_failed" "$prev_service"
     fail "snapshot output failed validation (expected regular portemon.db and manifest.json); nothing was uploaded"
@@ -736,7 +782,7 @@ run)
   service_id="$(manifest_field "$manifest_path" service_id 2>/dev/null || true)"
   snapshot_created="$(manifest_field "$manifest_path" created_at 2>/dev/null || true)"
   if [ -z "$service_id" ]; then
-    write_status_record "$STATUS_DIR/b2.json" "$attempt_at" \
+    write_status_record "$STATUS_FILE" "$attempt_at" \
       "$prev_success" "$prev_created" "$prev_snap" \
       "error" "snapshot_failed" "$prev_service"
     fail "snapshot manifest could not be read"
@@ -746,11 +792,11 @@ run)
   target_attempt="$(now_rfc3339)"
   snap_id="$(upload_snapshot "$run_dir" "$host")" && rc=0 || rc=$?
   if [ "$rc" -eq 0 ] && [ -n "$snap_id" ]; then
-    write_status_record "$STATUS_DIR/b2.json" "$target_attempt" \
+    write_status_record "$STATUS_FILE" "$target_attempt" \
       "$(now_rfc3339)" "$snapshot_created" "$snap_id" \
       "success" "" "$service_id"
   else
-    write_status_record "$STATUS_DIR/b2.json" "$target_attempt" \
+    write_status_record "$STATUS_FILE" "$target_attempt" \
       "$prev_success" "$prev_created" "$prev_snap" \
       "error" "$(error_code_for "$rc")" "$service_id"
     prune_local_runs
@@ -761,7 +807,7 @@ run)
   ;;
 maintain)
   command -v "$RESTIC_BIN" >/dev/null 2>&1 || fail "restic binary not found: $RESTIC_BIN"
-  load_config
+  require_restic_config
   acquire_workflow_lock
   if ! check_maintain_space; then
     fail "backup maintenance preflight failed; no maintenance work was started"

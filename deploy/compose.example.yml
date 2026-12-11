@@ -52,7 +52,7 @@ services:
       - /tmp:size=64m
     # Sample ceilings for the small shared VM, to be measured and
     # tuned (the VM also runs Caddy, the OS, snapshots, and
-    # restic — budget for the whole host, not just the Go heap):
+    # backup tooling — budget for the whole host, not just the Go heap):
     mem_limit: 768m
     cpus: "2.0"
     # No ports: published. The proxy reaches the service by name

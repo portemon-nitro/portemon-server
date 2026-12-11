@@ -20,7 +20,6 @@ SHELL_FILES=(
   scripts/bootstrap.sh
   scripts/check.sh
   scripts/lib.sh
-  scripts/check-infra.sh
   scripts/check-ops.sh
   scripts/build-release.sh
   scripts/image-smoke.sh

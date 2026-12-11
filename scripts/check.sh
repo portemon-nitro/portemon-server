@@ -25,7 +25,6 @@ SHELL_FILES=(
   scripts/bootstrap.sh
   scripts/check.sh
   scripts/lib.sh
-  scripts/check-infra.sh
   scripts/check-ops.sh
   scripts/build-release.sh
   scripts/image-smoke.sh
@@ -105,10 +104,6 @@ go test -run='^$' -fuzz='^FuzzSaveUploadEnvelope$' -fuzztime=10s ./internal/serv
 go test -run='^$' -fuzz='^FuzzTradeOfferEnvelope$' -fuzztime=10s ./internal/server/
 go test -run='^$' -fuzz='^FuzzTradePartyEnvelope$' -fuzztime=10s ./internal/server/
 go test -run='^$' -fuzz='^FuzzTradeManifest$' -fuzztime=10s ./internal/server/
-
-step "infrastructure checks (terraform, tflint, mock plan)"
-require_tools terraform tflint
-"$SCRIPT_DIR/check-infra.sh"
 
 step "operational checks (backup behavior; image smoke runs in the release workflow)"
 "$SCRIPT_DIR/check-ops.sh"

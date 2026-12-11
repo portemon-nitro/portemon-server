@@ -48,6 +48,11 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Install tools with mise
+        uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5
+        with:
+          version: "2026.12.6"
+          cache: true
       - name: Build native image
         shell: bash
         run: |
