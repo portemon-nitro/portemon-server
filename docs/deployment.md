@@ -8,18 +8,24 @@ to the infrastructure that runs the image.
 - **This repository** owns the Go binary, its image build and
   release publication (`Dockerfile`, `.github/workflows/release.yml`),
   the data lifecycle CLI (`init`/`serve`/`migrate`/`db-check`/
-  `snapshot`/`restore`/`version`), and the Backblaze B2 backup
-  workflow (`scripts/backup.sh`, driven by an external scheduler).
-  The image runs as the single numeric identity uid/gid
+  `snapshot`/`restore`/`version`), and an optional provider-neutral
+  restic example workflow (`scripts/backup.sh`, driven by an external
+  scheduler). The durable backup contract is the verified local
+  snapshot directory the CLI produces; where completed snapshots are
+  copied, encrypted, retained, and scheduled is the operator's choice
+  (see [backup-and-recovery.md](backup-and-recovery.md)). The image
+  runs as the single numeric identity uid/gid
   65532:65532 (the distroless `nonroot` identity); every
   lifecycle container uses that identity, and the persistent
   data directory is provisioned mode 0700 owned by it.
 - **The infrastructure repository** owns the host: the VM, Docker
   Compose orchestration, the private application network, the
   Caddy site and TLS for `portemon.gabrielflorio.com`, DNS, the
-  firewall, data-directory/disk provisioning, and the backup
-  schedule. Application releases never modify host state and
-  never touch the proxy, firewall, or DNS.
+  firewall, data-directory/disk provisioning, the backup schedule,
+  and the backup destination (for the official instance, a restic
+  repository in Backblaze B2 — one labeled example, not a
+  requirement for independent hosts). Application releases never
+  modify host state and never touch the proxy, firewall, or DNS.
 
 > Status: the image is built and smoke-tested by the release
 > workflow (init/serve/readyz/snapshot/db-check/clean SIGTERM on
@@ -37,7 +43,8 @@ Internet -> existing Caddy (TLS site, infra-owned)
             (no published port, no public listener)
          -> portemon-server image (uid/gid 65532:65532, read-only root)
          -> /data (persistent directory, infra-provisioned)
-Encrypted snapshots -> Backblaze B2 (scripts/backup.sh, restic)
+Verified snapshots -> operator's off-host backup destination
+                     (any tool; optional example: scripts/backup.sh + restic)
 ```
 
 The image's default command is `serve`; the same image is the
@@ -173,9 +180,11 @@ run explicit `init` with the pinned image, then start `serve`.
   and rotation are the host owner's (journald/Compose logging).
 - Health: `GET /readyz` via the proxy or from the private
   network; `GET /healthz` is liveness only.
-- Backups: the external scheduler runs `scripts/backup.sh`
-  (`run` hourly, `maintain` daily, `status` for alerting);
-  see [backup-and-recovery.md](backup-and-recovery.md).
+- Backups: completed local snapshots are the contract; the
+  operator's scheduler copies them off-host with their own tool
+  (the optional `scripts/backup.sh` restic example: `run` hourly,
+  `maintain` daily, `status` for alerting); see
+  [backup-and-recovery.md](backup-and-recovery.md).
 - Shutdown is SIGTERM: the server drains in-flight handlers and
   joins its maintenance worker inside the stop grace period and
   exits 0 only on a completed drain. A forced stop is a failed

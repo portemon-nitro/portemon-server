@@ -143,23 +143,36 @@ the smoke test asserts the real filesystem behavior.
 
 The privileged backup scheduler is a separate trust domain:
 its workflow state and staging parent are mandatory,
-scheduler-owned directories outside the app-writable data
-mount (validated free of symlink components; missing or
-overlapping paths fail closed in image mode). Only the
+scheduler-owned (scheduler uid, mode 0700) directories outside
+the app-writable data mount, validated on resolved roots
+free of symlink components in the scheduler roots; missing,
+overlapping (including through a data-directory alias), or
+misprovisioned paths fail closed in image mode. Only the
 staging `runs/` child is handed to the app identity and
-mounted into the one-off snapshot container; the scheduler
-never chowns, reads, uploads, or prunes through
-app-controlled paths, and host reads accept only the
-expected regular snapshot files.
+mounted into the one-off snapshot container — never the
+scheduler-owned parent, whose mode the image user cannot
+traverse — and the scheduler never chowns, reads, uploads, or
+prunes through app-controlled paths; host reads accept only
+the expected regular snapshot files.
 
 Deployment ownership is split: this repository owns the image
-release contract, the full data lifecycle
-(init/migrate/snapshot/restore/B2 backup workflow), and the
-backup script driven by an external scheduler. The host
-itself — VM, Compose orchestration, private network, reverse
-proxy/TLS, firewall, DNS, storage provisioning, scheduling — is
-owned by the personal infrastructure repository. Nothing in
-this repository provisions hosts or knows provider details.
+release contract and the full data lifecycle
+(init/migrate/snapshot/restore) — the application creates and
+restores verified local snapshots, and that completed snapshot
+directory is its only durable backup interface. Operators
+choose backup destinations, tools, retention, and scheduling
+outside the application (`scripts/backup.sh` is an optional
+provider-neutral restic example composition driven by an
+external scheduler, configured purely through restic's native
+environment; no storage provider, Terraform root, or backup
+credential lives in this repository). The host itself — VM,
+Compose orchestration, private network, reverse proxy/TLS,
+firewall, DNS, storage provisioning, scheduling, and the
+backup destination — is owned by the infrastructure
+repository (the official instance's Backblaze B2 repository is
+one labeled example there, not an application requirement).
+Nothing in this repository provisions hosts or knows provider
+details.
 
 ## Configuration
 

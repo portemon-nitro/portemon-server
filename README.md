@@ -19,21 +19,30 @@ curl http://127.0.0.1:8080/v1/info
 
 ## Deployment
 
-The application ships as a container image
+Self-hosting needs only the container image and a persistent
+`/data` mount: bring your own reverse proxy/TLS and private
+network (a Compose example is in `deploy/compose.example.yml`;
+`docs/deployment.md` describes the image contract). The
+application ships as a container image
 (`ghcr.io/portemon-nitro/portemon-server`, published by the
 release workflow with commit/release tags and a recorded
 digest): the image runs the single binary against a persistent
-`/data` directory on a private network behind the existing
-VM's Caddy/TLS site for `portemon.gabrielflorio.com`, which is
-owned by the infrastructure repository. See
-[docs/deployment.md](docs/deployment.md). Encrypted hourly
-backups go to a single independent Backblaze B2 restic
-repository (run by an external scheduler in the infrastructure
-deployment); restore and the recovery drill are documented in
-[docs/backup-and-recovery.md](docs/backup-and-recovery.md).
-The code and its credential-free checks (`mise run check-infra`,
-`mise run check-ops`, `mise run release`, `mise run image`) are
-ready; the live cut-over follows the runbook checklist once the
+`/data` directory. As one labeled example, the author's
+instance at `portemon.gabrielflorio.com` runs behind an
+infrastructure-owned Caddy/TLS site and backs up to Backblaze
+B2 — neither is a requirement for independent hosts.
+
+Backups rest on the verified local snapshot the CLI produces
+(`snapshot --output DIR` / `restore --snapshot DIR`): copy
+completed snapshots off-host, encrypted, with whatever tool
+you already trust. An optional provider-neutral restic
+scheduler wrapper (`scripts/backup.sh`, configured purely
+through restic's native environment) is provided as an example
+composition, and restore plus the recovery drill are documented
+in [docs/backup-and-recovery.md](docs/backup-and-recovery.md).
+The code and its credential-free checks (`mise run check-ops`,
+`mise run release`, `mise run image`) are ready; the live
+official-host cut-over follows the runbook checklist once the
 actual VM is inspected.
 
 ## Accounts and saves with synthetic clients

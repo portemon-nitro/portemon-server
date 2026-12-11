@@ -44,24 +44,6 @@ dist/
 
 # Secret and local variable files
 *.local.env
-*.tfvars
-
-# Terraform state and working directories
-.terraform/
-*.tfstate
-*.tfstate.*
-*.tfplan
-crash.log
-crash.*.log
-# Local backend configuration and deployment runtime output
-# (examples and committed lockfiles stay tracked)
-*.tfbackend
-*.tfvars.json
-!*.tfvars.example
-!*.tfbackend.example
-!*.tfvars.json.example
-!**/.terraform.lock.hcl
-runtime-config.json
 
 # Agent scratch
 .agents/tmp/
@@ -77,10 +59,7 @@ opencode.json
 .DS_Store
 *.pyc
 
-# Local backup configuration, credentials, and recovery material
-# (the committed example and Terraform lockfiles stay tracked)
-backup-config
-!**/backup-config.example
+# Local backup credentials and recovery material
 **/credentials/
 recovery-kit/
 *.restic-password
