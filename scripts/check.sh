@@ -82,6 +82,13 @@ if [ "$MODE" = "static" ]; then
 fi
 
 step "tests (race, shuffled)"
+# Race tests need a C compiler for cgo. mise provides it
+# (zig in [tools], CC="zig cc" in [env], loaded above via
+# lib.sh); fail clearly instead of falling back to an
+# ambient toolchain when it is missing.
+cc_tool="${CC:-cc}"
+cc_tool="${cc_tool%% *}"
+require_command "$cc_tool"
 go test -race -shuffle=on -count=1 ./...
 
 step "linux amd64/arm64 builds"

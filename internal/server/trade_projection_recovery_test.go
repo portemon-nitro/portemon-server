@@ -162,3 +162,175 @@ func TestTradeMaintenanceRestoresMatchingRows(t *testing.T) {
 	}
 	assertTradeHeads(t, h, alice, bob, 1, 1, nil, nil)
 }
+
+// Guard against silent projection repair: when maintenance
+// restores a matching live (nonterminal) round, the other seat
+// must receive a discoverable trade_created event naming the
+// trade ID — it cannot guess an ID it was never told. A second
+// pass must not re-notify.
+func TestTradeMaintenanceRestoresLiveRoundWithNotification(t *testing.T) {
+	h := startSvc(t, t.TempDir(), nil)
+	alice, bob, frozen, _, _ := startTradeClients(t, h, "union_room")
+
+	tradeID := uuidpkg.New().String()
+	_, summary := mustCreateTrade(t, h, alice, frozen, tradeID)
+	if summary.State != "negotiating" {
+		t.Fatalf("state = %q, want negotiating", summary.State)
+	}
+	browse, ok := h.srv.browseForSession(frozen.sessionID)
+	if !ok {
+		t.Fatal("no browse for session")
+	}
+	browse.mu.Lock()
+	browse.activeTradeID = nil
+	browse.reservation = nil
+	browse.mu.Unlock()
+
+	headBefore := ownLastEventSeq(t, h, bob)
+	lockedTradeExpiryPass(t, h)
+
+	events := pollEventsOnce(t, h, bob, headBefore, 0)
+	ev := findEvent(events, "trade_created")
+	if ev == nil {
+		t.Fatalf("bob received no trade_created after live-round repair (events: %+v)", events.Events)
+	}
+	if ev.Payload["trade_id"] != tradeID {
+		t.Fatalf("repair trade_created trade_id = %v, want %s", ev.Payload["trade_id"], tradeID)
+	}
+	if state := mustTradeState(t, h, bob, frozen.sessionID); state.TradeID == nil || *state.TradeID != tradeID {
+		t.Fatalf("bob state after repair = %+v, want trade %s", state, tradeID)
+	}
+
+	headAfter := ownLastEventSeq(t, h, bob)
+	lockedTradeExpiryPass(t, h)
+	events = pollEventsOnce(t, h, bob, headAfter, 0)
+	if ev := findEvent(events, "trade_created"); ev != nil {
+		t.Fatalf("second maintenance pass re-notified trade_created: %+v", ev)
+	}
+}
+
+// An exact existing-row create retry must go through the same
+// project-and-notify owner as maintenance: if the retry is the
+// first observer of a restored live or terminal projection, the
+// peer learns about it instead of the transition being consumed
+// silently.
+func TestTradeCreateRetryPublishesRecoveredProjection(t *testing.T) {
+	h := startSvc(t, t.TempDir(), nil)
+	alice, bob, frozen, aliceClient, bobClient := startTradeClients(t, h, "union_room")
+
+	tradeID := uuidpkg.New().String()
+	mustCreateTrade(t, h, alice, frozen, tradeID)
+	browse, ok := h.srv.browseForSession(frozen.sessionID)
+	if !ok {
+		t.Fatal("no browse for session")
+	}
+	loseProjection := func() {
+		browse.mu.Lock()
+		browse.activeTradeID = nil
+		browse.reservation = nil
+		browse.roundTerminal = false
+		browse.terminalState = ""
+		browse.settleDeadline = time.Time{}
+		browse.mu.Unlock()
+	}
+
+	// Live round: the create retry repairs and notifies.
+	loseProjection()
+	headBefore := ownLastEventSeq(t, h, bob)
+	status, summary := mustCreateTrade(t, h, alice, frozen, tradeID)
+	if status != http.StatusOK || summary.State != "negotiating" {
+		t.Fatalf("create retry = %d %q, want 200 negotiating", status, summary.State)
+	}
+	events := pollEventsOnce(t, h, bob, headBefore, 0)
+	if ev := findEvent(events, "trade_created"); ev == nil || ev.Payload["trade_id"] != tradeID {
+		t.Fatalf("bob received no trade_created from create-retry repair (events: %+v)", events.Events)
+	}
+
+	// Terminal round: the retry must not consume the missed
+	// trade_decided transition.
+	summary = mustOfferTrade(t, h, alice.acct.DeviceToken, tradeID, "0", "1", 0, aliceClient.records()[0])
+	summary = mustOfferTrade(t, h, bob.acct.DeviceToken, tradeID, summary.Revision, "1", 0, bobClient.records()[0])
+	preparedSHA := *summary.ManifestSHA256
+	preparedRevision := summary.Revision
+	status2, data, summary := confirmTradeRaw(t, h, alice.acct.DeviceToken, tradeID, preparedRevision, preparedSHA)
+	expectStatus(t, "first confirm", status2, http.StatusOK, data)
+	status2, data, summary = confirmTradeRaw(t, h, bob.acct.DeviceToken, tradeID, preparedRevision, preparedSHA)
+	expectStatus(t, "second confirm", status2, http.StatusOK, data)
+	if summary.State != "committed" {
+		t.Fatalf("state = %q, want committed", summary.State)
+	}
+	loseProjection()
+	headBefore = ownLastEventSeq(t, h, bob)
+	status, summary = mustCreateTrade(t, h, alice, frozen, tradeID)
+	if status != http.StatusOK || summary.State != "committed" {
+		t.Fatalf("terminal create retry = %d %q, want 200 committed", status, summary.State)
+	}
+	events = pollEventsOnce(t, h, bob, headBefore, 0)
+	ev := findEvent(events, "trade_decided")
+	if ev == nil || ev.Payload["state"] != "committed" {
+		t.Fatalf("bob received no trade_decided from create-retry repair (events: %+v)", events.Events)
+	}
+}
+
+// A lost offer publication (response lost after the durable
+// commit) is repaired by the exact offer retry: the peer
+// receives trade_offer_changed for the accepted revision
+// without any intervening request of its own. The same holds
+// for a lost first-confirmation publication.
+func TestTradeOfferAndConfirmReplayRepublish(t *testing.T) {
+	h := startSvc(t, t.TempDir(), nil)
+	alice, bob, frozen, aliceClient, bobClient := startTradeClients(t, h, "union_room")
+
+	tradeID := uuidpkg.New().String()
+	mustCreateTrade(t, h, alice, frozen, tradeID)
+	browse, ok := h.srv.browseForSession(frozen.sessionID)
+	if !ok {
+		t.Fatal("no browse for session")
+	}
+	loseProjection := func() {
+		browse.mu.Lock()
+		browse.activeTradeID = nil
+		browse.reservation = nil
+		browse.roundTerminal = false
+		browse.terminalState = ""
+		browse.settleDeadline = time.Time{}
+		browse.mu.Unlock()
+	}
+
+	// Alice's offer commits; her response is lost. Simulate the
+	// lost live publication by dropping the projection (the
+	// durable row and reservation remain) and advancing Bob's
+	// cursor past any event the first attempt queued.
+	summary := mustOfferTrade(t, h, alice.acct.DeviceToken, tradeID, "0", "1", 0, aliceClient.records()[0])
+	loseProjection()
+	headBefore := ownLastEventSeq(t, h, bob)
+	retry := mustOfferTrade(t, h, alice.acct.DeviceToken, tradeID, "0", "1", 0, aliceClient.records()[0])
+	if retry.Revision != summary.Revision {
+		t.Fatalf("offer retry revision = %q, want unchanged %q", retry.Revision, summary.Revision)
+	}
+	events := pollEventsOnce(t, h, bob, headBefore, 0)
+	ev := findEvent(events, "trade_offer_changed")
+	if ev == nil {
+		t.Fatalf("bob received no trade_offer_changed from offer replay (events: %+v)", events.Events)
+	}
+	if ev.Payload["revision"] != summary.Revision {
+		t.Fatalf("replayed trade_offer_changed revision = %v, want %s", ev.Payload["revision"], summary.Revision)
+	}
+
+	// Bob offers (prepared), Alice first-confirms; her response
+	// is lost the same way. Her exact confirm retry republishes
+	// trade_confirmed to Bob.
+	summary = mustOfferTrade(t, h, bob.acct.DeviceToken, tradeID, summary.Revision, "1", 0, bobClient.records()[0])
+	preparedSHA := *summary.ManifestSHA256
+	preparedRevision := summary.Revision
+	status, data, _ := confirmTradeRaw(t, h, alice.acct.DeviceToken, tradeID, preparedRevision, preparedSHA)
+	expectStatus(t, "first confirm", status, http.StatusOK, data)
+	loseProjection()
+	headBefore = ownLastEventSeq(t, h, bob)
+	status, data, _ = confirmTradeRaw(t, h, alice.acct.DeviceToken, tradeID, preparedRevision, preparedSHA)
+	expectStatus(t, "first confirm retry", status, http.StatusOK, data)
+	events = pollEventsOnce(t, h, bob, headBefore, 0)
+	if ev := findEvent(events, "trade_confirmed"); ev == nil {
+		t.Fatalf("bob received no trade_confirmed from confirm replay (events: %+v)", events.Events)
+	}
+}

@@ -167,13 +167,46 @@ echo "ok: strict B2-only config parsing rejects unknown keys"
 # --- staging-space preflight refuses before snapshot/upload --
 write_config "$REPO_B2" "$REPO_ID"
 SNAPSHOTS_BEFORE="$(RESTIC_PASSWORD_FILE="$TMP_DIR/credentials/b2-password" "$RESTIC_BIN" -r "$REPO_B2" snapshots --json 2>/dev/null | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))')"
-if PORTEMON_BACKUP_RESERVE_BYTES=4611686018427387904 run_backup run >"$TMP_DIR/space.out" 2>&1; then
+if PORTEMON_BACKUP_RESERVE_BYTES=2305843009213693951 run_backup run >"$TMP_DIR/space.out" 2>&1; then
   fail "backup run succeeded with an impossible staging reserve"
 fi
 grep -qi "insufficient free space" "$TMP_DIR/space.out" || fail "staging refusal did not explain itself: $(cat "$TMP_DIR/space.out")"
 SNAPSHOTS_AFTER="$(RESTIC_PASSWORD_FILE="$TMP_DIR/credentials/b2-password" "$RESTIC_BIN" -r "$REPO_B2" snapshots --json 2>/dev/null | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))')"
 [ "$SNAPSHOTS_BEFORE" = "$SNAPSHOTS_AFTER" ] || fail "staging-refused run uploaded a snapshot anyway"
-echo "ok: staging-space preflight refuses before snapshot or upload"
+# The failed preflight is a recorded attempt: status reports the
+# failure immediately (prior success facts preserved) instead of
+# reporting the previous success as healthy until it goes stale.
+expect_status "staging refusal" outcome error
+expect_status "staging refusal" error_code insufficient_space
+[ "$(status_field last_success_at)" = "$FIRST_SUCCESS" ] || fail "staging refusal overwrote the last success timestamp"
+[ -n "$(status_field restic_snapshot_id)" ] || fail "staging refusal dropped the last successful snapshot id"
+if run_backup status >/dev/null 2>&1; then
+  fail "status reported healthy immediately after a low-space failure"
+fi
+echo "ok: staging refusal records a failed attempt and status fails immediately"
+
+# --- maintain applies the same capacity policy ---------------------
+if PORTEMON_BACKUP_RESERVE_BYTES=2305843009213693951 run_backup maintain >"$TMP_DIR/maintain-space.out" 2>&1; then
+  fail "maintain succeeded with an impossible staging reserve"
+fi
+grep -qi "insufficient free space" "$TMP_DIR/maintain-space.out" || fail "maintain refusal did not explain itself: $(cat "$TMP_DIR/maintain-space.out")"
+echo "ok: maintain refuses below the configured safe threshold"
+
+# --- concurrent workflow lock refuses before any work ------------
+# With the workflow lock held, even a run that would fail the
+# space preflight reports lock contention first: the preflight
+# (and status recording) happen under the lock, never before it.
+LOCK_FILE="$TMP_DIR/data/backup-staging/.backup-workflow.lock"
+flock "$LOCK_FILE" -c 'sleep 5' &
+LOCK_HOLDER=$!
+sleep 1
+if PORTEMON_BACKUP_RESERVE_BYTES=2305843009213693951 run_backup run >"$TMP_DIR/lock.out" 2>&1; then
+  kill "$LOCK_HOLDER" 2>/dev/null || true
+  fail "backup run succeeded while the workflow lock was held"
+fi
+grep -q "another backup workflow run is in progress" "$TMP_DIR/lock.out" || fail "lock-held refusal did not name contention: $(cat "$TMP_DIR/lock.out")"
+wait "$LOCK_HOLDER" 2>/dev/null || true
+echo "ok: workflow lock contention refuses before the space preflight"
 
 # --- maintain: retention and repository check ----------------------
 write_config "$REPO_B2" "$REPO_ID"

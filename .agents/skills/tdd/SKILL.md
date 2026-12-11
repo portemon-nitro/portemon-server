@@ -69,7 +69,9 @@ isolates the failure cause; keep the acceptance test when composition is the con
 ## Running tests
 
 - Narrow: `CGO_ENABLED=1 go test -race -run '^TestName$' ./internal/server/` (the same
-  flags `scripts/test.sh` uses; `-race` needs a C toolchain). Package scope:
+  flags `scripts/test.sh` uses; `-race` needs a C toolchain — the
+  mise-pinned `zig cc` via `CC` in `mise.toml` `[env]`, so run it
+  under an activated mise environment or `mise exec --`). Package scope:
   `go test -race ./internal/store/`.
 - Full package suite: `make test` (`scripts/test.sh`: `-race -shuffle=<seed> -count=1
   ./...`). It takes no filter/layer arguments — do not invent any.

@@ -27,18 +27,40 @@ there only; the application container has no Docker socket, no
 B2 credentials, and no restic. The snapshot step is the only
 application contact, via a short-lived container from
 `PORTEMON_IMAGE` (`PORTEMON_CONTAINER_RUNTIME` selects the
-runtime binary).
+runtime binary). That container always runs as the image's
+numeric identity (uid/gid 65532:65532, no host-uid override,
+no network); the scheduler itself may be privileged on the
+host (root) so it can read the app-owned snapshot files for
+upload, but it never runs the application CLI as itself.
 
-Local staging under `<data-dir>/backup-staging/` keeps the
-newest two completed run directories (pruned by the workflow,
-and never while a restore is in progress), per-run status in
-`status/b2.json`, and a restic cache directory. Staging is
-space-budgeted, not open-ended: every `run` preflights that the
-data filesystem holds at least twice the live database plus the
-cache/staging allowance (`PORTEMON_BACKUP_RESERVE_BYTES`,
-default 256 MiB) before snapshotting, and restic runs under a
-`GOMEMLIMIT` ceiling. Size the staging mount from the measured
-database; the preflight is a guardrail, not a capacity plan.
+State is split by owner. Scheduler-owned workflow state —
+the workflow lock and `status/b2.json` — lives in
+`PORTEMON_BACKUP_STATE_DIR` (provision it scheduler-owned,
+separate from the app-owned data mount; binary/local mode
+defaults to the historical `<data-dir>/backup-staging/`).
+Snapshot run directories live under
+`<data-dir>/backup-staging/runs/` (newest two kept, pruned by
+the workflow, never while a restore is in progress): the
+script hands that directory to uid 65532 when run as root, so
+the one-off container can write there. A non-root scheduler
+that is neither root nor uid 65532 cannot share it.
+Restic runs with `--no-cache` (no persistent cache on this
+host) under a `GOMEMLIMIT` ceiling.
+
+Capacity is guardrailed, not hard-reserved: under the workflow
+lock and after the previous status is read, every `run`
+preflights free space against twice the live database plus
+its WAL (`portemon.db-wal` when present) plus the emergency
+reserve (`PORTEMON_BACKUP_RESERVE_BYTES`, a positive bounded
+decimal, default 256 MiB); `maintain` applies the same reserve
+check before starting any work. A refusal records a failed
+attempt (`insufficient_space` / `invalid_reserve`) preserving
+the last successful snapshot, so `status` fails immediately
+instead of reporting the previous success as healthy. On a
+shared filesystem this is a conservative check, not a
+guarantee: only a separate/partitioned staging filesystem or
+quotas can hard-bound growth. Size the data mount from the
+measured database, WAL, retention, and reserve.
 
 ## Configuration
 
@@ -82,8 +104,9 @@ Scheduling is an external contract owned by the infrastructure
 repository (cron, systemd timers on the host, or a Compose
 profile — this repo ships no units):
 
-- hourly: `backup.sh run` with `PORTEMON_IMAGE` and
-  `PORTEMON_DATA_DIR` set in the backup environment;
+- hourly: `backup.sh run` with `PORTEMON_IMAGE`,
+  `PORTEMON_DATA_DIR`, and a scheduler-owned
+  `PORTEMON_BACKUP_STATE_DIR` set in the backup environment;
 - daily: `backup.sh maintain` — `restic forget --keep-hourly 24
   --keep-daily 7 --keep-weekly 4 --prune` for this application's
   snapshot group, then `restic check` (with `--read-data` on
@@ -111,10 +134,16 @@ backup.
    container; nothing in this repo stops it for you).
 2. Restore the chosen snapshot with restic to a scratch
    directory inside the data mount (image mode requires the
-   snapshot under `PORTEMON_DATA_DIR`).
+   snapshot under `PORTEMON_DATA_DIR`). Make the restored tree
+   readable by uid 65532 before invoking the image: a restic
+   restore run as root preserves the recorded app ownership;
+   a restore as any other user must hand the snapshot files
+   over (e.g. `chown` them to 65532:65532, keeping their 0600
+   modes) — never widen them to world-readable.
 3. Run `scripts/restore.sh --snapshot <dir>
    --confirm-service-id <service_id>` (image mode:
-   `PORTEMON_IMAGE=<pinned image>`). The Go restore command
+   `PORTEMON_IMAGE=<pinned image>`; the one-off container runs
+   as uid/gid 65532:65532 with `--network none`). The Go restore command
    takes the service and maintenance locks itself, so it refuses
    while the server holds the data directory — the lock is the
    fencing proof, replacing any host service-manager check.

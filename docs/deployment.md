@@ -10,6 +10,10 @@ to the infrastructure that runs the image.
   the data lifecycle CLI (`init`/`serve`/`migrate`/`db-check`/
   `snapshot`/`restore`/`version`), and the Backblaze B2 backup
   workflow (`scripts/backup.sh`, driven by an external scheduler).
+  The image runs as the single numeric identity uid/gid
+  65532:65532 (the distroless `nonroot` identity); every
+  lifecycle container uses that identity, and the persistent
+  data directory is provisioned mode 0700 owned by it.
 - **The infrastructure repository** owns the host: the VM, Docker
   Compose orchestration, the private application network, the
   Caddy site and TLS for `portemon.gabrielflorio.com`, DNS, the
@@ -19,7 +23,7 @@ to the infrastructure that runs the image.
 
 > Status: the image is built and smoke-tested by the release
 > workflow (init/serve/readyz/snapshot/db-check/clean SIGTERM on
-> a read-only root filesystem as uid 65534). The live-host
+> a read-only root filesystem as uid/gid 65532:65532, production mode, snapshot while serving). The live-host
 > integration (private network, proxy forwarding, metadata
 > isolation, measured resource limits) is the infrastructure
 > owner's change and is not exercised here. Numbers below that
@@ -31,7 +35,7 @@ to the infrastructure that runs the image.
 Internet -> existing Caddy (TLS site, infra-owned)
          -> portemon:8080 on a dedicated private network
             (no published port, no public listener)
-         -> portemon-server image (uid 65534, read-only root)
+         -> portemon-server image (uid/gid 65532:65532, read-only root)
          -> /data (persistent directory, infra-provisioned)
 Encrypted snapshots -> Backblaze B2 (scripts/backup.sh, restic)
 ```
@@ -39,14 +43,24 @@ Encrypted snapshots -> Backblaze B2 (scripts/backup.sh, restic)
 The image's default command is `serve`; the same image is the
 explicit one-off CLI for every lifecycle operation:
 
+The image deliberately defaults no `PORTEMON_MODE`: every
+one-off lifecycle invocation must pass it explicitly. Commands
+that need only the mounted files also pass `--network none`;
+all of them run as the image user (65532:65532), which is why
+the data directory above is provisioned mode 0700 owned by
+that uid/gid — never world-writable, never the operator's
+host uid (no `--user` override):
+
 ```sh
-docker run --rm -v /srv/portemon/data:/data <image> init
-docker run --rm -v /srv/portemon/data:/data <image> serve
-docker run --rm -v /srv/portemon/data:/data <image> migrate
-docker run --rm -v /srv/portemon/data:/data <image> db-check
-docker run --rm -v /srv/portemon/data:/data <image> snapshot --output /data/new-snapshot
-docker run --rm -v /srv/portemon/data:/data <image> restore \
+docker run --rm --network none -e PORTEMON_MODE=production -v /srv/portemon/data:/data <image> init
+docker run --rm --network none -e PORTEMON_MODE=production -v /srv/portemon/data:/data <image> migrate
+docker run --rm --network none -e PORTEMON_MODE=production -v /srv/portemon/data:/data <image> db-check
+docker run --rm --network none -e PORTEMON_MODE=production -v /srv/portemon/data:/data <image> snapshot --output /data/new-snapshot
+docker run --rm --network none -e PORTEMON_MODE=production -v /srv/portemon/data:/data <image> restore \
     --snapshot /data/new-snapshot --confirm-service-id <service_id>
+# serve is the image default command (in production, via the
+# Compose service with its private network and resource limits):
+docker run --rm -e PORTEMON_MODE=production -v /srv/portemon/data:/data <image> serve
 ```
 
 `init` is the only command that creates a database; `serve`
@@ -54,7 +68,7 @@ never creates one implicitly, and a missing data directory or
 database is a startup failure. Nothing auto-initializes or
 auto-migrates on container start, and there is no anonymous
 ephemeral production volume: the data directory is an explicit,
-persistent mount owned by uid/gid 65534.
+persistent mount owned by uid/gid 65532:65532, mode 0700.
 
 ## Configuration
 
@@ -108,13 +122,32 @@ growth, and the reserve above.
 
 ## Releases and upgrades
 
-The release workflow (`mise run check`, the bare-binary
-artifacts, and multi-arch GHCR images
-`ghcr.io/portemon-nitro/portemon-server` with immutable
-`sha-<commit>` tags, `v<version>` tags, and a recorded
-manifest-list digest) is the only release path. Each pushed
-architecture image is smoke-tested before the manifest list is
-assembled. Pin the deployment to the manifest-list digest.
+The release workflow is the only release path, and its
+canonical check (`mise run check`) gates publication: the
+architecture image jobs need the successful check job — which
+also resolves the release version once for every job — and the
+manifest job needs both architecture jobs (each smoke-tested
+by digest, with `/v1/info` version/commit asserted against the
+workflow inputs). A failed check or smoke therefore publishes
+no deployment tag. Ordinary CI likewise builds and smoke-tests
+the native image (no registry write) on every push.
+
+Published tags (`sha-<commit>`, `v<version>`) are mutable
+release pointers, not immutable guarantees: a re-dispatch can
+overwrite them. Pin deployments to the recorded manifest-list
+**digest**, which identifies the exact multi-arch image.
+Base images in the `Dockerfile` are pinned by digest
+(Dependabot proposes updates); a release cannot change because
+an upstream tag moved.
+
+First GHCR publication defaults to a private package even for
+a public repository. Before handing a digest to the
+infrastructure owner, an operator must set the package public
+once (GitHub package settings; not automated here) and verify
+an anonymous pull of the actual manifest, e.g. `docker pull
+ghcr.io/portemon-nitro/portemon-server@sha256:<digest>` with
+no `docker login`. The VM needs no GHCR credential for a
+public package.
 
 Upgrade procedure (deployment owner executes):
 

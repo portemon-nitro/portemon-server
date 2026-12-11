@@ -34,3 +34,28 @@ jobs:
           cache: true
       - name: Check
         run: mise run check
+
+  # Ordinary CI builds and smoke-tests the real native image
+  # (no registry credentials, no publication): the release
+  # contract cannot silently rot between releases.
+  image:
+    name: image smoke (native)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Build native image
+        shell: bash
+        run: |
+          docker build \
+            --build-arg COMMIT="$GITHUB_SHA" \
+            -t portemon-server:ci .
+      - name: Smoke-test native image
+        env:
+          EXPECTED_COMMIT: ${{ github.sha }}
+        shell: bash
+        run: bash scripts/image-smoke.sh portemon-server:ci

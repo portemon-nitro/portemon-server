@@ -200,6 +200,7 @@ func (s *Server) runTradeExpiryPass() {
 				browse.roundTerminal = false
 				browse.terminalState = ""
 				browse.settleDeadline = time.Time{}
+				browse.resetTradeNotificationsLocked()
 			}
 			browse.mu.Unlock()
 		}

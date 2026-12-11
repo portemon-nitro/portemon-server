@@ -8,3 +8,10 @@ updates:
     directory: /
     schedule:
       interval: weekly
+  # The Dockerfile pins both base images by digest; Dependabot
+  # proposes digest (and tag) updates as reviewable PRs so a
+  # release never changes because an upstream tag moved.
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly

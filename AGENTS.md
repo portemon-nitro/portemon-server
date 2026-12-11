@@ -75,7 +75,9 @@ treats a build version as a game-engine version.
   subset used by the pre-commit hook. Missing tools fail — run
   `mise run bootstrap`. Never add `|| true`, skips, or blanket suppressions.
 - Lint suppressions must be specific, explained, and actually used.
-- Race tests need a C toolchain (`mise run test` uses `-race`).
+- Race tests need a C toolchain: use the mise-pinned `zig cc`
+  (`CC` in `mise.toml` `[env]`; `mise run test` uses `-race`), never
+  an ambient host compiler.
 
 ## Skills
 

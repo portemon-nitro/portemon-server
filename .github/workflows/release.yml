@@ -22,10 +22,16 @@ env:
   GOTOOLCHAIN: local
 
 jobs:
+  # The canonical check resolves the release version once and
+  # gates every image publication: the architecture jobs need
+  # this job, and the manifest job needs all of them. A failed
+  # check therefore publishes no deployment tag at all.
   release:
     name: release
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -71,6 +77,7 @@ jobs:
 
   image-amd64:
     name: image (linux/amd64)
+    needs: [release]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -84,23 +91,6 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Resolve release version
-        id: version
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          INPUT_VERSION: ${{ inputs.version }}
-          REF_NAME: ${{ github.ref_name }}
-        shell: bash
-        run: |
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            version="$INPUT_VERSION"
-          else
-            version="${REF_NAME#v}"
-          fi
-          case "$version" in
-          "" | *[!A-Za-z0-9._-]*) printf 'invalid release version\n' >&2; exit 1 ;;
-          esac
-          printf 'version=%s\n' "$version" >>"$GITHUB_OUTPUT"
       - name: Log in to GHCR
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -110,7 +100,7 @@ jobs:
       - name: Build and push amd64 image
         id: build
         env:
-          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+          RELEASE_VERSION: ${{ needs.release.outputs.version }}
         shell: bash
         run: |
           docker buildx build --platform linux/amd64 --push \
@@ -123,13 +113,16 @@ jobs:
       - name: Smoke-test the pushed amd64 image
         env:
           IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+          RELEASE_VERSION: ${{ needs.release.outputs.version }}
         shell: bash
         run: |
           docker pull "ghcr.io/portemon-nitro/portemon-server@${IMAGE_DIGEST}"
-          bash scripts/image-smoke.sh "ghcr.io/portemon-nitro/portemon-server@${IMAGE_DIGEST}"
+          EXPECTED_VERSION="$RELEASE_VERSION" EXPECTED_COMMIT="$GITHUB_SHA" \
+            bash scripts/image-smoke.sh "ghcr.io/portemon-nitro/portemon-server@${IMAGE_DIGEST}"
 
   image-arm64:
     name: image (linux/arm64)
+    needs: [release]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     permissions:
@@ -143,23 +136,6 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Resolve release version
-        id: version
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          INPUT_VERSION: ${{ inputs.version }}
-          REF_NAME: ${{ github.ref_name }}
-        shell: bash
-        run: |
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            version="$INPUT_VERSION"
-          else
-            version="${REF_NAME#v}"
-          fi
-          case "$version" in
-          "" | *[!A-Za-z0-9._-]*) printf 'invalid release version\n' >&2; exit 1 ;;
-          esac
-          printf 'version=%s\n' "$version" >>"$GITHUB_OUTPUT"
       - name: Log in to GHCR
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -169,7 +145,7 @@ jobs:
       - name: Build and push arm64 image
         id: build
         env:
-          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+          RELEASE_VERSION: ${{ needs.release.outputs.version }}
         shell: bash
         run: |
           docker buildx build --platform linux/arm64 --push \
@@ -182,37 +158,26 @@ jobs:
       - name: Smoke-test the pushed arm64 image
         env:
           IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+          RELEASE_VERSION: ${{ needs.release.outputs.version }}
         shell: bash
         run: |
           docker pull "ghcr.io/portemon-nitro/portemon-server@${IMAGE_DIGEST}"
-          bash scripts/image-smoke.sh "ghcr.io/portemon-nitro/portemon-server@${IMAGE_DIGEST}"
+          EXPECTED_VERSION="$RELEASE_VERSION" EXPECTED_COMMIT="$GITHUB_SHA" \
+            bash scripts/image-smoke.sh "ghcr.io/portemon-nitro/portemon-server@${IMAGE_DIGEST}"
 
+  # The manifest list (the deployment tags) is published only
+  # after the canonical check and both architecture smokes have
+  # passed. Tags are mutable release pointers; the recorded
+  # manifest digest is the deployment pin.
   image-manifest:
     name: image (manifest list)
-    needs: [image-amd64, image-arm64]
+    needs: [release, image-amd64, image-arm64]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
       contents: read
       packages: write
     steps:
-      - name: Resolve release version
-        id: version
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          INPUT_VERSION: ${{ inputs.version }}
-          REF_NAME: ${{ github.ref_name }}
-        shell: bash
-        run: |
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            version="$INPUT_VERSION"
-          else
-            version="${REF_NAME#v}"
-          fi
-          case "$version" in
-          "" | *[!A-Za-z0-9._-]*) printf 'invalid release version\n' >&2; exit 1 ;;
-          esac
-          printf 'version=%s\n' "$version" >>"$GITHUB_OUTPUT"
       - name: Log in to GHCR
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -221,7 +186,7 @@ jobs:
           printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
       - name: Assemble and publish the manifest list
         env:
-          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+          RELEASE_VERSION: ${{ needs.release.outputs.version }}
           AMD64_DIGEST: ${{ needs.image-amd64.outputs.digest }}
           ARM64_DIGEST: ${{ needs.image-arm64.outputs.digest }}
         shell: bash
@@ -242,4 +207,5 @@ jobs:
             printf -- '- manifest-list digest: %s\n' "$digest"
             printf -- '- amd64 digest: %s\n' "$AMD64_DIGEST"
             printf -- '- arm64 digest: %s\n' "$ARM64_DIGEST"
+            printf -- '\nPin deployments to the manifest-list digest. On first publication, an operator must set the GHCR package public once and verify an anonymous pull (see docs/deployment.md).\n'
           } >>"$GITHUB_STEP_SUMMARY"

@@ -367,7 +367,16 @@ Events to bound participants carry identifiers and state only:
 `trade_parties_ready`, `trade_cursor`, `trade_created`,
 `trade_offer_changed`, `trade_confirmed`, `trade_decided`, and
 `trade_round_ready` (the finish payload). Party bytes and private
-checkpoints never appear in event payloads.
+checkpoints never appear in event payloads. When maintenance or
+an exact retry repairs a live projection whose first publication
+was lost, the same events are emitted for the recovered state:
+a restored live round re-emits `trade_created` with its trade ID
+and current revision, a restored decision emits `trade_decided`
+once, and an exact offer/first-confirmation retry republishes
+`trade_offer_changed`/`trade_confirmed` if that publication never
+landed (each at most once per round per revision/seat). Clients
+should treat these events as refresh hints and reload trade
+state; duplicates by revision are harmless.
 
 ## Battles
 

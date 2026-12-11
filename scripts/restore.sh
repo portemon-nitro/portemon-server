@@ -81,9 +81,14 @@ if [ -n "$IMAGE" ]; then
   if [ "$RESUME" -eq 1 ]; then
     container_args+=(--resume)
   fi
+  # The image runs as its numeric identity (65532:65532); never
+  # override it with the host caller's uid — restored files
+  # would be owned by the wrong user and unreadable by the
+  # service. The snapshot tree handed to the image must be
+  # readable by that uid (the host-side restic restore arranges
+  # traversal/read access before invoking this wrapper).
   exec "$RUNTIME" run --rm --read-only --tmpfs /tmp:size=64m \
-    --cap-drop ALL --security-opt no-new-privileges \
-    --user "$(id -u):$(id -g)" \
+    --cap-drop ALL --security-opt no-new-privileges --network none \
     -e "PORTEMON_MODE=$APP_MODE" \
     -e PORTEMON_DATA_DIR=/data \
     -v "$DATA_DIR:/data" \

@@ -134,6 +134,13 @@ with per-operation headroom — while revocation, recovery (small
 emergency floor), and terminal transitions stay possible below
 the discretionary reserve.
 
+The image, the persistent data mount, and every one-off
+lifecycle container share one numeric identity, uid/gid
+65532:65532 (distroless `nonroot`, not 65534): the data
+directory is provisioned mode 0700 owned by it, backup/restore
+wrappers never override it with the host caller's uid, and
+the smoke test asserts the real filesystem behavior.
+
 Deployment ownership is split: this repository owns the image
 release contract, the full data lifecycle
 (init/migrate/snapshot/restore/B2 backup workflow), and the

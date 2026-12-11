@@ -597,6 +597,7 @@ func (s *Server) reconcileTradeProjection(t tradeRow) bool {
 	id := t.id
 	browse.activeTradeID = &id
 	browse.reservation = cloneReservation(reservation)
+	browse.resetTradeNotificationsLocked()
 	if tradeIsTerminal(t.state) {
 		browse.roundTerminal = true
 		browse.terminalState = t.state
@@ -609,15 +610,119 @@ func (s *Server) reconcileTradeProjection(t tradeRow) bool {
 	return true
 }
 
-// projectAndNotifyTrade reconciles one durable row and, when the
-// projection newly reveals a terminal decision live, publishes
-// trade_decided once so both seats can discover the outcome
-// without polling an undisclosed trade ID.
+// projectAndNotifyTrade reconciles one durable row and, when
+// the projection newly reveals that row live, makes the change
+// discoverable to both seats: a recovered live round emits the
+// same trade_created event as normal creation (the peer cannot
+// query an undisclosed trade ID), and a newly terminal decision
+// emits trade_decided once. This is the single owner every
+// caller (create, exact retries, offer, confirm, abort, expiry,
+// maintenance repair) routes through, so a transition can never
+// be consumed silently by a direct reconcile.
 func (s *Server) projectAndNotifyTrade(t tradeRow) {
-	if s.reconcileTradeProjection(t) && tradeIsTerminal(t.state) {
-		if browse, ok := s.browseForSession(t.sessionID); ok {
-			s.publishTradeDecided(browse, t)
+	if !s.reconcileTradeProjection(t) {
+		return
+	}
+	browse, ok := s.browseForSession(t.sessionID)
+	if !ok {
+		return
+	}
+	if tradeIsTerminal(t.state) {
+		s.publishTradeDecided(browse, t)
+		return
+	}
+	s.publishTradeCreated(browse, t)
+}
+
+func (s *Server) publishTradeCreated(browse *tradeBrowse, t tradeRow) {
+	if browse == nil {
+		return
+	}
+	payload, err := encodeOnline(struct {
+		SessionID string `json:"session_id"`
+		TradeID   string `json:"trade_id"`
+		Revision  string `json:"revision"`
+	}{SessionID: t.sessionID, TradeID: t.id, Revision: strconv.FormatInt(t.revision, 10)})
+	if err != nil {
+		return
+	}
+	s.publishTradeEvent(browse, nil, "trade_created", payload)
+}
+
+// publishTradeOfferChanged emits trade_offer_changed for the
+// durable revision unless this round already published it. The
+// caller holds identityMu, which serializes the check against
+// the publish, so an exact-replay retry after a lost first
+// publication repairs the peer's stream exactly once and
+// repeated retries stay silent.
+func (s *Server) publishTradeOfferChanged(browse *tradeBrowse, t tradeRow) {
+	if browse == nil || t.revision == 0 {
+		return
+	}
+	browse.mu.Lock()
+	already := browse.offerNotifiedRevision >= t.revision
+	browse.mu.Unlock()
+	if already {
+		return
+	}
+	var manifestSHA *string
+	if t.manifestSHA != nil {
+		text := hex.EncodeToString(t.manifestSHA)
+		manifestSHA = &text
+	}
+	payload, err := encodeOnline(struct {
+		SessionID      string  `json:"session_id"`
+		TradeID        string  `json:"trade_id"`
+		Revision       string  `json:"revision"`
+		State          string  `json:"state"`
+		ManifestSHA256 *string `json:"manifest_sha256"`
+	}{
+		SessionID: t.sessionID, TradeID: t.id,
+		Revision: strconv.FormatInt(t.revision, 10), State: t.state, ManifestSHA256: manifestSHA,
+	})
+	if err != nil {
+		return
+	}
+	if s.publishTradeEvent(browse, nil, "trade_offer_changed", payload) {
+		browse.mu.Lock()
+		if browse.offerNotifiedRevision < t.revision {
+			browse.offerNotifiedRevision = t.revision
 		}
+		browse.mu.Unlock()
+	}
+}
+
+// publishTradeConfirmed emits trade_confirmed for the first
+// confirmation by seat unless this round already published it;
+// an exact confirm retry therefore repairs a lost first
+// publication exactly once. The caller holds identityMu.
+func (s *Server) publishTradeConfirmed(browse *tradeBrowse, t tradeRow, seat int) {
+	if browse == nil {
+		return
+	}
+	browse.mu.Lock()
+	already := browse.confirmNotified && browse.confirmNotifiedSeat == seat
+	browse.mu.Unlock()
+	if already {
+		return
+	}
+	payload, err := encodeOnline(struct {
+		SessionID string `json:"session_id"`
+		TradeID   string `json:"trade_id"`
+		Revision  string `json:"revision"`
+		Seat      int    `json:"seat"`
+	}{
+		SessionID: t.sessionID, TradeID: t.id,
+		Revision: strconv.FormatInt(t.revision, 10), Seat: seat,
+	})
+	if err != nil {
+		return
+	}
+	if s.publishTradeEvent(browse, nil, "trade_confirmed", payload) {
+		browse.mu.Lock()
+		browse.confirmNotified = true
+		browse.confirmNotifiedSeat = seat
+		browse.mu.Unlock()
 	}
 }
 
@@ -669,9 +774,9 @@ func (s *Server) sessionReservationFor(sessionID, operationID string) (*sessionR
 	return cloneReservation(sess.reservation), true
 }
 
-func (s *Server) publishTradeEvent(browse *tradeBrowse, reservation *sessionReservation, eventType string, payload []byte) {
+func (s *Server) publishTradeEvent(browse *tradeBrowse, reservation *sessionReservation, eventType string, payload []byte) bool {
 	if browse == nil {
-		return
+		return false
 	}
 	var resPtr *sessionReservation
 	if reservation != nil {
@@ -685,7 +790,9 @@ func (s *Server) publishTradeEvent(browse *tradeBrowse, reservation *sessionRese
 	binding := browse.binding
 	if err := s.publishSessionEvent(binding, resPtr, eventType, payload); err != nil {
 		s.log.Debug("trade event publish skipped", slog.String("error", err.Error()))
+		return false
 	}
+	return true
 }
 
 type tradeDecidedPayload struct {
@@ -793,7 +900,7 @@ func (s *Server) createTrade(w http.ResponseWriter, r *http.Request, sessionID s
 			if existing.contractID != *req.ContractID || existing.sessionID != sessionID {
 				return onlineOutcome{err: conflictError("trade_conflict", "trade_id is bound to a different contract")}
 			}
-			s.reconcileTradeProjection(existing)
+			s.projectAndNotifyTrade(existing)
 			body, encErr := s.tradeSummaryBody(existing, p.accountID)
 			if encErr != nil {
 				return onlineOutcome{err: encErr}
@@ -933,7 +1040,7 @@ func (s *Server) createTrade(w http.ResponseWriter, r *http.Request, sessionID s
 				if existing, loadErr := s.loadTrade(ctx, tradeID); loadErr == nil {
 					if _, seat := existing.participantByAccount(p.accountID); seat >= 0 &&
 						existing.contractID == *req.ContractID && existing.sessionID == sessionID {
-						s.reconcileTradeProjection(existing)
+						s.projectAndNotifyTrade(existing)
 						body, encErr := s.tradeSummaryBody(existing, p.accountID)
 						if encErr == nil {
 							return onlineOutcome{status: http.StatusOK, body: body}
@@ -1065,8 +1172,18 @@ func (s *Server) putTradeOffer(w http.ResponseWriter, r *http.Request, tradeID s
 		// An exact replay of the last accepted offer is durable
 		// state, not live browse state: answer it before any
 		// snapshot or session checks so a lost response after
-		// settlement or closure still replays the summary.
+		// settlement or closure still replays the summary. It
+		// also repairs discoverability: project the row so a
+		// lost projection is restored (and announced), then
+		// republish the offer change if the first attempt's
+		// publication never landed.
 		if exactReplay {
+			s.projectAndNotifyTrade(trade)
+			if !tradeIsTerminal(trade.state) {
+				if browseNow, browseOK := s.browseForSession(trade.sessionID); browseOK {
+					s.publishTradeOfferChanged(browseNow, trade)
+				}
+			}
 			body, encErr := s.tradeSummaryBody(trade, p.accountID)
 			if encErr != nil {
 				return onlineOutcome{err: encErr}
@@ -1100,10 +1217,8 @@ func (s *Server) putTradeOffer(w http.ResponseWriter, r *http.Request, tradeID s
 			return onlineOutcome{err: conflictError("trade_conflict", "offer digest does not match the frozen record")}
 		}
 		budget := storageBudget(s.cfg.StorageBudgetBytes)
-		var changed bool
 		var expiredAbort bool
 		writeErr := store.Write(ctx, s.db, func(tx *sql.Tx) error {
-			changed = false
 			expiredAbort = false
 			current, loadErr := loadTradeWith(ctx, tx, tradeID)
 			if loadErr != nil {
@@ -1160,7 +1275,6 @@ func (s *Server) putTradeOffer(w http.ResponseWriter, r *http.Request, tradeID s
 				parsed.expectedRevision, tradeID, seat); execErr != nil {
 				return execErr
 			}
-			changed = true
 			newRevision := current.revision + 1
 			updated, reloadErr := loadTradeWith(ctx, tx, tradeID)
 			if reloadErr != nil {
@@ -1222,32 +1336,28 @@ func (s *Server) putTradeOffer(w http.ResponseWriter, r *http.Request, tradeID s
 			return onlineOutcome{err: tradeOutcomeUnknownError(tradeID)}
 		}
 		if expiredAbort {
-			if expired, loadErr := s.loadTrade(ctx, tradeID); loadErr == nil {
+			cleanupCtx, cleanupCancel := s.cleanupContext()
+			if expired, loadErr := s.loadTrade(cleanupCtx, tradeID); loadErr == nil {
 				s.projectAndNotifyTrade(expired)
 			}
+			cleanupCancel()
 			return onlineOutcome{err: conflictError("trade_expired", "trade negotiation has expired")}
 		}
-		updated, loadErr := s.loadTrade(ctx, tradeID)
+		// Postcommit reload under the bounded cleanup context:
+		// a canceled request must not lose the publication of a
+		// durable commit (an exact retry can still repair it).
+		cleanupCtx, cleanupCancel := s.cleanupContext()
+		updated, loadErr := s.loadTrade(cleanupCtx, tradeID)
+		cleanupCancel()
 		if loadErr != nil {
+			_ = s.reconcileTradeByID(tradeID)
 			return onlineOutcome{err: tradeOutcomeUnknownError(tradeID)}
 		}
-		if changed {
-			var manifestSHA *string
-			if updated.manifestSHA != nil {
-				text := hex.EncodeToString(updated.manifestSHA)
-				manifestSHA = &text
+		s.projectAndNotifyTrade(updated)
+		if !tradeIsTerminal(updated.state) {
+			if updatedOwn, _ := updated.participantByAccount(p.accountID); updatedOwn != nil && updatedOwn.partySlot != nil {
+				s.publishTradeOfferChanged(browse, updated)
 			}
-			payload, _ := encodeOnline(struct {
-				SessionID      string  `json:"session_id"`
-				TradeID        string  `json:"trade_id"`
-				Revision       string  `json:"revision"`
-				State          string  `json:"state"`
-				ManifestSHA256 *string `json:"manifest_sha256"`
-			}{
-				SessionID: updated.sessionID, TradeID: tradeID,
-				Revision: strconv.FormatInt(updated.revision, 10), State: updated.state, ManifestSHA256: manifestSHA,
-			})
-			s.publishTradeEvent(browse, nil, "trade_offer_changed", payload)
 		}
 		body, encErr := s.tradeSummaryBody(updated, p.accountID)
 		if encErr != nil {
@@ -1339,10 +1449,8 @@ func (s *Server) confirmTrade(w http.ResponseWriter, r *http.Request, tradeID st
 		}
 		browse, _ := s.browseForSession(trade.sessionID)
 		now := s.now().Unix()
-		firstConfirm := false
 		expiredAbort := false
 		writeErr := store.Write(ctx, s.db, func(tx *sql.Tx) error {
-			firstConfirm = false
 			expiredAbort = false
 			current, loadErr := loadTradeWith(ctx, tx, tradeID)
 			if loadErr != nil {
@@ -1395,7 +1503,6 @@ func (s *Server) confirmTrade(w http.ResponseWriter, r *http.Request, tradeID st
 			}
 			other := current.participants[1-seat]
 			if !other.confirmed {
-				firstConfirm = true
 				return nil
 			}
 			// Second confirmation: the atomic terminal commit.
@@ -1454,22 +1561,21 @@ func (s *Server) confirmTrade(w http.ResponseWriter, r *http.Request, tradeID st
 			_ = s.reconcileTradeByID(tradeID)
 			return onlineOutcome{err: tradeOutcomeUnknownError(tradeID)}
 		}
-		if firstConfirm {
-			payload, _ := encodeOnline(struct {
-				SessionID string `json:"session_id"`
-				TradeID   string `json:"trade_id"`
-				Revision  string `json:"revision"`
-				Seat      int    `json:"seat"`
-			}{
-				SessionID: updated.sessionID, TradeID: tradeID,
-				Revision: strconv.FormatInt(updated.revision, 10), Seat: seat,
-			})
-			s.publishTradeEvent(browse, nil, "trade_confirmed", payload)
-		}
-		// The single projection transition publishes the decision
-		// exactly once when it first becomes visible live; retries
-		// neither re-notify nor move the settlement deadline.
+		// A first confirmation (by either seat) is published
+		// exactly once per round; an exact confirm retry after a
+		// lost publication therefore repairs the peer's stream
+		// instead of staying silent. The single projection
+		// transition after it publishes a terminal decision
+		// exactly once when it first becomes visible live;
+		// retries neither re-notify nor move the deadline.
 		s.projectAndNotifyTrade(updated)
+		if !tradeIsTerminal(updated.state) {
+			for _, participant := range updated.participants {
+				if participant.confirmed {
+					s.publishTradeConfirmed(browse, updated, participant.seat)
+				}
+			}
+		}
 		body, encErr := s.tradeSummaryBody(updated, p.accountID)
 		if encErr != nil {
 			return onlineOutcome{err: encErr}
@@ -1525,7 +1631,7 @@ func (s *Server) abortTradeOutcome(r *http.Request, p principal, tradeID string)
 		return onlineOutcome{err: tradeIndeterminateError()}
 	}
 	if tradeIsTerminal(trade.state) {
-		s.reconcileTradeProjection(trade)
+		s.projectAndNotifyTrade(trade)
 		body, encErr := s.tradeSummaryBody(trade, p.accountID)
 		if encErr != nil {
 			return onlineOutcome{err: encErr}

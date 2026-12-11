@@ -32,11 +32,14 @@ services:
       # Soft Go heap target; pair with the hard limits below and
       # measure actual RSS before enabling public traffic.
       GOMEMLIMIT: 256MiB
+    # The image's single numeric identity (distroless nonroot);
+    # every one-off lifecycle container uses the same identity.
+    user: "65532:65532"
     volumes:
-      # Persistent data directory, owned by the image's numeric
-      # non-root UID/GID (65534). Provisioned by the host owner;
-      # never an anonymous ephemeral volume in production:
-      # bind-mount the real directory or a named volume.
+      # Persistent data directory, owned by uid/gid 65532:65532
+      # with mode 0700. Provisioned by the host owner; never an
+      # anonymous ephemeral volume in production: bind-mount
+      # the real directory or a named volume.
       - /srv/portemon/data:/data
     networks:
       - portemon-edge

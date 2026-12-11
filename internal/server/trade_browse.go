@@ -94,6 +94,22 @@ type tradeBrowse struct {
 	roundTerminal  bool
 	terminalState  string
 	settleDeadline time.Time
+	// Last trade_offer_changed revision and first-confirmation
+	// seat published for the active round, so a lost postcommit
+	// publication is repaired exactly once by an exact retry
+	// instead of re-notifying on every replay. Reset whenever a
+	// round is (re)bound to the projection.
+	offerNotifiedRevision int64
+	confirmNotified       bool
+	confirmNotifiedSeat   int
+}
+
+// resetTradeNotificationsLocked clears the per-round
+// publication markers. The caller holds b.mu.
+func (b *tradeBrowse) resetTradeNotificationsLocked() {
+	b.offerNotifiedRevision = 0
+	b.confirmNotified = false
+	b.confirmNotifiedSeat = 0
 }
 
 func (b *tradeBrowse) phaseLocked() string {
@@ -118,6 +134,7 @@ func (b *tradeBrowse) markRoundCreated(tradeID string, reservation sessionReserv
 	b.roundTerminal = false
 	b.terminalState = ""
 	b.settleDeadline = time.Time{}
+	b.resetTradeNotificationsLocked()
 }
 
 // frozenSnapshots copies both visible snapshots for round creation.
@@ -346,6 +363,13 @@ func (s *Server) readTradeParty(w http.ResponseWriter, r *http.Request, sessionI
 	}
 	// Party reads return full record bytes: share the bounded
 	// download admission with the other large responses.
+	// Authenticate before taking a slot (no rate debit here;
+	// gateCheck revalidates under the identity gate below), so
+	// unauthenticated requests cannot monopolize admission while
+	// blocked behind the gate.
+	if _, ok := s.requireAuth(w, r); !ok {
+		return
+	}
 	if !s.acquireDownloadSlot(w, r) {
 		return
 	}

@@ -46,13 +46,24 @@ esac
 DATA_DIR="${PORTEMON_DATA_DIR:-}"
 [ -n "$DATA_DIR" ] || fail "PORTEMON_DATA_DIR is required"
 CONFIG_FILE="${PORTEMON_BACKUP_CONFIG:-/etc/portemon/backup-config}"
-STAGING_DIR="$DATA_DIR/backup-staging"
-RUNS_DIR="$STAGING_DIR/runs"
-STATUS_DIR="$STAGING_DIR/status"
-LOCK_FILE="$STAGING_DIR/.backup-workflow.lock"
-RESTIC_CACHE_DIR="$STAGING_DIR/restic-cache"
+# Snapshot run directories live under the app-owned data
+# directory: the one-off application container (uid/gid
+# 65532:65532, the image identity) writes the snapshot there.
+RUNS_DIR="$DATA_DIR/backup-staging/runs"
+# Workflow state (lock, status) is scheduler-owned. In image
+# mode the scheduler provisions PORTEMON_BACKUP_STATE_DIR as
+# its own directory (separate from the app-owned data mount);
+# binary/local mode defaults to the historical shared location.
+STATE_DIR="${PORTEMON_BACKUP_STATE_DIR:-$DATA_DIR/backup-staging}"
+STATUS_DIR="$STATE_DIR/status"
+LOCK_FILE="$STATE_DIR/.backup-workflow.lock"
 APP_MODE="${PORTEMON_MODE:-production}"
 RESTIC_BIN="${RESTIC_BIN:-restic}"
+# Numeric identity of the application image (Dockerfile USER).
+# Image-mode one-off containers always run as this user (the
+# image default — never the scheduler's host uid).
+APP_IMAGE_UID="65532"
+APP_IMAGE_GID="65532"
 
 # Snapshot source: either an explicit server binary
 # (PORTEMON_SERVER_BIN, development/local use) or the application
@@ -155,9 +166,28 @@ os.replace(tmp, path)
 
 acquire_workflow_lock() {
   command -v flock >/dev/null 2>&1 || fail "flock is required for the backup workflow lock"
-  mkdir -p "$STAGING_DIR"
+  mkdir -p "$STATE_DIR"
   exec 9>"$LOCK_FILE"
   flock -n 9 || fail "another backup workflow run is in progress"
+}
+
+# ensure_runs_dir creates the snapshot-output parent under the
+# app-owned data directory and, when the scheduler runs as
+# root, hands it to the application image identity so the
+# one-off container can write there. A non-root scheduler that
+# is neither root nor the app uid cannot share this directory;
+# that is a provisioning error, reported as such.
+ensure_runs_dir() {
+  if ! mkdir -p "$RUNS_DIR" 2>/dev/null; then
+    printf 'error: cannot create snapshot runs directory %s (in image mode the scheduler must run as root or as uid %s to share the app-owned data directory; workflow state may live in PORTEMON_BACKUP_STATE_DIR)\n' "$RUNS_DIR" "$APP_IMAGE_UID" >&2
+    return 1
+  fi
+  if [ -n "$IMAGE" ] && [ "$(id -u)" -eq 0 ]; then
+    if ! chown "$APP_IMAGE_UID:$APP_IMAGE_GID" "$RUNS_DIR"; then
+      printf 'error: cannot hand snapshot runs directory %s to uid %s:%s\n' "$RUNS_DIR" "$APP_IMAGE_UID" "$APP_IMAGE_GID" >&2
+      return 1
+    fi
+  fi
 }
 
 # snapshot_step OUTPUT_DIR runs the application's own snapshot
@@ -165,11 +195,14 @@ acquire_workflow_lock() {
 # configured binary directly (the caller runs as the data owner);
 # image mode runs the same CLI in a one-off container with the
 # data directory bind-mounted at /data and a read-only root
-# filesystem. Neither mode drops privileges itself: the execution
-# environment (scheduler/operator) owns the user.
+# filesystem. Image mode always uses the image's own numeric
+# user (65532:65532) — never the scheduler's host uid — and no
+# network: the snapshot needs only the mounted files. The
+# scheduler may be privileged on the host (e.g. root) to read
+# the app-owned snapshot files afterwards for upload, but it
+# must never make the application CLI run as itself.
 snapshot_step() {
   local output_dir="$1"
-  mkdir -p "$RUNS_DIR"
   if [ -n "$IMAGE" ]; then
     local container_output
     case "$output_dir" in
@@ -177,8 +210,7 @@ snapshot_step() {
     *) fail "snapshot output outside the data directory: $output_dir" ;;
     esac
     timeout 300 "$CONTAINER_RUNTIME" run --rm --read-only --tmpfs /tmp:size=64m \
-      --cap-drop ALL --security-opt no-new-privileges \
-      --user "$(id -u):$(id -g)" \
+      --cap-drop ALL --security-opt no-new-privileges --network none \
       -e "PORTEMON_MODE=$APP_MODE" \
       -e PORTEMON_DATA_DIR=/data \
       -v "$DATA_DIR:/data" \
@@ -193,23 +225,77 @@ snapshot_step() {
   fi
 }
 
-# check_staging_space refuses a run whose snapshot staging plus
-# the restic cache allowance cannot fit beside the live database
-# on the data filesystem, so backups can never silently consume
-# the application's emergency reserve. The allowance is an
-# operational budget (default 256 MiB); size the staging mount
-# from the measured database instead of trusting the default.
-check_staging_space() {
-  local db_path reserve_bytes required free_bytes db_bytes
-  db_path="$DATA_DIR/portemon.db"
-  [ -f "$db_path" ] || fail "database not found: $db_path"
-  db_bytes="$(stat -c %s "$db_path" 2>/dev/null || stat -f %z "$db_path")"
-  reserve_bytes="${PORTEMON_BACKUP_RESERVE_BYTES:-268435456}"
-  required=$((db_bytes * 2 + reserve_bytes))
-  free_bytes="$(python3 -c 'import os, sys; s = os.statvfs(sys.argv[1]); print(s.f_bavail * s.f_frsize)' "$DATA_DIR")"
-  if [ "$free_bytes" -lt "$required" ]; then
-    fail "insufficient free space for backup staging: free=$free_bytes required=$required (database=$db_bytes reserve=$reserve_bytes)"
+# validate_backup_reserve prints the configured emergency
+# reserve (PORTEMON_BACKUP_RESERVE_BYTES, default 256 MiB) as a
+# positive bounded decimal, or fails. The bound keeps the
+# subsequent arithmetic far from overflow on any filesystem.
+validate_backup_reserve() {
+  local value="${PORTEMON_BACKUP_RESERVE_BYTES:-268435456}"
+  if ! python3 -c '
+import sys
+value = sys.argv[1]
+if not value.isdigit() or not (0 < int(value) <= 2305843009213693951):
+    sys.exit(1)
+' "$value"; then
+    printf 'error: invalid PORTEMON_BACKUP_RESERVE_BYTES (want a positive bounded decimal): %s\n' "$value" >&2
+    return 1
   fi
+  printf '%s' "$value"
+}
+
+free_bytes_on() {
+  python3 -c 'import os, sys; s = os.statvfs(sys.argv[1]); print(s.f_bavail * s.f_frsize)' "$1"
+}
+
+file_size() {
+  stat -c %s "$1" 2>/dev/null || stat -f %z "$1"
+}
+
+# check_staging_space refuses a run when the data filesystem
+# cannot hold the live database plus its WAL, a same-size
+# snapshot copy, and the configured emergency reserve. This is
+# a guardrail evaluated under the workflow lock after the
+# previous status is read, so a refusal is recorded as a failed
+# attempt (preserving the last success) instead of silently
+# leaving the previous success looking healthy. It is not a
+# hard reservation: on a shared filesystem only isolation or
+# quotas can guarantee the reserve. Maintenance applies the
+# same policy (check_maintain_space). Sets
+# BACKUP_SPACE_ERROR_CODE and returns nonzero on refusal.
+BACKUP_SPACE_ERROR_CODE="insufficient_space"
+check_staging_space() {
+  local reserve_bytes required free_bytes db_bytes wal_bytes=0
+  reserve_bytes="$(validate_backup_reserve)" || {
+    BACKUP_SPACE_ERROR_CODE="invalid_reserve"
+    return 1
+  }
+  BACKUP_SPACE_ERROR_CODE="insufficient_space"
+  [ -f "$DATA_DIR/portemon.db" ] || {
+    printf 'error: database not found: %s\n' "$DATA_DIR/portemon.db" >&2
+    return 1
+  }
+  db_bytes="$(file_size "$DATA_DIR/portemon.db")"
+  if [ -f "$DATA_DIR/portemon.db-wal" ]; then
+    wal_bytes="$(file_size "$DATA_DIR/portemon.db-wal")"
+  fi
+  required="$(python3 -c 'import sys; print((int(sys.argv[1]) + int(sys.argv[2])) * 2 + int(sys.argv[3]))' "$db_bytes" "$wal_bytes" "$reserve_bytes")"
+  free_bytes="$(free_bytes_on "$DATA_DIR")"
+  if [ "$free_bytes" -lt "$required" ]; then
+    printf 'error: insufficient free space for backup staging: free=%s required=%s (database=%s wal=%s reserve=%s)\n' "$free_bytes" "$required" "$db_bytes" "$wal_bytes" "$reserve_bytes" >&2
+    return 1
+  fi
+  return 0
+}
+
+check_maintain_space() {
+  local reserve_bytes free_bytes
+  reserve_bytes="$(validate_backup_reserve)" || return 1
+  free_bytes="$(free_bytes_on "$DATA_DIR")"
+  if [ "$free_bytes" -lt "$reserve_bytes" ]; then
+    printf 'error: insufficient free space for backup maintenance: free=%s required=%s (reserve=%s)\n' "$free_bytes" "$reserve_bytes" "$reserve_bytes" >&2
+    return 1
+  fi
+  return 0
 }
 
 manifest_field() {
@@ -224,15 +310,16 @@ print("" if value is None else value)
 run_restic() {
   local seconds="$1" repo="$2" password_file="$3" key_id="$4" secret_key="$5"
   shift 5
-  mkdir -p "$RESTIC_CACHE_DIR"
+  # --no-cache: restic keeps no persistent cache on this host,
+  # so backup/maintenance cache growth cannot consume the
+  # emergency reserve. Acceptable at this deployment's size.
   timeout "$seconds" env \
     "GOMEMLIMIT=256MiB" \
     "RESTIC_REPOSITORY=$repo" \
     "RESTIC_PASSWORD_FILE=$password_file" \
-    "RESTIC_CACHE_DIR=$RESTIC_CACHE_DIR" \
     "AWS_ACCESS_KEY_ID=$key_id" \
     "AWS_SECRET_ACCESS_KEY=$secret_key" \
-    "$RESTIC_BIN" -r "$repo" "$@"
+    "$RESTIC_BIN" --no-cache -r "$repo" "$@"
 }
 
 # Sets KEY_ID SECRET_KEY PASSWORD_FILE, or returns 11.
@@ -268,7 +355,7 @@ upload_snapshot() {
   load_credentials || return 11
   verify_repository_identity "$repo" || return $?
   local out_file
-  out_file="$(mktemp "$STAGING_DIR/.restic-backup.XXXXXX")" || return 12
+  out_file="$(mktemp "$STATE_DIR/.restic-backup.XXXXXX")" || return 12
   if ! run_restic 600 "$repo" "$PASSWORD_FILE" "$KEY_ID" "$SECRET_KEY" \
     backup --json --host "$host" --tag application -- \
     "$run_dir/portemon.db" "$run_dir/manifest.json" >"$out_file" 2>/dev/null; then
@@ -435,9 +522,8 @@ run)
     [ -n "$SERVER_BIN" ] && [ -x "$SERVER_BIN" ] || fail "server binary not found: $SERVER_BIN (set PORTEMON_SERVER_BIN or PORTEMON_IMAGE)"
   fi
   load_config
-  check_staging_space
   acquire_workflow_lock
-  mkdir -p "$RUNS_DIR" "$STATUS_DIR"
+  mkdir -p "$STATUS_DIR"
 
   operation_id="$(date -u +%Y%m%dT%H%M%SZ)-$$-${RANDOM:-0}"
   run_dir="$RUNS_DIR/$operation_id"
@@ -449,6 +535,23 @@ run)
   prev_service="$(read_status_field "$STATUS_DIR/b2.json" service_id)"
 
   attempt_at="$(now_rfc3339)"
+  # Capacity preflight under the workflow lock, after the prior
+  # status is read: a refusal records a failed attempt with a
+  # stable reason (preserving the last success) and exits
+  # nonzero before any snapshot or maintenance work starts.
+  if ! ensure_runs_dir; then
+    write_status_record "$STATUS_DIR/b2.json" "$attempt_at" \
+      "$prev_success" "$prev_created" "$prev_snap" \
+      "error" "snapshot_failed" "$prev_service"
+    fail "snapshot staging directory unavailable; no snapshot was taken"
+  fi
+  if ! check_staging_space; then
+    write_status_record "$STATUS_DIR/b2.json" "$attempt_at" \
+      "$prev_success" "$prev_created" "$prev_snap" \
+      "error" "$BACKUP_SPACE_ERROR_CODE" "$prev_service"
+    fail "backup staging preflight failed; no snapshot was taken"
+  fi
+  mkdir -p "$RUNS_DIR"
   if ! snapshot_step "$run_dir"; then
     write_status_record "$STATUS_DIR/b2.json" "$attempt_at" \
       "$prev_success" "$prev_created" "$prev_snap" \
@@ -487,6 +590,9 @@ maintain)
   command -v "$RESTIC_BIN" >/dev/null 2>&1 || fail "restic binary not found: $RESTIC_BIN"
   load_config
   acquire_workflow_lock
+  if ! check_maintain_space; then
+    fail "backup maintenance preflight failed; no maintenance work was started"
+  fi
   service_id="$(derive_service_id || true)"
   [ -n "$service_id" ] || fail "cannot derive the service identity for the retention group"
   host="portemon-$service_id"

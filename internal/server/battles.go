@@ -1082,6 +1082,13 @@ type battleTeamResponseWire struct {
 }
 
 func (s *Server) getBattleTeam(w http.ResponseWriter, r *http.Request, battleID, seatText string) {
+	// Authenticate before taking a shared download slot (no
+	// rate debit here; gateCheckBattle revalidates under the
+	// identity gate below), so unauthenticated requests cannot
+	// monopolize admission while blocked behind the gate.
+	if _, ok := s.requireAuth(w, r); !ok {
+		return
+	}
 	if !s.acquireDownloadSlot(w, r) {
 		return
 	}

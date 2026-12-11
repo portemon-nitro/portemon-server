@@ -157,7 +157,13 @@ func reportExpiredError() *apiError {
 func (s *Server) getBattleReport(w http.ResponseWriter, r *http.Request, battleID string) {
 	// The report can be large: hold shared download admission from
 	// load/encode through delivery (the gateCheckBattle bucket
-	// still governs request rate inside).
+	// still governs request rate inside). Authenticate before
+	// taking a slot (no rate debit here; gateCheckBattle
+	// revalidates under the identity gate below), so
+	// unauthenticated requests cannot monopolize admission.
+	if _, ok := s.requireAuth(w, r); !ok {
+		return
+	}
 	if !s.acquireDownloadSlot(w, r) {
 		return
 	}

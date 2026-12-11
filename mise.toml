@@ -8,9 +8,14 @@ actionlint = "1.7.12"
 shellcheck = "0.12.0"
 gitleaks = "8.30.1"
 restic = "0.20.0"
+# C compiler for race-enabled tests (go test -race needs cgo):
+# zig cc is a small, hermetic clang-compatible driver with a
+# bundled libc, unlike a full LLVM/clang install via mise.
+zig = "0.15.2"
 
 [env]
 GOTOOLCHAIN = "local"
+CC = "zig cc"
 
 [tasks.bootstrap]
 description = "Install pinned tools with mise and configure the pre-commit hook"
@@ -45,7 +50,7 @@ description = "Format Go and shell sources"
 run = "go tool gofumpt -w cmd internal && go tool goimports -w -local github.com/portemon-nitro/portemon-server cmd internal && go tool shfmt -i 2 -w scripts/bootstrap.sh scripts/check.sh scripts/lib.sh scripts/check-infra.sh scripts/check-ops.sh scripts/build-release.sh scripts/backup.sh scripts/restore.sh scripts/hooks/pre-commit scripts/image-smoke.sh tests/ops/backup_test.sh"
 
 [tasks.test]
-description = "Race-enabled shuffled tests"
+description = "Race-enabled shuffled tests (C compiler is the mise-pinned zig cc via CC)"
 run = "go test -race -shuffle=on -count=1 ./..."
 
 [tasks.build]
