@@ -9,6 +9,14 @@ set -euo pipefail
 # refuses while the server is running — the deployment owner
 # stops the service first, and the lock (not a host service
 # manager) is the fencing proof.
+#
+# The snapshot input may live outside the data mount (the
+# scheduler staging tree backup.sh writes): in image mode it is
+# mounted read-only at /snapshot into the one-off restore
+# container only. Coordinate with the backup scheduler before
+# restoring: stop scheduled backup runs for the duration (the
+# Go service/maintenance locks fence the server itself; the
+# scheduler workflow lock is not taken here).
 
 fail() {
   printf 'error: %s\n' "$*" >&2
@@ -73,9 +81,15 @@ IMAGE="${PORTEMON_IMAGE:-}"
 if [ -n "$IMAGE" ]; then
   RUNTIME="${PORTEMON_CONTAINER_RUNTIME:-docker}"
   command -v "$RUNTIME" >/dev/null 2>&1 || fail "container runtime not found: $RUNTIME"
+  extra_mount=()
   case "$SNAPSHOT_DIR" in
-  "$DATA_DIR"/*) container_snapshot="/data/${SNAPSHOT_DIR#"$DATA_DIR"/}" ;;
-  *) fail "snapshot must be inside the data directory for image restore: $SNAPSHOT_DIR" ;;
+  "$DATA_DIR"/*)
+    container_snapshot="/data/${SNAPSHOT_DIR#"$DATA_DIR"/}"
+    ;;
+  *)
+    container_snapshot="/snapshot"
+    extra_mount=(-v "$SNAPSHOT_DIR:/snapshot:ro")
+    ;;
   esac
   container_args=(restore --snapshot "$container_snapshot" --confirm-service-id "$CONFIRM_SERVICE_ID")
   if [ "$RESUME" -eq 1 ]; then
@@ -92,6 +106,7 @@ if [ -n "$IMAGE" ]; then
     -e "PORTEMON_MODE=$APP_MODE" \
     -e PORTEMON_DATA_DIR=/data \
     -v "$DATA_DIR:/data" \
+    "${extra_mount[@]+"${extra_mount[@]}"}" \
     "$IMAGE" "${container_args[@]}"
 fi
 

@@ -9,13 +9,16 @@ mismatch refuses the run before any upload.
 ## What a backup is
 
 Each run asks the application image for a consistent snapshot
-(one-off CLI container sharing the data mount:
+(one-off CLI container with the data mount at `/data` and the
+scheduler staging parent mounted at `/snapshot`:
 `snapshot --output DIR` — `VACUUM INTO` a staging database,
 verify integrity/foreign keys/metadata, hash it, write
 `manifest.json` with `service_id`, `recovery_epoch`,
 `schema_version`, and `db_sha256`, sync, publish by rename).
 The snapshot directory is pre-checked against the manifest by
-the Go snapshot verifier, then uploaded to B2 with restic. The
+the Go snapshot verifier, validated host-side as a real
+directory holding regular `portemon.db`/`manifest.json`
+files (never symlinks), then uploaded to B2 with restic. The
 database file is never copied live. Local development may
 instead point `PORTEMON_SERVER_BIN` at a built binary; there is
 no host-installed binary in the deployment contract.
@@ -30,37 +33,55 @@ application contact, via a short-lived container from
 runtime binary). That container always runs as the image's
 numeric identity (uid/gid 65532:65532, no host-uid override,
 no network); the scheduler itself may be privileged on the
-host (root) so it can read the app-owned snapshot files for
-upload, but it never runs the application CLI as itself.
+host (root) so it can read the validated snapshot files for
+upload, but it never runs the application CLI as itself, and
+it never performs ownership changes or recursive operations
+through paths the application can write.
 
-State is split by owner. Scheduler-owned workflow state —
-the workflow lock and `status/b2.json` — lives in
-`PORTEMON_BACKUP_STATE_DIR` (provision it scheduler-owned,
-separate from the app-owned data mount; binary/local mode
-defaults to the historical `<data-dir>/backup-staging/`).
-Snapshot run directories live under
-`<data-dir>/backup-staging/runs/` (newest two kept, pruned by
-the workflow, never while a restore is in progress): the
-script hands that directory to uid 65532 when run as root, so
-the one-off container can write there. A non-root scheduler
-that is neither root nor uid 65532 cannot share it.
+State is split by owner, and in image mode every piece is
+mandatory — there is no fallback into the app-owned tree:
+
+- `PORTEMON_BACKUP_STATE_DIR` — scheduler-owned workflow
+  state (the workflow lock and `status/b2.json`). Provision
+  it scheduler-owned (mode 0700), outside the data mount.
+- `PORTEMON_BACKUP_STAGING_DIR` — scheduler-controlled
+  staging parent (mode 0700), outside the data mount and
+  separate from the state directory. Its `runs/` child
+  (newest two kept, pruned by the workflow, never while a
+  restore is in progress) is handed to uid 65532 mode 0700
+  and mounted into the one-off snapshot container only;
+  the serving container never sees the staging parent.
+
+Image-mode invocation without either directory, with one
+inside the data mount or the other, or with a path that is
+missing, a non-directory, or contains a symlink component
+fails closed before any lock, directory creation, or
+container run. A non-root scheduler that is neither root nor
+uid 65532 cannot provision `runs/` and is refused. Binary/
+local mode (single principal, developer use only) defaults
+both directories to the historical `<data-dir>/backup-staging/`.
 Restic runs with `--no-cache` (no persistent cache on this
 host) under a `GOMEMLIMIT` ceiling.
 
 Capacity is guardrailed, not hard-reserved: under the workflow
 lock and after the previous status is read, every `run`
-preflights free space against twice the live database plus
-its WAL (`portemon.db-wal` when present) plus the emergency
-reserve (`PORTEMON_BACKUP_RESERVE_BYTES`, a positive bounded
-decimal, default 256 MiB); `maintain` applies the same reserve
-check before starting any work. A refusal records a failed
-attempt (`insufficient_space` / `invalid_reserve`) preserving
-the last successful snapshot, so `status` fails immediately
-instead of reporting the previous success as healthy. On a
-shared filesystem this is a conservative check, not a
-guarantee: only a separate/partitioned staging filesystem or
-quotas can hard-bound growth. Size the data mount from the
-measured database, WAL, retention, and reserve.
+preflights the staging filesystem's free space against twice
+the live database plus its WAL (`portemon.db-wal` when
+present) plus the emergency reserve
+(`PORTEMON_BACKUP_RESERVE_BYTES`, a positive bounded decimal,
+default 256 MiB); `maintain` applies the same reserve check
+against the staging filesystem before starting any work. A
+refusal records a failed attempt (`insufficient_space` /
+`invalid_reserve`) preserving the last successful snapshot, so
+`status` fails immediately instead of reporting the previous
+success as healthy. When the staging parent is on a different
+filesystem than the data mount (the recommended layout),
+budget that filesystem independently for the retained
+snapshot copies plus the reserve, and size the data mount
+from the measured database, WAL, and reserve. On a shared
+filesystem this is a conservative check, not a guarantee:
+only a separate/partitioned staging filesystem or quotas can
+hard-bound growth.
 
 ## Configuration
 
@@ -105,8 +126,9 @@ repository (cron, systemd timers on the host, or a Compose
 profile — this repo ships no units):
 
 - hourly: `backup.sh run` with `PORTEMON_IMAGE`,
-  `PORTEMON_DATA_DIR`, and a scheduler-owned
-  `PORTEMON_BACKUP_STATE_DIR` set in the backup environment;
+  `PORTEMON_DATA_DIR`, and scheduler-owned
+  `PORTEMON_BACKUP_STATE_DIR` + `PORTEMON_BACKUP_STAGING_DIR`
+  set in the backup environment;
 - daily: `backup.sh maintain` — `restic forget --keep-hourly 24
   --keep-daily 7 --keep-weekly 4 --prune` for this application's
   snapshot group, then `restic check` (with `--read-data` on
@@ -131,10 +153,12 @@ backup.
 ## Restore
 
 1. Stop the application service (the deployment owner stops the
-   container; nothing in this repo stops it for you).
+   container; nothing in this repo stops it for you) and stop
+   scheduled backup runs for the duration of the restore.
 2. Restore the chosen snapshot with restic to a scratch
-   directory inside the data mount (image mode requires the
-   snapshot under `PORTEMON_DATA_DIR`). Make the restored tree
+   directory (the staging tree outside the data mount works;
+   image mode mounts a snapshot outside `PORTEMON_DATA_DIR`
+   read-only at `/snapshot`). Make the restored tree
    readable by uid 65532 before invoking the image: a restic
    restore run as root preserves the recorded app ownership;
    a restore as any other user must hand the snapshot files

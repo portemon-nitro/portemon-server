@@ -21,19 +21,19 @@ the cycle.
 3. **Write one failing test — or a characterization test — before production code.**
 4. **Run the narrow test and verify it is red for the intended behavioral reason.** A red
    from a compile error, wrong env, missing tool, or unrelated failure is not a signal;
-   fix the test first. Narrow runs use `go test` directly (see below); `scripts/test.sh`
+   fix the test first. Narrow runs use `go test` directly (see below); `mise run test`
    has no filter arguments.
 5. **Implement the minimum behavior that makes it green**, at the owning package
    (`cmd/portemon-server`, `internal/config`, `internal/store`, `internal/server`,
    `internal/uuid`). Follow the ownership map in `AGENTS.md`.
-6. **Refactor while green.** Run `make fmt` if formatting moved.
+6. **Refactor while green.** Run `mise run fmt` if formatting moved.
 7. **For stateful, persistent, or lifecycle code, add at least one failure or multi-step
    sequence test**: a rolled-back `store.Write`, a second `serve` refused by the lock, a
    restart that must preserve `service_id`/`recovery_epoch`, a failed snapshot leaving
    nothing published, shutdown cancelling a waiting handler. Pick the sequence that
    distinguishes correct ownership from the plausible bug; do not multiply cases
    mechanically.
-8. **Run the narrow test, then the owning package, then `make test`** — and `make check`
+8. **Run the narrow test, then the owning package, then `mise run test`** — and `mise run check`
    when the change touches tooling, scripts, pins, or broad composition (see
    `change-review` for verification selection).
 9. **Report** the red signal, the green signal, the tests added or changed, and any case
@@ -57,8 +57,8 @@ Tests live beside their owner in the same package; there is no `tests/` tree.
   sequences, competing-process refusal. Env-dependent tests use `t.Setenv` and must not
   run in parallel with each other.
 - **Fuzz** — the strict JSON decoder (`FuzzDecodeEnvelope`, `internal/server`). A new fuzz
-  target is only exercised by `make fuzz` / `make check` after it is added to the explicit
-  `TARGETS` list in `scripts/fuzz.sh`; an unregistered fuzz function is dead evidence.
+  target is only exercised by `mise run fuzz` / `mise run check` after it is added to
+  `[tasks.fuzz]` in `mise.toml`; an unregistered fuzz function is dead evidence.
 - **Acceptance** — a user-visible flow through production composition (real binary
   lifecycle: `init` → `serve` → HTTP → restart/`db-check`/`snapshot`). `.agents/skills/acceptance-testing/SKILL.md`
   owns its rules; read it before writing one.
@@ -69,15 +69,15 @@ isolates the failure cause; keep the acceptance test when composition is the con
 ## Running tests
 
 - Narrow: `CGO_ENABLED=1 go test -race -run '^TestName$' ./internal/server/` (the same
-  flags `scripts/test.sh` uses; `-race` needs a C toolchain — the
+  flags the `test` task in `mise.toml` uses; `-race` needs a C toolchain — the
   mise-pinned `zig cc` via `CC` in `mise.toml` `[env]`, so run it
   under an activated mise environment or `mise exec --`). Package scope:
   `go test -race ./internal/store/`.
-- Full package suite: `make test` (`scripts/test.sh`: `-race -shuffle=<seed> -count=1
-  ./...`). It takes no filter/layer arguments — do not invent any.
-- Gate: `make check` adds lint, pin consistency, shell/action checks, gitleaks, cross
-  builds, govulncheck, and bounded fuzzing. Missing tools fail — run `make bootstrap`
-  (mise-shared cache or repo-local `.tools/`), never skip or suppress.
+- Full package suite: `mise run test` (`mise.toml` `[tasks.test]`: `-race -shuffle=on
+  -count=1 ./...`). It takes no filter/layer arguments — do not invent any.
+- Gate: `mise run check` adds lint, pin consistency, shell/action checks, gitleaks, cross
+  builds, govulncheck, and bounded fuzzing. Missing tools fail — run `mise run bootstrap`
+  (mise's shared cache), never skip or suppress.
 
 ## Rules
 
@@ -107,7 +107,7 @@ A red result is only useful if it names the missing behavior. When the test fail
 the error: is it the behavior, or a compile error, a missing pinned tool
 (`verify_go_version` / `require_tools` in `scripts/lib.sh`), a missing C toolchain for
 `-race`, a wrong `PORTEMON_*` env, or a poisoned fixture? An environment failure means
-the test setup is wrong, not the production code. Fix the setup (usually `make bootstrap`
+the test setup is wrong, not the production code. Fix the setup (usually `mise run bootstrap`
 in a fresh clone) and re-observe.
 
 Tests must be deterministic under `-shuffle` and `-race`: no fixed ports (use
@@ -126,5 +126,5 @@ servers you start.
 | "I'll assert the internal call order, it's deterministic" | Assert behavior and ownership. Call order and private fields are implementation detail. |
 | "The refactor is behavior-preserving, no tests needed" | If the behavior is unprotected, it moves with the code. Characterize first. |
 | "The round trip passes, so the format is right" | Writer and reader can share the same mistake. Add an independently authored anchor (open the snapshot with `db-check`, parse the manifest, re-read with a fresh handle). |
-| "One final `make check` run is enough" | Narrow test first, then package, then `make test` — a red at the end is cheap to localize early. |
-| "`scripts/test.sh --filter` will narrow this" | There is no such flag. Use `go test -race -run` for the narrow evidence, `make test` for the suite. |
+| "One final `mise run check` run is enough" | Narrow test first, then package, then `mise run test` — a red at the end is cheap to localize early. |
+| "`mise run test --filter` will narrow this" | There is no such flag. Use `go test -race -run` for the narrow evidence, `mise run test` for the suite. |

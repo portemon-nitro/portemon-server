@@ -96,9 +96,10 @@ type tradeBrowse struct {
 	settleDeadline time.Time
 	// Last trade_offer_changed revision and first-confirmation
 	// seat published for the active round, so a lost postcommit
-	// publication is repaired exactly once by an exact retry
-	// instead of re-notifying on every replay. Reset whenever a
-	// round is (re)bound to the projection.
+	// publication is repaired exactly once by the single
+	// project-and-publish owner (mutation, exact retry, or
+	// maintenance after an outcome GET) instead of re-notifying
+	// on every pass. Reset whenever a round is (re)bound.
 	offerNotifiedRevision int64
 	confirmNotified       bool
 	confirmNotifiedSeat   int
@@ -123,18 +124,6 @@ func (b *tradeBrowse) phaseLocked() string {
 		return "selecting"
 	}
 	return "party_setup"
-}
-
-func (b *tradeBrowse) markRoundCreated(tradeID string, reservation sessionReservation) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	id := tradeID
-	b.activeTradeID = &id
-	b.reservation = cloneReservation(&reservation)
-	b.roundTerminal = false
-	b.terminalState = ""
-	b.settleDeadline = time.Time{}
-	b.resetTradeNotificationsLocked()
 }
 
 // frozenSnapshots copies both visible snapshots for round creation.

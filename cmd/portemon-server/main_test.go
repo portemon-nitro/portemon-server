@@ -152,7 +152,7 @@ func TestServeStartsAndCompetingProcessRefused(t *testing.T) {
 	}()
 
 	base := "http://" + addr
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(10 * time.Second)
 	up := false
 	for time.Now().Before(deadline) {
 		resp, getErr := tryGet(base + "/healthz")
@@ -190,15 +190,7 @@ func TestServeStartsAndCompetingProcessRefused(t *testing.T) {
 		t.Fatal("competing serve succeeded")
 	}
 
-	cancel()
-	select {
-	case code := <-done:
-		if code != 0 {
-			t.Fatalf("serve shutdown exit = %d, want 0", code)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("serve did not stop after cancel")
-	}
+	stopServe(t, cancel, done)
 
 	// Lock released: a fresh serve can start again.
 	ctx2, cancel2 := context.WithCancel(context.Background())
@@ -207,7 +199,7 @@ func TestServeStartsAndCompetingProcessRefused(t *testing.T) {
 		var stdout, stderr bytes.Buffer
 		done2 <- run(ctx2, []string{"serve"}, &stdout, &stderr)
 	}()
-	deadline = time.Now().Add(5 * time.Second)
+	deadline = time.Now().Add(10 * time.Second)
 	up = false
 	for time.Now().Before(deadline) {
 		resp, getErr := tryGet(base + "/healthz")
@@ -224,15 +216,7 @@ func TestServeStartsAndCompetingProcessRefused(t *testing.T) {
 		cancel2()
 		t.Fatal("restarted server never became ready")
 	}
-	cancel2()
-	select {
-	case code := <-done2:
-		if code != 0 {
-			t.Fatalf("restarted serve exit = %d", code)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("restarted serve did not stop")
-	}
+	stopServe(t, cancel2, done2)
 }
 
 type infoBody struct {
@@ -297,7 +281,14 @@ func stopServe(t *testing.T, cancel context.CancelFunc, done chan int) {
 		if code != 0 {
 			t.Fatalf("serve shutdown exit = %d, want 0", code)
 		}
-	case <-time.After(10 * time.Second):
+	// The server's own shutdown budget is 10s (Serve's drain
+	// context), and net/http Shutdown polls for quiescence —
+	// including its 5s grace for a just-accepted connection —
+	// so a wall-clock wait must exceed that budget plus
+	// scheduling slack under parallel -race package load. A
+	// shutdown that truly exceeds its budget still fails
+	// here via the nonzero exit-code assertion above.
+	case <-time.After(20 * time.Second):
 		t.Fatal("serve did not stop after cancel")
 	}
 }

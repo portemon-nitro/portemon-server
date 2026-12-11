@@ -334,3 +334,100 @@ func TestTradeOfferAndConfirmReplayRepublish(t *testing.T) {
 		t.Fatalf("bob received no trade_confirmed from confirm replay (events: %+v)", events.Events)
 	}
 }
+
+// T03: an offer or first confirmation commits but its postcommit
+// publication is lost while the browse binding and session
+// reservation remain intact. The caller recovers through the
+// documented outcome GET (no repeated mutation); maintenance
+// must then announce the durable state to the peer exactly once.
+func TestTradeMaintenanceNotifiesAlreadyBoundAfterOutcomeGET(t *testing.T) {
+	h := startSvc(t, t.TempDir(), nil)
+	alice, bob, frozen, aliceClient, bobClient := startTradeClients(t, h, "union_room")
+
+	tradeID := uuidpkg.New().String()
+	mustCreateTrade(t, h, alice, frozen, tradeID)
+	browse, ok := h.srv.browseForSession(frozen.sessionID)
+	if !ok {
+		t.Fatal("no browse for session")
+	}
+
+	// Alice's offer commits; simulate the lost publication by
+	// clearing only the notified watermark. The active binding
+	// stays intact (unlike the replay test's projection loss).
+	summary := mustOfferTrade(t, h, alice.acct.DeviceToken, tradeID, "0", "1", 0, aliceClient.records()[0])
+	browse.mu.Lock()
+	browse.offerNotifiedRevision = 0
+	bound := browse.activeTradeID != nil && *browse.activeTradeID == tradeID
+	browse.mu.Unlock()
+	if !bound {
+		t.Fatal("precondition: round no longer bound to browse")
+	}
+	headBefore := ownLastEventSeq(t, h, bob)
+
+	// Documented recovery: outcome GET only, no mutation resend.
+	outcome := mustTradeOutcome(t, h, alice.acct.DeviceToken, tradeID)
+	if outcome.Revision != summary.Revision || outcome.State != summary.State {
+		t.Fatalf("outcome GET = %q rev %q, want %q rev %q", outcome.State, outcome.Revision, summary.State, summary.Revision)
+	}
+	lockedTradeExpiryPass(t, h)
+	events := pollEventsOnce(t, h, bob, headBefore, 0)
+	ev := findEvent(events, "trade_offer_changed")
+	if ev == nil {
+		t.Fatalf("bob received no trade_offer_changed from maintenance after outcome GET (events: %+v)", events.Events)
+	}
+	if ev.Payload["revision"] != summary.Revision {
+		t.Fatalf("maintenance trade_offer_changed revision = %v, want %s", ev.Payload["revision"], summary.Revision)
+	}
+	bobOutcome := mustTradeOutcome(t, h, bob.acct.DeviceToken, tradeID)
+	if bobOutcome.Revision != summary.Revision {
+		t.Fatalf("bob outcome revision = %q, want %q", bobOutcome.Revision, summary.Revision)
+	}
+
+	// Repeated maintenance and an exact offer retry must not storm.
+	headAfter := ownLastEventSeq(t, h, bob)
+	lockedTradeExpiryPass(t, h)
+	_ = mustOfferTrade(t, h, alice.acct.DeviceToken, tradeID, "0", "1", 0, aliceClient.records()[0])
+	lockedTradeExpiryPass(t, h)
+	events = pollEventsOnce(t, h, bob, headAfter, 0)
+	if ev := findEvent(events, "trade_offer_changed"); ev != nil {
+		t.Fatalf("repeated maintenance/retry re-notified offer: %+v", ev)
+	}
+
+	// Bob offers (prepared); Alice first-confirms and that
+	// publication is lost the same way.
+	summary = mustOfferTrade(t, h, bob.acct.DeviceToken, tradeID, summary.Revision, "1", 0, bobClient.records()[0])
+	preparedSHA := *summary.ManifestSHA256
+	preparedRevision := summary.Revision
+	status, data, _ := confirmTradeRaw(t, h, alice.acct.DeviceToken, tradeID, preparedRevision, preparedSHA)
+	expectStatus(t, "first confirm", status, http.StatusOK, data)
+	browse.mu.Lock()
+	browse.confirmNotified = false
+	browse.confirmNotifiedSeat = 0
+	bound = browse.activeTradeID != nil && *browse.activeTradeID == tradeID
+	browse.mu.Unlock()
+	if !bound {
+		t.Fatal("precondition: round no longer bound before confirm repair")
+	}
+	headBefore = ownLastEventSeq(t, h, bob)
+	outcome = mustTradeOutcome(t, h, alice.acct.DeviceToken, tradeID)
+	if outcome.Revision != preparedRevision {
+		t.Fatalf("confirm outcome revision = %q, want %q", outcome.Revision, preparedRevision)
+	}
+	lockedTradeExpiryPass(t, h)
+	events = pollEventsOnce(t, h, bob, headBefore, 0)
+	ev = findEvent(events, "trade_confirmed")
+	if ev == nil {
+		t.Fatalf("bob received no trade_confirmed from maintenance after outcome GET (events: %+v)", events.Events)
+	}
+	if ev.Payload["seat"] != float64(0) {
+		t.Fatalf("maintenance trade_confirmed seat = %v, want 0", ev.Payload["seat"])
+	}
+	headAfter = ownLastEventSeq(t, h, bob)
+	lockedTradeExpiryPass(t, h)
+	status, data, _ = confirmTradeRaw(t, h, alice.acct.DeviceToken, tradeID, preparedRevision, preparedSHA)
+	expectStatus(t, "first confirm retry", status, http.StatusOK, data)
+	events = pollEventsOnce(t, h, bob, headAfter, 0)
+	if ev := findEvent(events, "trade_confirmed"); ev != nil {
+		t.Fatalf("repeated maintenance/retry re-notified confirmation: %+v", ev)
+	}
+}

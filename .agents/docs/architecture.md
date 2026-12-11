@@ -141,6 +141,17 @@ directory is provisioned mode 0700 owned by it, backup/restore
 wrappers never override it with the host caller's uid, and
 the smoke test asserts the real filesystem behavior.
 
+The privileged backup scheduler is a separate trust domain:
+its workflow state and staging parent are mandatory,
+scheduler-owned directories outside the app-writable data
+mount (validated free of symlink components; missing or
+overlapping paths fail closed in image mode). Only the
+staging `runs/` child is handed to the app identity and
+mounted into the one-off snapshot container; the scheduler
+never chowns, reads, uploads, or prunes through
+app-controlled paths, and host reads accept only the
+expected regular snapshot files.
+
 Deployment ownership is split: this repository owns the image
 release contract, the full data lifecycle
 (init/migrate/snapshot/restore/B2 backup workflow), and the
