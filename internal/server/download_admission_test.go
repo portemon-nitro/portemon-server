@@ -124,12 +124,19 @@ func TestUnauthenticatedDownloadsDoNotHoldSlotsWhileGateBlocked(t *testing.T) {
 
 // blockingResponseWriter stalls the first body write until
 // released, modelling a slow reader on a legitimate large read.
+// It records the status (before signalling entry) and the body
+// it was asked to write, so a test can prove the stalled
+// response is the successful one it intends to exercise, not
+// an earlier error path. Body contents are only read after the
+// dispatch goroutine has finished.
 type blockingResponseWriter struct {
-	header  http.Header
-	status  int
-	entered chan struct{}
-	release chan struct{}
-	once    sync.Once
+	header      http.Header
+	status      int
+	body        []byte
+	entered     chan struct{}
+	release     chan struct{}
+	releaseOnce sync.Once
+	once        sync.Once
 }
 
 func (w *blockingResponseWriter) Header() http.Header { return w.header }
@@ -138,9 +145,17 @@ func (w *blockingResponseWriter) WriteHeader(status int) {
 }
 
 func (w *blockingResponseWriter) Write(p []byte) (int, error) {
+	w.body = append(w.body, p...)
 	w.once.Do(func() { close(w.entered) })
 	<-w.release
 	return len(p), nil
+}
+
+// unblock releases a stalled write exactly once, so a deferred
+// cleanup can guarantee the handler is freed even when an
+// assertion fails while the write is still paused.
+func (w *blockingResponseWriter) unblock() {
+	w.releaseOnce.Do(func() { close(w.release) })
 }
 
 // A legitimate authenticated large read holds its download slot

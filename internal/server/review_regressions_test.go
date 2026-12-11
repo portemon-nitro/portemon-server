@@ -975,6 +975,13 @@ func TestGTSNewTransfersRefuseDeletedSave(t *testing.T) {
 		saveHeaders(buyer.DeviceToken, h.epoch, randomKey(t)))
 	expectStatus(t, "buyer deletes save", status, http.StatusOK, data)
 
+	// The keyless preflight refuses the deleted identity too:
+	// registration cannot resurrect a tombstoned save.
+	status, _, data = onlineDo(t, h, http.MethodPost, "/v1/playthroughs/"+buyerPT+"/online-state", []byte(`{}`), authHeaders(buyer.DeviceToken, h.epoch))
+	if status != http.StatusConflict || errorBodyOf(t, data).Code != "save_deleted" {
+		t.Fatalf("preflight on deleted save = %d (%s), want 409 save_deleted", status, data)
+	}
+
 	// A fresh deposit on the deleted playthrough is refused.
 	depositBody := gtsDepositBody(t, h, buyerPT, uuidpkg.New().String(), uuidpkg.New().String(), "0", "BuyerTrainer",
 		gtsTestMon{label: "deleted-deposit", species: 25, level: 5, gender: "male"},
@@ -1030,17 +1037,27 @@ func newBlockingResponseWriter() *blockingResponseWriter {
 // A completed exchange mutation must release the identity gate
 // before its response is written, and a history read must end
 // its transaction before writing, so a slow reader cannot stall
-// unrelated accounts on the single connection.
+// unrelated accounts on the single connection. Both phases
+// assert the successful committed outcome (201 + durable head,
+// then 200 + the committed transfer in history): entry into a
+// blocking writer alone also happens on the 404 error path a
+// deposit takes before the playthrough identity is admitted,
+// which would let this regression guard pass while exercising
+// neither the committed write nor the successful read.
 func TestGTSResponsesReleaseGateAndTransactionBeforeWrite(t *testing.T) {
 	h := startSvc(t, t.TempDir(), nil)
 	owner := mustCreateAccount(t, h, "GateOwner", "gate-owner-phone")
 	playthroughID := uuidpkg.New().String()
 	listingID := uuidpkg.New().String()
 	operationID := uuidpkg.New().String()
+	// Mandatory preflight admission: without it the deposit is
+	// refused (404) before any ownership transition commits.
+	gtsPreflightPlaythrough(t, h, owner.DeviceToken, playthroughID)
 	body := gtsDepositBody(t, h, playthroughID, listingID, operationID, "0", "GateTrainer",
 		gtsTestMon{label: "gate-mon", species: 25, level: 5, gender: "male"}, gtsWanted(133, "any", 1, 100))
 
 	writer := newBlockingResponseWriter()
+	defer writer.unblock()
 	req := httptest.NewRequest(http.MethodPost, "/v1/gts/listings", strings.NewReader(string(body)))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+owner.DeviceToken)
@@ -1056,6 +1073,10 @@ func TestGTSResponsesReleaseGateAndTransactionBeforeWrite(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("exchange mutation never reached the response write")
 	}
+	// Status was recorded before the writer signalled entry.
+	if writer.status != http.StatusCreated {
+		t.Fatalf("deposit response status = %d, want %d (a refusal exercises no committed write)", writer.status, http.StatusCreated)
+	}
 	acquired := make(chan struct{})
 	go func() {
 		unlock := h.srv.lockIdentity()
@@ -1067,17 +1088,28 @@ func TestGTSResponsesReleaseGateAndTransactionBeforeWrite(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("identity gate still held while the exchange response is being written")
 	}
-	close(writer.release)
+	writer.unblock()
 	select {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("exchange mutation never finished")
+	}
+	if writer.status != http.StatusCreated {
+		t.Fatalf("deposit response status = %d, want %d", writer.status, http.StatusCreated)
+	}
+	outcome := gtsOutcomeOf(t, writer.body)
+	if got := gtsShallowStr(outcome, "operation_id"); got != operationID {
+		t.Fatalf("deposit operation_id = %q, want %q (body: %.300s)", got, operationID, writer.body)
+	}
+	if head := gtsHeadSeq(t, h, owner.AccountID, playthroughID); head != 1 {
+		t.Fatalf("head after committed deposit = %d, want 1", head)
 	}
 
 	// History: while its (large) response write is paused, an
 	// independent database query on the single connection must
 	// still complete.
 	historyWriter := newBlockingResponseWriter()
+	defer historyWriter.unblock()
 	historyReq := httptest.NewRequest(http.MethodGet, "/v1/playthroughs/"+playthroughID+"/transfers", nil)
 	historyReq.Header.Set("Authorization", "Bearer "+owner.DeviceToken)
 	historyReq.Header.Set("X-Portemon-Recovery-Epoch", h.epoch)
@@ -1090,6 +1122,9 @@ func TestGTSResponsesReleaseGateAndTransactionBeforeWrite(t *testing.T) {
 	case <-historyWriter.entered:
 	case <-time.After(10 * time.Second):
 		t.Fatal("transfer history never reached the response write")
+	}
+	if historyWriter.status != http.StatusOK {
+		t.Fatalf("transfer history status = %d, want %d (a refusal exercises no committed read)", historyWriter.status, http.StatusOK)
 	}
 	queried := make(chan error, 1)
 	go func() {
@@ -1104,11 +1139,25 @@ func TestGTSResponsesReleaseGateAndTransactionBeforeWrite(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("transfer history still holds the connection while its response is being written")
 	}
-	close(historyWriter.release)
+	historyWriter.unblock()
 	select {
 	case <-historyDone:
 	case <-time.After(5 * time.Second):
 		t.Fatal("transfer history never finished")
+	}
+	if historyWriter.status != http.StatusOK {
+		t.Fatalf("transfer history status = %d, want %d", historyWriter.status, http.StatusOK)
+	}
+	var page gtsTransfersPage
+	decodeInto(t, historyWriter.body, &page)
+	if len(page.Entries) != 1 {
+		t.Fatalf("history entries = %d, want the one committed deposit (body: %.300s)", len(page.Entries), historyWriter.body)
+	}
+	if got := gtsShallowStr(page.Entries[0].Decision, "operation_id"); got != operationID {
+		t.Fatalf("history entry operation_id = %q, want the committed deposit %q", got, operationID)
+	}
+	if page.CurrentTradeSeq != "1" {
+		t.Fatalf("history current_trade_seq = %q, want 1", page.CurrentTradeSeq)
 	}
 }
 

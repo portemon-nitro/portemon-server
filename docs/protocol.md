@@ -147,8 +147,9 @@ are limited to ten per minute per account and per IP.
 
 Playthrough IDs are client-supplied account-owned UUIDs. A playthrough
 identity can exist without cloud payload bytes. Writes require a UUID
-`Idempotency-Key` header. `POST /v1/playthroughs/{id}/online-state`
-with `{}` admits the identity if absent (under the per-account
+`Idempotency-Key` header, except the `POST /v1/playthroughs/{id}/online-state`
+preflight below, which is contracted by playthrough identity instead.
+That preflight with `{}` admits the identity if absent (under the per-account
 identity cap and the physical reserve) and returns the same
 online-state shape as the GET; registration is contracted by
 playthrough identity, not by request key or bytes, and stores no

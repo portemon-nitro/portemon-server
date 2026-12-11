@@ -246,6 +246,13 @@ func TestGTSRecoveryRestartRestoreAndFence(t *testing.T) {
 		if head := gtsHeadSeq(t, h, buyer2.AccountID, buyerPT); head != 1 {
 			t.Fatalf("buyer head after cross-epoch replay = %d, want 1", head)
 		}
+		// The preflight itself refuses the quarantined identity
+		// (Bearer + epoch only, no key): registration cannot
+		// launder an indeterminate playthrough into admission.
+		status, _, data = onlineDo(t, h, http.MethodPost, "/v1/playthroughs/"+sellerPT+"/online-state", []byte(`{}`), authHeaders(seller2.DeviceToken, h.epoch))
+		if status != http.StatusConflict || errorBodyOf(t, data).Code != "gts_indeterminate" {
+			t.Fatalf("preflight on indeterminate playthrough = %d (%s), want 409 gts_indeterminate", status, data)
+		}
 		// New mutations for the quarantined playthrough are
 		// blocked: claim, fresh deposit, and save upload alike.
 		claimOp := uuidpkg.New().String()
@@ -731,11 +738,10 @@ func TestGTSCancelCarriesMaxSizeOriginal(t *testing.T) {
 
 	// An oversized inner original and an oversized outer
 	// envelope are refused separately, both as payload limits.
-	oversizedInner := padToLimit(gtsDepositBody(t, h, lostPT, uuidpkg.New().String(), uuidpkg.New().String(), "0", "MaxTrainer", mon, wanted), 1)
 	innerOp := uuidpkg.New().String()
-	_ = innerOp
+	oversizedInner := padToLimit(gtsDepositBody(t, h, lostPT, uuidpkg.New().String(), innerOp, "0", "MaxTrainer", mon, wanted), 1)
 	cancelBody = gtsCancelBody(t, h.epoch, lostPT, oversizedInner)
-	status, data = gtsDoOp(t, h, alice.DeviceToken, "/v1/gts/operations/"+lostOp+"/cancel", cancelBody, lostOp)
+	status, data = gtsDoOp(t, h, alice.DeviceToken, "/v1/gts/operations/"+innerOp+"/cancel", cancelBody, innerOp)
 	if status != http.StatusRequestEntityTooLarge {
 		t.Fatalf("oversized inner original cancel = %d (%s), want 413", status, data)
 	}
@@ -928,4 +934,56 @@ func TestGTSPreflightRefusesAtIdentityCap(t *testing.T) {
 	if outcome := gtsOutcomeOf(t, data); outcome["state"] != "aborted" {
 		t.Fatalf("cap fence state = %v, want aborted", outcome["state"])
 	}
+}
+
+// The preflight is contracted by Bearer + epoch + playthrough
+// identity alone: no Idempotency-Key is required or stored.
+// An absent identity is refused below the physical reserve
+// (before escrow can be journaled against it) and admitted
+// above it; once admitted, re-registering is a pure read of
+// current state and still succeeds below the reserve.
+func TestGTSPreflightNeedsNoKeyAndRespectsReserve(t *testing.T) {
+	h := startSvc(t, t.TempDir(), nil)
+	alice := mustCreateAccount(t, h, "PreflightBoundary", "preflight-boundary-phone")
+	playthroughID := uuidpkg.New().String()
+	// Deliberately no Idempotency-Key header.
+	headers := authHeaders(alice.DeviceToken, h.epoch)
+	path := "/v1/playthroughs/" + playthroughID + "/online-state"
+
+	var free atomic.Int64
+	h.srv.freeSpace = func() (int64, error) { return free.Load(), nil }
+
+	// Below the physical reserve the absent identity is
+	// refused and no row is admitted.
+	free.Store(0)
+	status, _, data := onlineDo(t, h, http.MethodPost, path, []byte(`{}`), headers)
+	if status != http.StatusConflict || errorBodyOf(t, data).Code != "quota_exceeded" {
+		t.Fatalf("preflight below physical reserve = %d (%s), want 409 quota_exceeded", status, data)
+	}
+	status, _, _ = onlineDo(t, h, http.MethodGet, path, nil, readHeaders(alice.DeviceToken))
+	if status != http.StatusNotFound {
+		t.Fatalf("online-state after refused preflight = %d, want 404 (identity must not be admitted)", status)
+	}
+
+	// Above the reserve the same keyless request admits the
+	// identity and returns its coherent initial state.
+	free.Store(1 << 62)
+	status, _, data = onlineDo(t, h, http.MethodPost, path, []byte(`{}`), headers)
+	expectStatus(t, "keyless preflight above reserve", status, http.StatusOK, data)
+	state := giftDecodeObject(t, data)
+	if got := gtsShallowStr(state, "trade_seq"); got != "0" {
+		t.Fatalf("preflight trade_seq = %q, want 0", got)
+	}
+	if got := gtsShallowStr(state, "attempt_generation"); got != "0" {
+		t.Fatalf("preflight attempt_generation = %q, want 0", got)
+	}
+	if got := gtsShallowStr(state, "recovery_epoch"); got != h.epoch {
+		t.Fatalf("preflight recovery_epoch = %q, want %q", got, h.epoch)
+	}
+
+	// Re-registering the admitted identity below the reserve
+	// stores nothing new and still returns its state.
+	free.Store(0)
+	status, _, data = onlineDo(t, h, http.MethodPost, path, []byte(`{}`), headers)
+	expectStatus(t, "re-preflight admitted identity below reserve", status, http.StatusOK, data)
 }
