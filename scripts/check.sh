@@ -104,6 +104,7 @@ go test -run='^$' -fuzz='^FuzzSaveUploadEnvelope$' -fuzztime=10s ./internal/serv
 go test -run='^$' -fuzz='^FuzzTradeOfferEnvelope$' -fuzztime=10s ./internal/server/
 go test -run='^$' -fuzz='^FuzzTradePartyEnvelope$' -fuzztime=10s ./internal/server/
 go test -run='^$' -fuzz='^FuzzTradeManifest$' -fuzztime=10s ./internal/server/
+go test -run='^$' -fuzz='^FuzzGTSDepositEnvelope$' -fuzztime=10s ./internal/server/
 
 step "operational checks (backup behavior; image smoke runs in the release workflow)"
 "$SCRIPT_DIR/check-ops.sh"

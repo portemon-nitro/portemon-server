@@ -1024,6 +1024,9 @@ func (s *Server) createTrade(w http.ResponseWriter, r *http.Request, sessionID s
 				if head.tradeSeq != snap.tradeSeq {
 					return tradeHistoryConflictError(head)
 				}
+				if err := s.requireNoGTSIndeterminateTx(ctx, tx, member.AccountID, member.PlaythroughID); err != nil {
+					return err
+				}
 				var deleted int
 				headRowErr := tx.QueryRowContext(ctx,
 					"SELECT deleted FROM save_heads WHERE account_id = ? AND save_id = ?",
@@ -1869,6 +1872,28 @@ func (s *Server) listTradeHistory(w http.ResponseWriter, r *http.Request, playth
 	if err != nil {
 		s.log.Error("list trade history failed", slog.String("request_id", requestIDFrom(r)), slog.String("error", err.Error()))
 		s.writeError(w, r, unavailableError())
+		return
+	}
+	// The legacy view can only speak for synchronous history. Once
+	// this playthrough has committed asynchronous operations (or
+	// an indeterminate listing awaiting reconciliation), the
+	// unified transfer history is the complete record.
+	var gtsOps int
+	if err := s.db.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM gts_operations WHERE account_id = ? AND playthrough_id = ? AND resulting_seq IS NOT NULL",
+		p.accountID, playthroughID).Scan(&gtsOps); err != nil {
+		s.log.Error("list trade history failed", slog.String("request_id", requestIDFrom(r)), slog.String("error", err.Error()))
+		s.writeError(w, r, unavailableError())
+		return
+	}
+	gtsState, gtsFound, gtsStateErr := gtsStateWith(ctx, s.db, p.accountID, playthroughID, s.meta.RecoveryEpoch)
+	if gtsStateErr != nil {
+		s.log.Error("list trade history failed", slog.String("request_id", requestIDFrom(r)), slog.String("error", gtsStateErr.Error()))
+		s.writeError(w, r, unavailableError())
+		return
+	}
+	if gtsOps > 0 || (gtsFound && gtsState.State == gtsStateIndeterminate) {
+		s.writeError(w, r, conflictError("transfer_protocol_required", "transfer history requires the unified transfer protocol"))
 		return
 	}
 	rows, err := s.db.QueryContext(ctx,

@@ -150,6 +150,36 @@ Any cloud snapshot adopted after trading must reconcile the
 contiguous committed ledger and pending escrow first; the server
 trade-head guards reject stale or pending uploads.
 
+### Asynchronous exchange escrow
+
+The asynchronous protocol reuses the journal discipline above
+one-sidedly. Before depositing, the client journals the outgoing
+record identity/digest, service/epoch, operation and listing ids,
+and its local checkpoint, removes the record into local escrow,
+and keeps at least one usable record outside escrow. The server
+decision at the returned sequence is the authority that the
+record is now server-held: only then may the client release the
+journal. Before exchanging, the buyer journals and removes its
+outgoing record the same way and reserves a legal destination
+for the incoming record; an exchange decision places the offered
+record locally at the new sequence and acknowledges through
+`POST /v1/gts/operations/{id}/applied`. Withdrawal and claim
+decisions likewise deliver exactly one incoming record (the
+original deposit, or the buyer's record) for the client to place
+before acknowledging. A known fence abort (`cancel` returning
+`state: "aborted"`) or a definite pre-mutation rejection is the
+only server evidence that permits restoring the local escrow
+with no sequence advance; a 404 outcome read, timeout, transport
+failure, or a restore that lost the operation proves nothing, so
+the record stays escrowed and the journal intact. After a
+restore, an old-epoch outstanding listing is indeterminate:
+preserve the journal and the server evidence, reconcile from
+`/transfers` and the owner status, and never stamp a newer head
+onto older local bytes or invent a refund. The server matches
+on the declared preview only; the client verifies the preview
+against its decoded record (ribbons, mail, last usable member,
+egg state, seen species) before every send and application.
+
 ## Online facilities
 
 Entering a facility is an explicit opt-in from the client: no

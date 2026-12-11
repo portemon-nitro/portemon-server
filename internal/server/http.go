@@ -122,7 +122,7 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request) {
 				Commit:    s.build.Commit,
 				SourceURL: s.build.SourceURL,
 			},
-			Features: []string{"presence", "facilities", "recruitment", "negotiation", "events", "trades", "battles", "moderation", "mystery_gift"},
+			Features: []string{"presence", "facilities", "recruitment", "negotiation", "events", "trades", "battles", "moderation", "mystery_gift", "gts"},
 		})
 	default:
 		s.writeError(rec, r, notFoundError())
@@ -533,6 +533,73 @@ func (s *Server) routeFeature(w http.ResponseWriter, r *http.Request) bool {
 		default:
 			s.methodNotAllowed(w, r, "GET, POST")
 		}
+		return true
+	case len(rest) == 2 && rest[0] == "gts" && rest[1] == "listings":
+		switch r.Method {
+		case http.MethodPost:
+			s.createGTSListing(w, r)
+		case http.MethodGet:
+			s.searchGTSListings(w, r)
+		default:
+			s.methodNotAllowed(w, r, "POST, GET")
+		}
+		return true
+	case len(rest) == 3 && rest[0] == "gts" && rest[1] == "listings":
+		if r.Method != http.MethodGet {
+			s.methodNotAllowed(w, r, http.MethodGet)
+			return true
+		}
+		s.readGTSListing(w, r, rest[2])
+		return true
+	case len(rest) == 4 && rest[0] == "gts" && rest[1] == "listings" &&
+		(rest[3] == "exchange" || rest[3] == "withdraw" || rest[3] == "claim"):
+		if r.Method != http.MethodPost {
+			s.methodNotAllowed(w, r, http.MethodPost)
+			return true
+		}
+		switch rest[3] {
+		case "exchange":
+			s.exchangeGTSListing(w, r, rest[2])
+		case "withdraw":
+			s.gtsTerminalOperation(w, r, rest[2], gtsKindWithdraw)
+		case "claim":
+			s.gtsTerminalOperation(w, r, rest[2], gtsKindClaim)
+		}
+		return true
+	case len(rest) == 3 && rest[0] == "gts" && rest[1] == "operations":
+		if r.Method != http.MethodGet {
+			s.methodNotAllowed(w, r, http.MethodGet)
+			return true
+		}
+		s.readGTSOperation(w, r, rest[2])
+		return true
+	case len(rest) == 4 && rest[0] == "gts" && rest[1] == "operations" && rest[3] == "cancel":
+		if r.Method != http.MethodPost {
+			s.methodNotAllowed(w, r, http.MethodPost)
+			return true
+		}
+		s.cancelGTSOperation(w, r, rest[2])
+		return true
+	case len(rest) == 4 && rest[0] == "gts" && rest[1] == "operations" && rest[3] == "applied":
+		if r.Method != http.MethodPost {
+			s.methodNotAllowed(w, r, http.MethodPost)
+			return true
+		}
+		s.applyGTSOperation(w, r, rest[2])
+		return true
+	case len(rest) == 3 && rest[0] == "playthroughs" && rest[2] == "gts":
+		if r.Method != http.MethodGet {
+			s.methodNotAllowed(w, r, http.MethodGet)
+			return true
+		}
+		s.readOwnGTSListing(w, r, rest[1])
+		return true
+	case len(rest) == 3 && rest[0] == "playthroughs" && rest[2] == "transfers":
+		if r.Method != http.MethodGet {
+			s.methodNotAllowed(w, r, http.MethodGet)
+			return true
+		}
+		s.listGTSTransfers(w, r, rest[1])
 		return true
 	case len(rest) == 3 && rest[0] == "playthroughs" && rest[2] == "online-state":
 		if r.Method != http.MethodGet {

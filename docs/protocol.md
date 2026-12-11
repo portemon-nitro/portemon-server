@@ -608,6 +608,138 @@ predates a claim, the client reconciles explicitly; the server never
 grants a duplicate silently. Example payloads live under
 `testdata/protocol/gifts/`.
 
+## Asynchronous exchanges
+
+The Global Trade Station is a durable, asynchronous exchange
+ledger. `/v1/info` lists `gts` in `features`. One playthrough may
+have at most one outstanding listing (open or fulfilled but
+unclaimed), and every operation advances the same per-playthrough
+trade sequence as synchronous trades, so `/transfers` is the
+complete contiguous history. No cloud save bytes are involved:
+saves stay optional, and an ordinary save upload at the current
+head is accepted while a listing is open. A listing never becomes
+the synchronous `active_trade_id`.
+
+Every mutation carries `operation_id` (also the `Idempotency-Key`
+header), `creation_epoch`, `playthrough_id`, the expected head as
+`trade_seq` (canonical decimal string), and `local_save_sha256`.
+The first committed decision returns `201`; resending the exact
+original bytes under the same operation returns the stored
+decision with `200` and no second effect, from any current paired
+device of the same account. The same operation id with different
+bytes is `409 idempotency_conflict`; another account's operation
+is `404`. The outcome object carries `operation_id`, `listing_id`,
+`kind` (`gts_deposit`, `gts_exchange`, `gts_withdraw`,
+`gts_claim`), `state` (`committed`), `playthrough_id`,
+`service_id`, `creation_epoch`, `expected_trade_seq`,
+`resulting_trade_seq`, `local_save_sha256`, `request_sha256`,
+`decision_sha256`, and the `outgoing`/`incoming` records (or
+`null`). A record is `{mon_schema, mon_base64, sha256, preview}`
+under the existing `gen4-mon-v1` schema: decoded bytes are
+1-16384 canonical base64 with the stated digest, and `preview` is
+the bounded projection `{species, form, level, gender, shiny,
+is_egg, nickname, ot_name, held_item}`. Eggs cannot be deposited
+or offered. The server validates shape and matches criteria on
+the declared preview only; the client must verify the preview
+against its own codec before depositing, offering, or applying,
+and no legality of the record is promised.
+
+- `POST /v1/gts/listings` deposits one record. The body adds
+  `listing_id`, `game_id`, `profile {game_id, trainer_name,
+  avatar_id, language, country, region}`, `mon`, and `wanted
+  {species, gender, min_level, max_level}` (species 1-493, gender
+  `any|male|female|genderless`, inclusive levels 1-100). The
+  deposit advances the depositor's head by one and stores the
+  record as the listing's exclusive escrow; a second outstanding
+  listing is `409 gts_deposit_exists`.
+- `GET /v1/gts/listings?species=25&gender=male&min_level=5&max_level=20&country=1&region=2&limit=10`
+  searches open listings in the current recovery epoch from
+  non-banned publishers. `species` is required (1-493); `gender`,
+  levels, `country`, `region`, `wanted_species`, an opaque
+  `cursor`, and `limit` 1-20 (default 10) are optional; unknown
+  or malformed parameters are `400`. Results are preview-only
+  (never record bytes), ascending by listing id, and carry the
+  publisher `profile` including the server-derived 32-hex
+  `report_ref` (never the account id or the record's OT).
+  `GET /v1/gts/listings/{id}` returns one such public preview, or
+  `404` once the listing is fulfilled, withdrawn, claimed,
+  banned, stale-epoch, or unknown.
+- `POST /v1/gts/listings/{id}/exchange` fulfils an open listing.
+  The body adds `mon` and `offered_sha256` (the exact offered
+  digest). The buyer's record must satisfy the wanted species,
+  gender, and level band, or the exchange is `409 gts_mismatch`
+  and the listing stays open. Self-exchange through any
+  playthrough of the same account is refused. On commit the
+  listing leaves public view, the buyer advances one sequence
+  and receives the offered record as `incoming`, and the
+  seller's head does not move (it advanced at deposit). The
+  seller needs no presence or cloud save.
+- `POST /v1/gts/listings/{id}/withdraw` (owner, open listing)
+  returns the original record as `incoming` and advances the
+  owner one sequence. `POST /v1/gts/listings/{id}/claim` (owner,
+  fulfilled listing) delivers the buyer's record as `incoming`
+  and advances the owner one sequence. Each moves exactly one
+  head; racing operations produce exactly one committed
+  transition. Stale expected sequences are
+  `409 trade_history_conflict`, a pending synchronous trade is
+  `409 trade_pending`, and a listing that has moved on is
+  `409 gts_listing_changed`.
+- `GET /v1/gts/operations/{id}` returns the caller's own stored
+  outcome (404 for another account or an unknown id).
+- `POST /v1/gts/operations/{id}/cancel` with `{creation_epoch,
+  playthrough_id, request_sha256}` and `Idempotency-Key` equal
+  to the id is the durable fence: in the current epoch it
+  records an `aborted` outcome for that exact original request
+  (no head change), so a late original request can never commit
+  afterwards; against an existing operation with a matching hash
+  it returns that exact decision instead. A stale-epoch fence
+  for a missing operation is `409 gts_unknown`, never an abort.
+- `POST /v1/gts/operations/{id}/applied` with
+  `{decision_sha256, trade_seq, resulting_local_save_sha256}`
+  records local application of a committed outcome. The first
+  exact acknowledgement wins; a different resulting save is
+  `409`. Acknowledgement never changes ownership or the head.
+- `GET /v1/playthroughs/{id}/gts` returns the owner's outstanding
+  listing (with its full records) or a null listing.
+  `GET /v1/playthroughs/{id}/transfers?after=<seq>&limit=50`
+  returns `{entries, current_trade_seq, active_trade_id,
+  gts_state, next_after}`; each entry is `{kind,
+  resulting_trade_seq, decision}` with `kind` one of
+  `direct_trade`, `gts_deposit`, `gts_exchange`, `gts_withdraw`,
+  `gts_claim`, the synchronous decision embedded exactly as the
+  legacy trade summary. The legacy
+  `GET /v1/playthroughs/{id}/trades` keeps its original shape
+  while a playthrough has no committed asynchronous operations,
+  and otherwise refuses with `409 transfer_protocol_required`.
+  `GET /v1/playthroughs/{id}/online-state` additively carries
+  `gts_state` (null, or `{listing_id, state, creation_epoch}`).
+
+Recovery is explicit, never automatic. After a restore, a
+nonterminal listing from the snapshot epoch projects as
+`indeterminate` in the owner status and online state, disappears
+from public view, and blocks new deposits, exchanges, claims,
+withdrawals, synchronous trade admission, and save
+upload/deletion for its playthrough (`409 gts_indeterminate`)
+until the user reconciles outside the automatic protocol;
+committed outcomes and history remain readable. A missing
+operation is unknown, not an abort: neither a fence nor a late
+original request against a restored-away operation may commit,
+and the client keeps the record escrowed. Client escrow duties
+(journal before sending, apply only on the known decision,
+restore local escrow only on a known abort/fence or a definite
+pre-mutation rejection) are described with the synchronous
+protocol in `docs/game-integration.md`. Example payloads live
+under `testdata/protocol/gts/`.
+
+Quota: deposits are admitted only with projected headroom for
+the eventual fulfilled record and terminal decision, charged at
+exact stored bytes plus 4096 per listing/operation row against
+the shared account and aggregate budgets. Exchanges charge the
+buyer. Committed terminal claims and withdrawals are never
+refused for a new discretionary charge. A banned publisher's
+listing is invisible and cannot be matched, while a
+counterparty's already-committed outcome stays readable.
+
 ## Rate limits
 
 Credential issuance, recovery, and pairing creation share 5 per minute
@@ -649,4 +781,7 @@ after ten idle minutes.
 `session_kind_mismatch` (409), `submission_conflict` (409),
 `boundary_out_of_order` (409), `battle_terminal` (409),
 `setup_pending` (409), and `report_expired` (404),
-`gift_not_active` (409).
+`gift_not_active` (409),
+`gts_deposit_exists` (409), `gts_listing_changed` (409),
+`gts_mismatch` (409), `gts_indeterminate` (409), `gts_unknown`
+(409), and `transfer_protocol_required` (409).

@@ -1,0 +1,37 @@
+{
+  "listings": [
+    {
+      "listing_id": "00000000-0000-4000-8000-000000000004",
+      "state": "open",
+      "creation_epoch": "00000000-0000-4000-8000-000000000003",
+      "game_id": "heartgold",
+      "preview": {
+        "species": 25,
+        "form": 0,
+        "level": 10,
+        "gender": "male",
+        "shiny": false,
+        "is_egg": false,
+        "nickname": "Nick-example-offered",
+        "ot_name": "Ot example-offered",
+        "held_item": 0
+      },
+      "profile": {
+        "game_id": "heartgold",
+        "trainer_name": "ExampleTrainer",
+        "avatar_id": "avatar-01",
+        "language": "eng",
+        "country": 1,
+        "region": 2,
+        "report_ref": "00000000000000000000000000000000"
+      },
+      "wanted": {
+        "species": 133,
+        "gender": "any",
+        "min_level": 5,
+        "max_level": 50
+      },
+      "created_at": "2026-01-05T01:00:00Z"
+    }
+  ]
+}

@@ -72,10 +72,11 @@ type savePutResponseBody struct {
 }
 
 type onlineStateResponse struct {
-	PlaythroughID string  `json:"playthrough_id"`
-	TradeSeq      string  `json:"trade_seq"`
-	ActiveTradeID *string `json:"active_trade_id"`
-	RecoveryEpoch string  `json:"recovery_epoch"`
+	PlaythroughID string        `json:"playthrough_id"`
+	TradeSeq      string        `json:"trade_seq"`
+	ActiveTradeID *string       `json:"active_trade_id"`
+	GTSState      *gtsStateWire `json:"gts_state"`
+	RecoveryEpoch string        `json:"recovery_epoch"`
 }
 
 type saveRecordResponse struct {
@@ -256,6 +257,13 @@ func (s *Server) ensureOnlinePlaythrough(ctx context.Context, p principal, playt
 		if head.activeTradeID != nil {
 			return conflictError("trade_pending", "a trade is pending for this playthrough")
 		}
+		gtsState, gtsFound, gtsErr := gtsStateTx(ctx, tx, p.accountID, playthroughID, s.meta.RecoveryEpoch)
+		if gtsErr != nil {
+			return gtsErr
+		}
+		if gtsFound && gtsState.State == gtsStateIndeterminate {
+			return gtsIndeterminateError()
+		}
 		if head.tradeSeq != expectedTradeSeq {
 			errConflict := conflictError("trade_history_conflict", "trade sequence does not match the current trade head")
 			errConflict.Details["trade_seq"] = strconv.FormatInt(head.tradeSeq, 10)
@@ -385,6 +393,11 @@ func (s *Server) checkQuotasTx(ctx context.Context, tx *sql.Tx, accountID string
 		return giftErr
 	}
 	accountBytes.Int64 += giftAccountCharge
+	gtsAccountCharge, gtsGlobalCharge, gtsErr := gtsChargesTx(ctx, tx, accountID)
+	if gtsErr != nil {
+		return gtsErr
+	}
+	accountBytes.Int64 += gtsAccountCharge
 	if accountBytes.Int64 > maxAccountPayload {
 		return quotaError("account save payload limit reached")
 	}
@@ -395,6 +408,7 @@ func (s *Server) checkQuotasTx(ctx context.Context, tx *sql.Tx, accountID string
 	}
 	totalBytes.Int64 += tradeGlobalCharge
 	totalBytes.Int64 += giftGlobalCharge
+	totalBytes.Int64 += gtsGlobalCharge
 	if totalBytes.Int64 > budget {
 		return quotaError("storage budget reached")
 	}
@@ -545,6 +559,9 @@ func (s *Server) putSave(w http.ResponseWriter, r *http.Request, saveID string) 
 		}
 		if head.tradeSeq != env.tradeSeq {
 			return mutationReply{}, tradeHistoryConflictError(head)
+		}
+		if err := s.requireNoGTSIndeterminateTx(ctx, tx, p.accountID, saveID); err != nil {
+			return mutationReply{}, err
 		}
 		var currentRevision int64
 		var deleted int
@@ -712,6 +729,18 @@ func (s *Server) deleteSave(w http.ResponseWriter, r *http.Request, saveID strin
 		if head.tradeSeq != tradeSeq {
 			return mutationReply{}, tradeHistoryConflictError(head)
 		}
+		if err := s.requireNoGTSIndeterminateTx(ctx, tx, p.accountID, saveID); err != nil {
+			return mutationReply{}, err
+		}
+		var outstandingListings int
+		if err := tx.QueryRowContext(ctx,
+			"SELECT COUNT(*) FROM gts_listings WHERE owner_account_id = ? AND owner_playthrough_id = ? AND state IN ('open', 'fulfilled')",
+			p.accountID, saveID).Scan(&outstandingListings); err != nil {
+			return mutationReply{}, err
+		}
+		if outstandingListings > 0 {
+			return mutationReply{}, conflictError("gts_deposit_exists", "an outstanding listing blocks save deletion")
+		}
 		var currentRevision int64
 		var deleted int
 		err = tx.QueryRowContext(ctx,
@@ -827,6 +856,17 @@ func (s *Server) onlineState(ctx context.Context, accountID, playthroughID strin
 		out.ActiveTradeID = &value
 	}
 	out.RecoveryEpoch = s.meta.RecoveryEpoch
+	gtsState, gtsFound, gtsErr := gtsStateWith(ctx, s.db, accountID, playthroughID, s.meta.RecoveryEpoch)
+	if gtsErr != nil {
+		return out, false, gtsErr
+	}
+	if gtsFound {
+		out.GTSState = &gtsStateWire{
+			ListingID:     gtsState.ListingID,
+			State:         gtsState.State,
+			CreationEpoch: gtsState.CreationEpoch,
+		}
+	}
 	return out, true, nil
 }
 

@@ -1,0 +1,39 @@
+{
+  "operation_id": "00000000-0000-4000-8000-000000000005",
+  "creation_epoch": "00000000-0000-4000-8000-000000000003",
+  "playthrough_id": "00000000-0000-4000-8000-000000000001",
+  "trade_seq": "0",
+  "local_save_sha256": "6865b73c8ee9a483ac1f4ea59f80d7a929625ad747c07db1d88729a2db2b1245",
+  "listing_id": "00000000-0000-4000-8000-000000000004",
+  "game_id": "heartgold",
+  "profile": {
+    "game_id": "heartgold",
+    "trainer_name": "ExampleTrainer",
+    "avatar_id": "avatar-01",
+    "language": "eng",
+    "country": 1,
+    "region": 2
+  },
+  "mon": {
+    "mon_schema": "gen4-mon-v1",
+    "mon_base64": "c3ludGhldGljLW1vbgBleGFtcGxlLW9mZmVyZWQAcmVjb3Jk",
+    "sha256": "f74d21a9386d67c220489ab27f4820adeab5150e919240145680b0759ab38694",
+    "preview": {
+      "species": 25,
+      "form": 0,
+      "level": 10,
+      "gender": "male",
+      "shiny": false,
+      "is_egg": false,
+      "nickname": "Nick-example-offered",
+      "ot_name": "Ot example-offered",
+      "held_item": 0
+    }
+  },
+  "wanted": {
+    "species": 133,
+    "gender": "any",
+    "min_level": 5,
+    "max_level": 50
+  }
+}

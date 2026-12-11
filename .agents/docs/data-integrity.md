@@ -71,6 +71,24 @@ separate from live transaction durability: the newest recoverable
 snapshot bounds what a restore can know, and the views above are
 how that bound surfaces to clients.
 
+Asynchronous exchanges keep the same three-way distinction.
+A listing is durable escrow, not a synchronous reservation: it
+does not set `active_trade_id`, never expires, and is untouched
+by startup recovery. Each operation commits atomically with its
+actor's single shared sequence advance, and the merged
+`/transfers` history reads synchronous and asynchronous entries
+by that one sequence; a gap or duplicate fails the read instead
+of silently shortening history. After a restore, committed
+outcomes stay readable verbatim, a missing operation is unknown
+(never an abort or a refund, and neither a fence nor the late
+original request may recreate it), and a resurrected
+nonterminal listing is indeterminate: public-invisible and
+blocking server adoption, save upload/deletion, and further
+transfer admission for its playthrough until explicit user
+recovery outside the automatic protocol. A current-epoch
+cancellation fence wins or loses atomically against the
+original request, never both.
+
 ## Account moderation
 
 Every account has exactly one `account_moderation` row, created
@@ -116,6 +134,19 @@ account of the rules:
   budget still returns the stored entitlement. Gift receipts
   are lifetime history for their playthrough (including after
   the save is deleted) and are never pruned to make room.
+- **Exchange ledger.** Listings charge 4096 bytes per row plus
+  exact stored record and preview bytes; operations charge
+  4096 per row plus their stored decision bytes outside the
+  embedded payloads (each payload is charged once, at raw size,
+  where it is held on the listing or supplied by the exchange
+  caller), plus one row charge once application is
+  acknowledged. A deposit is admitted only if the aggregate
+  budget also covers the worst-case eventual incoming record
+  and one terminal decision, so a committed claim or withdrawal
+  never needs a new discretionary charge; exchanges charge the
+  buyer, and terminal completions are exempt from quota and
+  reserve refusal. Operation rows are capped per account and
+  are never pruned.
 - **Physical reserve.** The same admission predicate charges
   worst-case growth headroom against a 32 MiB free-space floor
   for *every* persistent-growth path: new accounts/devices and

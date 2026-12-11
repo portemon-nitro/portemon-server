@@ -95,7 +95,7 @@ only `PORTEMON_DATA_DIR=/data` and `PORTEMON_LISTEN=0.0.0.0:8080`.
 | `PORTEMON_LISTEN` | no | `127.0.0.1:8080` | Explicit IP bind and port; loopback for local development, `0.0.0.0:8080` inside the container network |
 | `PORTEMON_TRUSTED_PROXIES` | no | empty | Comma-separated proxy IPs/CIDRs whose `X-Forwarded-For` is honored for admission identity; a loopback peer is always trusted, nothing else is by default |
 | `PORTEMON_PUBLIC_URL` | no | empty | HTTPS origin, no path/query/fragment/credentials |
-| `PORTEMON_STORAGE_BUDGET_BYTES` | no | 512 MiB | Logical payload budget, sized from measured disk capacity |
+| `PORTEMON_STORAGE_BUDGET_BYTES` | no | 512 MiB | Logical budget shared by saves, trade rounds, gift receipts, and asynchronous exchange listings/operations, sized from measured disk capacity |
 | `PORTEMON_LOG_LEVEL` | no | `info` | `debug`, `info`, `warn`, or `error` |
 
 Trusted-proxy contract: only the immediate configured peer's

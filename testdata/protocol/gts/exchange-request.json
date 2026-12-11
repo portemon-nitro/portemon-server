@@ -1,0 +1,24 @@
+{
+  "operation_id": "00000000-0000-4000-8000-000000000006",
+  "creation_epoch": "00000000-0000-4000-8000-000000000003",
+  "playthrough_id": "00000000-0000-4000-8000-000000000002",
+  "trade_seq": "0",
+  "local_save_sha256": "6865b73c8ee9a483ac1f4ea59f80d7a929625ad747c07db1d88729a2db2b1245",
+  "mon": {
+    "mon_schema": "gen4-mon-v1",
+    "mon_base64": "c3ludGhldGljLW1vbgBleGFtcGxlLWJvdWdodAByZWNvcmQ=",
+    "sha256": "c18d4a5e26e80656ad23338446e30cd92213869490e553a90f5e3b2574d50c25",
+    "preview": {
+      "species": 133,
+      "form": 0,
+      "level": 20,
+      "gender": "female",
+      "shiny": false,
+      "is_egg": false,
+      "nickname": "Nick-example-bought",
+      "ot_name": "Ot example-bought",
+      "held_item": 0
+    }
+  },
+  "offered_sha256": "f74d21a9386d67c220489ab27f4820adeab5150e919240145680b0759ab38694"
+}

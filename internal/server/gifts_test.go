@@ -1,6 +1,7 @@
 package server
 
 import (
+	stdjson "encoding/json"
 	"encoding/json/v2"
 	"fmt"
 	"net/http"
@@ -244,13 +245,16 @@ func giftDecodeObject(t *testing.T, body []byte) map[string]any {
 	return obj
 }
 
+// giftCanonical renders one decoded JSON value with sorted
+// object members so byte comparisons of two encodings of the
+// same value are stable.
 func giftCanonical(t *testing.T, body []byte) string {
 	t.Helper()
 	var decoded any
 	if err := json.Unmarshal(body, &decoded); err != nil {
 		t.Fatalf("response does not parse: %v", err)
 	}
-	encoded, err := json.Marshal(decoded)
+	encoded, err := stdjson.Marshal(decoded)
 	if err != nil {
 		t.Fatal(err)
 	}

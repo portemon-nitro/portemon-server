@@ -72,12 +72,18 @@ func commitPreparedRound(t *testing.T, h *svcHandle, alice, bob *onlinePlayer, f
 		t.Fatalf("round outcome = %q, want committed", summary.State)
 	}
 	manifestSHA := *summary.ManifestSHA256
-	resultingSeq := tradeStrValue(summary.OwnCheckpoint.ResultingTradeSeq)
-	if resultingSeq == "<nil>" {
-		t.Fatal("committed summary without a resulting sequence for alice")
+	// Each side applies at its own resulting sequence: the two
+	// heads can differ when one playthrough carries earlier
+	// history, so the confirming side's checkpoint is not shared.
+	aliceOutcome := mustTradeOutcome(t, h, alice.acct.DeviceToken, tradeID)
+	bobOutcome := mustTradeOutcome(t, h, bob.acct.DeviceToken, tradeID)
+	aliceResulting := tradeStrValue(aliceOutcome.OwnCheckpoint.ResultingTradeSeq)
+	bobResulting := tradeStrValue(bobOutcome.OwnCheckpoint.ResultingTradeSeq)
+	if aliceResulting == "<nil>" || bobResulting == "<nil>" {
+		t.Fatal("committed summary without a resulting sequence")
 	}
-	aliceClient.applyCommitted(t, aliceIncoming, resultingSeq)
-	bobClient.applyCommitted(t, bobIncoming, resultingSeq)
+	aliceClient.applyCommitted(t, aliceIncoming, aliceResulting)
+	bobClient.applyCommitted(t, bobIncoming, bobResulting)
 	aliceClient.localSaveSHA = aliceClient.resultingSaveSHA()
 	bobClient.localSaveSHA = bobClient.resultingSaveSHA()
 	for _, tc := range []struct {
