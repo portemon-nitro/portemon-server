@@ -379,6 +379,16 @@ func (s *Server) claimPairing(w http.ResponseWriter, r *http.Request, pairingID 
 		}
 		accountID = row.approvedAccount.String
 		deviceName := row.deviceName
+		// A banned account cannot mint a device through pairing;
+		// the refusal leaves the pairing unconsumed.
+		if eligibleErr := requireModerationEligibleTx(r.Context(), tx, accountID); eligibleErr != nil {
+			if typed, raw := deviceValidityErr(eligibleErr); raw != nil {
+				return raw
+			} else if typed != nil {
+				resultErr = typed
+				return resultErr
+			}
+		}
 		if err := s.checkPhysicalReserveFor(metadataGrowthHeadroom); err != nil {
 			if typed, raw := deviceValidityErr(err); raw != nil {
 				return raw

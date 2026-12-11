@@ -46,6 +46,7 @@ type accountViewResponse struct {
 	DisplayName string `json:"display_name"`
 	DeviceID    string `json:"device_id"`
 	FriendCode  string `json:"friend_code"`
+	ReportRef   string `json:"report_ref"`
 }
 
 type deviceView struct {
@@ -136,6 +137,27 @@ func (s *Server) createAccount(w http.ResponseWriter, r *http.Request) {
 				}
 				return insertErr
 			}
+			insertedModeration := false
+			for attempt := 0; attempt < 5; attempt++ {
+				ref, refErr := newReportRef()
+				if refErr != nil {
+					return refErr
+				}
+				_, modErr := tx.ExecContext(r.Context(),
+					"INSERT INTO account_moderation (account_id, report_ref) VALUES (?, ?)",
+					accountID, ref)
+				if modErr == nil {
+					insertedModeration = true
+					break
+				}
+				if isReportRefCollision(modErr) {
+					continue
+				}
+				return modErr
+			}
+			if !insertedModeration {
+				return unavailableError()
+			}
 			friendCode = code
 			break
 		}
@@ -221,6 +243,16 @@ func (s *Server) recoverAccount(w http.ResponseWriter, r *http.Request) {
 			resultErr = invalidCredentialsError()
 			return resultErr
 		}
+		// A banned account cannot mint a replacement credential;
+		// a missing moderation row fails closed the same way.
+		if eligibleErr := requireModerationEligibleTx(r.Context(), tx, *req.AccountID); eligibleErr != nil {
+			if typed, raw := deviceValidityErr(eligibleErr); raw != nil {
+				return raw
+			} else if typed != nil {
+				resultErr = typed
+				return resultErr
+			}
+		}
 		friendCode = storedCode
 		// Recovery replaces credentials under only the small
 		// emergency budget; it is never discretionary growth.
@@ -286,7 +318,10 @@ func (s *Server) getAccount(w http.ResponseWriter, r *http.Request) {
 	view.AccountID = p.accountID
 	view.DeviceID = p.deviceID
 	err := s.db.QueryRowContext(r.Context(),
-		"SELECT display_name, friend_code FROM accounts WHERE id = ?", p.accountID).Scan(&view.DisplayName, &view.FriendCode)
+		`SELECT a.display_name, a.friend_code, m.report_ref
+		 FROM accounts a
+		 JOIN account_moderation m ON m.account_id = a.id
+		 WHERE a.id = ?`, p.accountID).Scan(&view.DisplayName, &view.FriendCode, &view.ReportRef)
 	if errors.Is(err, sql.ErrNoRows) {
 		s.writeError(w, r, invalidCredentialsError())
 		return

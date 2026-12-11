@@ -100,6 +100,7 @@ type groupSnapshotWire struct {
 type compactParticipantWire struct {
 	ParticipantID string          `json:"participant_id"`
 	Profile       presenceProfile `json:"profile"`
+	ReportRef     string          `json:"report_ref"`
 	Status        string          `json:"status"`
 }
 
@@ -982,6 +983,7 @@ func (m *onlineManager) compactLocked(pres *presence) compactParticipantWire {
 	return compactParticipantWire{
 		ParticipantID: pres.id,
 		Profile:       pres.profile,
+		ReportRef:     pres.reportRef,
 		Status:        m.statusOfLocked(pres),
 	}
 }

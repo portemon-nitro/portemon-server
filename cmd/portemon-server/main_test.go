@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -628,5 +629,270 @@ func TestOrdinaryCommandsRefuseRestoreMarker(t *testing.T) {
 	}
 	if code, _, stderr := runCLI(t, "db-check"); code != 0 {
 		t.Fatalf("db-check after marker removal = %d (%s)", code, stderr)
+	}
+}
+
+// moderationCLIAccount is the registration response plus the
+// server-minted public reference read back from the own-account
+// projection.
+type moderationCLIAccount struct {
+	AccountID     string `json:"account_id"`
+	DeviceID      string `json:"device_id"`
+	DeviceToken   string `json:"device_token"`
+	RecoveryKey   string `json:"recovery_key"`
+	RecoveryEpoch string `json:"recovery_epoch"`
+	FriendCode    string `json:"friend_code"`
+	ReportRef     string `json:"report_ref"`
+}
+
+func postJSON(t *testing.T, url string, body []byte, headers map[string]string) (int, []byte) {
+	t.Helper()
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, url, bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	for key, value := range headers {
+		req.Header.Set(key, value)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp.StatusCode, data
+}
+
+func moderationPairingCount(t *testing.T, dir, pairingID string) int {
+	t.Helper()
+	db, err := store.Open(context.Background(), filepath.Join(dir, "portemon.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	var count int
+	if err := db.QueryRowContext(context.Background(),
+		"SELECT COUNT(*) FROM pairings WHERE id = ?", pairingID).Scan(&count); err != nil {
+		t.Fatalf("count pairings: %v", err)
+	}
+	return count
+}
+
+// The offline operator commands refuse to run against live storage,
+// reject malformed input without mutating anything, survive a
+// snapshot restore, and never print credential material.
+func TestModerationOperatorCommandsLockAndRestoreSafety(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "data")
+	addr := freeListenAddr(t)
+	setDataEnv(t, dir, addr)
+	if code, _, stderr := runCLI(t, "init"); code != 0 {
+		t.Fatalf("init = %d (%s)", code, stderr)
+	}
+
+	cancel, done := serveAsync(t, addr)
+	base := "http://" + addr
+	info, _ := getInfo(t, addr)
+
+	status, body := postJSON(t, base+"/v1/accounts",
+		[]byte(`{"display_name":"OperatorTarget","device_name":"target-phone"}`), nil)
+	if status != http.StatusCreated {
+		t.Fatalf("create account = %d (%s)", status, body)
+	}
+	var acct moderationCLIAccount
+	if err := json.Unmarshal(body, &acct); err != nil {
+		t.Fatal(err)
+	}
+	status, body = func() (int, []byte) {
+		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, base+"/v1/account", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+acct.DeviceToken)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		data, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp.StatusCode, data
+	}()
+	if status != http.StatusOK {
+		t.Fatalf("read own account = %d (%s)", status, body)
+	}
+	var own moderationCLIAccount
+	if err := json.Unmarshal(body, &own); err != nil {
+		t.Fatal(err)
+	}
+	acct.ReportRef = own.ReportRef
+	if len(acct.ReportRef) != 32 {
+		t.Errorf("own account report_ref = %q, want 32 lowercase hex characters", acct.ReportRef)
+	}
+	ref := acct.ReportRef
+
+	// An approved, unclaimed pairing exists before the ban so the
+	// operator transaction's pairing cleanup is observable.
+	status, body = postJSON(t, base+"/v1/device-pairings", []byte(`{"device_name":"late-device"}`), nil)
+	if status != http.StatusCreated {
+		t.Fatalf("create pairing = %d (%s)", status, body)
+	}
+	var pairing struct {
+		PairingID string `json:"pairing_id"`
+		Code      string `json:"code"`
+	}
+	if err := json.Unmarshal(body, &pairing); err != nil {
+		t.Fatal(err)
+	}
+	approveBody, err := json.Marshal(map[string]string{"code": pairing.Code})
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, body = postJSON(t, base+"/v1/device-pairings/approve", approveBody, map[string]string{
+		"Authorization":             "Bearer " + acct.DeviceToken,
+		"X-Portemon-Recovery-Epoch": info.RecoveryEpoch,
+	})
+	if status != http.StatusOK {
+		t.Fatalf("approve pairing = %d (%s)", status, body)
+	}
+
+	// While the service holds the storage lock, the ban command is
+	// refused and the live account is untouched.
+	if code, _, _ := runCLI(t, "moderation", "ban", "--report-ref", ref, "--reason", "while serving"); code == 0 {
+		t.Fatal("moderation ban succeeded while the service lock was held")
+	}
+	accountStatus, _ := func() (int, []byte) {
+		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, base+"/v1/account", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+acct.DeviceToken)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		data, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp.StatusCode, data
+	}()
+	if accountStatus != http.StatusOK {
+		t.Fatalf("account read after refused live ban = %d, want 200 (lock refusal changed nothing)", accountStatus)
+	}
+	stopServe(t, cancel, done)
+
+	// A lookup against the stopped database resolves the reference
+	// to the account, unbanned, with no credential material.
+	code, stdout, stderr := runCLI(t, "moderation", "lookup", "--report-ref", ref)
+	if code != 0 {
+		t.Fatalf("moderation lookup on stopped database = %d (stderr: %s)", code, stderr)
+	}
+	for _, secret := range []string{acct.DeviceToken, acct.RecoveryKey} {
+		if secret != "" && strings.Contains(stdout, secret) {
+			t.Errorf("lookup output leaked a credential: %s", stdout)
+		}
+	}
+	if !strings.Contains(stdout, acct.AccountID) || !strings.Contains(stdout, "OperatorTarget") {
+		t.Errorf("lookup output = %s, want the resolved account UUID and display name", stdout)
+	}
+	if strings.Contains(stdout, "synthetic operator ban") {
+		t.Errorf("lookup before any ban carries a ban reason: %s", stdout)
+	}
+
+	// Malformed references and reasons are refused without
+	// mutating the stored state, as is a well-formed reference that
+	// resolves to no account.
+	unknownRef := strings.Repeat("0", 32)
+	malformed := [][]string{
+		{"moderation", "lookup", "--report-ref", "not-a-reference"},
+		{"moderation", "lookup", "--report-ref", strings.Repeat("A", 32)},
+		{"moderation", "lookup", "--report-ref", strings.Repeat("a", 31)},
+		{"moderation", "lookup", "--report-ref", unknownRef},
+		{"moderation", "ban", "--report-ref", ref, "--reason", ""},
+		{"moderation", "ban", "--report-ref", ref, "--reason", strings.Repeat("é", 257)},
+		{"moderation", "ban", "--report-ref", ref, "--reason", "bad\nreason"},
+		{"moderation", "ban", "--report-ref", unknownRef, "--reason", "no such account"},
+		{"moderation", "unban", "--report-ref", "not-a-reference"},
+	}
+	for _, args := range malformed {
+		if code, _, _ := runCLI(t, args...); code == 0 {
+			t.Errorf("%v succeeded, want nonzero refusal", args)
+		}
+	}
+	code, stdout, _ = runCLI(t, "moderation", "lookup", "--report-ref", ref)
+	if code != 0 {
+		t.Fatalf("lookup after malformed commands = %d", code)
+	}
+	if strings.Contains(stdout, "no such account") || strings.Contains(stdout, "bad") {
+		t.Errorf("malformed commands mutated ban state: %s", stdout)
+	}
+
+	// A valid ban lands, repeats idempotently without overwriting
+	// the recorded reason, deletes the approved pairing, and stays
+	// within disclosure bounds.
+	code, stdout, stderr = runCLI(t, "moderation", "ban", "--report-ref", ref, "--reason", "synthetic operator ban")
+	if code != 0 {
+		t.Fatalf("moderation ban = %d (stderr: %s)", code, stderr)
+	}
+	for _, secret := range []string{acct.DeviceToken, acct.RecoveryKey} {
+		if strings.Contains(stdout+stderr, secret) {
+			t.Errorf("ban output leaked a credential")
+		}
+	}
+	code, _, _ = runCLI(t, "moderation", "ban", "--report-ref", ref, "--reason", "a different reason")
+	if code != 0 {
+		t.Fatalf("repeat moderation ban = %d, want idempotent success", code)
+	}
+	code, stdout, _ = runCLI(t, "moderation", "lookup", "--report-ref", ref)
+	if code != 0 {
+		t.Fatalf("lookup after ban = %d", code)
+	}
+	if !strings.Contains(stdout, "synthetic operator ban") {
+		t.Errorf("lookup after ban = %s, want the recorded ban reason", stdout)
+	}
+	if strings.Contains(stdout, "a different reason") {
+		t.Errorf("repeat ban overwrote the recorded reason: %s", stdout)
+	}
+	if got := moderationPairingCount(t, dir, pairing.PairingID); got != 0 {
+		t.Errorf("approved pairing rows after ban = %d, want the pairing deleted by the ban transaction", got)
+	}
+
+	// The ban is durable across a snapshot restore; the unban on
+	// the live database in between does not leak into the snapshot.
+	snap := filepath.Join(t.TempDir(), "snap-after-ban")
+	if code, _, stderr := runCLI(t, "snapshot", "--output", snap); code != 0 {
+		t.Fatalf("snapshot after ban = %d (%s)", code, stderr)
+	}
+	code, _, _ = runCLI(t, "moderation", "unban", "--report-ref", ref)
+	if code != 0 {
+		t.Fatalf("moderation unban = %d, want success", code)
+	}
+	code, stdout, _ = runCLI(t, "moderation", "lookup", "--report-ref", ref)
+	if code != 0 || strings.Contains(stdout, "synthetic operator ban") {
+		t.Fatalf("lookup after unban = %d (%s), want the reason cleared", code, stdout)
+	}
+	code, stdout, stderr = runCLI(t, "restore", "--snapshot", snap, "--confirm-service-id", info.ServiceID)
+	if code != 0 {
+		t.Fatalf("restore snapshot taken after ban = %d (stderr: %s)", code, stderr)
+	}
+	_ = stdout
+	code, stdout, _ = runCLI(t, "moderation", "lookup", "--report-ref", ref)
+	if code != 0 {
+		t.Fatalf("lookup after restore = %d (stdout: %s)", code, stdout)
+	}
+	if !strings.Contains(stdout, "synthetic operator ban") {
+		t.Errorf("lookup after restore = %s, want the ban durable across the restored snapshot", stdout)
+	}
+	for _, secret := range []string{acct.DeviceToken, acct.RecoveryKey} {
+		if strings.Contains(stdout, secret) {
+			t.Errorf("post-restore lookup leaked a credential: %s", stdout)
+		}
 	}
 }

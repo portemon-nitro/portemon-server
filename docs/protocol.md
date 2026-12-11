@@ -23,7 +23,7 @@ gameplay compatibility value.
 | --- | --- | --- |
 | `POST /v1/accounts` `{display_name,device_name}` | none | 201 `{account_id,device_id,device_token,recovery_key,recovery_epoch,friend_code}` |
 | `POST /v1/accounts/recover` `{account_id,recovery_key,device_name}` | recovery key in body | 200 `{account_id,device_id,device_token,recovery_epoch,friend_code}` |
-| `GET /v1/account` | Bearer | 200 `{account_id,display_name,device_id,friend_code}` |
+| `GET /v1/account` | Bearer | 200 `{account_id,display_name,device_id,friend_code,report_ref}` |
 | `GET /v1/devices` | Bearer | 200 `{devices:[{device_id,name,created_at,revoked}]}` |
 | `DELETE /v1/devices/{device_id}` | Bearer + epoch | 204; cross-account or unknown device 404 |
 
@@ -44,6 +44,64 @@ An absent account returns 401 `account_not_recoverable`; a wrong key
 for an existing account returns generic 401 `invalid_credentials`.
 Tokens issued under an old recovery epoch never authenticate after a
 restore; the account must recover or pair again.
+
+## Operator moderation (offline CLI)
+
+Every account carries a server-minted `report_ref`: exactly 32
+lowercase hex characters, random, unique, and immutable for the
+account's lifetime. It is attribution metadata only — never a
+credential, never accepted from a client, and never chosen by the
+account holder. It appears in the account's own read above, in
+public participant and compact invitation/group projections, and
+in mutual-friend profile entries (a one-direction friend entry
+carries no profile and no reference). The same reference is
+reused across surfaces, so anyone who sees a player's public
+content can correlate that content across rooms and invitations;
+that correlation is the deliberate tradeoff that lets an operator
+resolve a report to one account. Trainer and display names are
+unchanged by attribution.
+
+There is no moderation HTTP endpoint. An operator bans an account
+only offline, with the same binary and the configured data
+directory:
+
+```sh
+# stop the service first, then:
+portemon-server moderation lookup --report-ref <ref>
+portemon-server moderation ban --report-ref <ref> --reason "<1-256 chars>"
+portemon-server moderation unban --report-ref <ref>
+# then restart the service
+```
+
+All three commands require the exclusive storage lock and refuse
+while the service is serving, leaving data untouched. Output is
+operator-only JSON (`account_id`, `report_ref`, `display_name`,
+`created_at`, `banned`, `banned_at`, `reason`) and never contains
+device tokens, recovery keys, or hashes. Malformed references,
+unknown references, and invalid reasons (empty, over 256 Unicode
+scalars, or containing control characters) exit nonzero without
+mutating anything. The ban reason is operator-only and never
+appears in HTTP replies.
+
+A ban records `banned_at` and the reason, revokes every active
+device, and deletes the account's approved unclaimed pairings in
+one transaction; repeating a ban is idempotent and keeps the
+first reason. While banned, the account's bearer tokens return
+401 `invalid_credentials`, recovery with the correct key returns
+401 and mints nothing, and an approved pairing claim is refused
+without consuming the pairing. Unbanning clears the ban fields
+but devices revoked by the ban stay revoked; the account returns
+by recovering with its original recovery key, keeping the same
+account and reference. A ban deletes no saves, friend edges, or
+trade records: a non-banned counterparty still reads a committed
+trade outcome involving a banned account. Local offline play is
+unaffected. `/v1/info` lists `moderation` in `features` once this
+command surface is complete. Bans are durable in the database and
+included in snapshots; restoring a snapshot taken before a ban
+undoes that ban within the snapshot RPO, so operators must
+reconcile bans taken after the snapshot they restore.
+Account recreation can evade a ban; there is no IP or device
+fingerprinting.
 
 ## Device pairing
 
@@ -69,8 +127,8 @@ stored unique. A code is a shareable locator, never a credential.
 
 | Method and path | Auth | Success |
 | --- | --- | --- |
-| `GET /v1/friends` | Bearer | 200 `{friends:[{friend_code,mutual,display_name}]}` |
-| `PUT /v1/friends/{friend_code}` `{}` | Bearer + epoch | 200 `{friend_code,mutual,display_name}` |
+| `GET /v1/friends` | Bearer | 200 `{friends:[{friend_code,mutual,display_name,report_ref}]}` |
+| `PUT /v1/friends/{friend_code}` `{}` | Bearer + epoch | 200 `{friend_code,mutual,display_name,report_ref}` |
 | `DELETE /v1/friends/{friend_code}` | Bearer + epoch | 204, idempotent |
 
 ASCII lowercase codes normalize to uppercase; malformed codes return
@@ -79,7 +137,9 @@ ASCII lowercase codes normalize to uppercase; malformed codes return
 the 128-registration cap returns 409 `friend_limit`. Registration is
 directed: adding a code shows no peer name and is invisible to the
 peer. Only reciprocal registrations are mutual, and `display_name` is
-the peer account display name in that case, otherwise null. The roster
+the peer account display name in that case, otherwise null.
+Mutual entries also carry the peer's `report_ref`; one-direction
+entries carry neither name nor reference. The roster
 is account-wide across devices and playthroughs. Registration attempts
 are limited to ten per minute per account and per IP.
 
@@ -169,8 +229,13 @@ characters), trainer names are 1-32 Unicode scalars without
 controls, capability states are `supported|active|required` (at most
 128), and accepted rulesets are 1-16 distinct identifiers. Public
 participant views carry only `{participant_id,plaza_slot,profile,
-status,advertisement,group_id}`, never account, device, playthrough,
-or friend-code data.
+report_ref,status,advertisement,group_id}`, never account, device,
+playthrough, or friend-code data. Compact invitation and group
+projections carry `{participant_id,profile,report_ref,status}`.
+The `report_ref` is always the server-owned reference captured
+when the presence was admitted; a client-supplied `report_ref`
+member in a profile is rejected as an unknown field and can never
+be selected.
 
 | Method and path | Auth | Success |
 | --- | --- | --- |
@@ -228,7 +293,7 @@ renegotiation changes, not on acknowledgements, requests, or polls.
 | `GET /v1/presences/{id}/groups?after&limit` | bound device | 200 `{groups:[{group_id,leader,kind,format,member_count,capacity,revision}],next_after}` (eligible recruiting public groups) |
 | `POST /v1/groups/{id}/invitations` `{recipient_id,revision}` | leader + epoch + key | 201 `{request_id,expires_at}` |
 | `POST /v1/groups/{id}/applications` `{revision}` | Bearer + epoch + key | 201 `{request_id,expires_at}` |
-| `GET /v1/presences/{id}/requests` | bound device | 200 `{incoming:[...],outgoing:[...]}` with compact `{participant_id,profile,status}` projections |
+| `GET /v1/presences/{id}/requests` | bound device | 200 `{incoming:[...],outgoing:[...]}` with compact `{participant_id,profile,report_ref,status}` projections |
 | `POST /v1/requests/{id}/reply` `{accept}` | exact recipient + epoch + key | 200 `{request_id,group_id,accepted}` |
 | `DELETE /v1/requests/{id}` | sender + epoch + key | 204 |
 | `GET /v1/groups/{id}` | admitted member | 200 snapshot with `members`, `acks`, `rejections`, `candidate`, `negotiation_error` |

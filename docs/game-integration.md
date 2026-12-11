@@ -39,7 +39,18 @@ and two devices with the same local ID use different mapped UUIDs.
 Forging a fork or a new local save creates a new mapped UUID. Account
 identity, friend code, and roster are account-wide and do not change
 when the client switches local saves; trainer presentation stays
-with the playthrough on the client.
+with the playthrough on the client. The account read also returns a
+server-minted `report_ref` (32 lowercase hex characters) identifying
+the account in public projections. The client treats it as opaque
+attribution metadata: it never chooses it, never sends it back as
+authority, and never stores it as a credential. The same reference
+appears on that player's participant, invitation, and mutual-friend
+projections, so public content from one account is correlatable
+across surfaces by design. If the server refuses credentials because
+the account is banned, local offline play is unaffected; after an
+operator unban the client recovers with the original recovery key
+(devices revoked by the ban stay revoked) and resumes with the same
+account and reference.
 
 Device tokens and the recovery key are secrets. Store them in the
 platform's protected storage, never in logs, fixtures, screenshots, or
@@ -95,7 +106,8 @@ The server supplies the account roster. The client projects it into
 its own friends UI, may keep display aliases locally, and must not
 expose account IDs, device IDs, save IDs, or friend codes in public
 profiles. A one-direction registration shows only the code the user
-entered; a display name appears only when registration is mutual.
+entered; a display name (and the peer's `report_ref`) appears only
+when registration is mutual and the peer account is not banned.
 Friendship is account-wide across saves and devices; adding a
 playthrough changes nothing about the roster. This account-wide graph
 is a deliberate product adaptation, not a claim about retail behavior.

@@ -8,7 +8,7 @@ to the infrastructure that runs the image.
 - **This repository** owns the Go binary, its image build and
   release publication (`Dockerfile`, `.github/workflows/release.yml`),
   the data lifecycle CLI (`init`/`serve`/`migrate`/`db-check`/
-  `snapshot`/`restore`/`version`), and an optional provider-neutral
+  `snapshot`/`restore`/`moderation`/`version`), and an optional provider-neutral
   restic example workflow (`scripts/backup.sh`, driven by an external
   scheduler). The durable backup contract is the verified local
   snapshot directory the CLI produces; where completed snapshots are
@@ -65,6 +65,11 @@ docker run --rm --network none -e PORTEMON_MODE=production -v /srv/portemon/data
 docker run --rm --network none -e PORTEMON_MODE=production -v /srv/portemon/data:/data <image> snapshot --output /data/new-snapshot
 docker run --rm --network none -e PORTEMON_MODE=production -v /srv/portemon/data:/data <image> restore \
     --snapshot /data/new-snapshot --confirm-service-id <service_id>
+# account moderation is offline only: stop the service, then resolve, ban, or unban, then restart
+#
+docker run --rm --network none -e PORTEMON_MODE=production -v /srv/portemon/data:/data <image> moderation lookup --report-ref <ref>
+docker run --rm --network none -e PORTEMON_MODE=production -v /srv/portemon/data:/data <image> moderation ban --report-ref <ref> --reason "<text>"
+docker run --rm --network none -e PORTEMON_MODE=production -v /srv/portemon/data:/data <image> moderation unban --report-ref <ref>
 # serve is the image default command (in production, via the
 # Compose service with its private network and resource limits):
 docker run --rm -e PORTEMON_MODE=production -v /srv/portemon/data:/data <image> serve
@@ -185,6 +190,13 @@ run explicit `init` with the pinned image, then start `serve`.
   (the optional `scripts/backup.sh` restic example: `run` hourly,
   `maintain` daily, `status` for alerting); see
   [backup-and-recovery.md](backup-and-recovery.md).
+- Moderation: bans are an offline operator action under the
+  exclusive storage lock (see the protocol doc's moderation
+  section): stop the service, run `moderation lookup|ban|unban`,
+  restart. The commands refuse while the service holds the lock.
+  Bans live in the database and are carried by snapshots;
+  restoring a snapshot older than a ban undoes that ban, so
+  reconcile bans issued after the restored snapshot's time.
 - Shutdown is SIGTERM: the server drains in-flight handlers and
   joins its maintenance worker inside the stop grace period and
   exits 0 only on a completed drain. A forced stop is a failed

@@ -13,6 +13,7 @@ type participantWire struct {
 	ParticipantID string          `json:"participant_id"`
 	PlazaSlot     *int            `json:"plaza_slot"`
 	Profile       presenceProfile `json:"profile"`
+	ReportRef     string          `json:"report_ref"`
 	Status        string          `json:"status"`
 	Advertisement advertisement   `json:"advertisement"`
 	GroupID       *string         `json:"group_id"`
@@ -92,6 +93,7 @@ func (m *onlineManager) participantViewLocked(viewer, target *presence, viewerMu
 	view := participantWire{
 		ParticipantID: target.id,
 		Profile:       target.profile,
+		ReportRef:     target.reportRef,
 		Status:        m.statusOfLocked(target),
 		Advertisement: normalizedAdvertisement(target.advertisement),
 	}

@@ -94,7 +94,8 @@ func (s *Server) authenticate(ctx context.Context, bearer string) (principal, er
 	var p principal
 	err := s.db.QueryRowContext(ctx,
 		`SELECT d.account_id, d.id FROM devices d
-		 WHERE d.token_hash = ? AND d.revoked_at IS NULL AND d.issued_epoch = ?`,
+		 JOIN account_moderation m ON m.account_id = d.account_id
+		 WHERE d.token_hash = ? AND d.revoked_at IS NULL AND d.issued_epoch = ? AND m.banned_at IS NULL`,
 		digest, s.meta.RecoveryEpoch).Scan(&p.accountID, &p.deviceID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return principal{}, invalidCredentialsError()

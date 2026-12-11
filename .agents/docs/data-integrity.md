@@ -8,6 +8,11 @@ inside the same transaction, before receipt lookup or any
 mutation (`requireDeviceValidTx`): a credential revoked or
 recovered after the body read began cannot approve a pairing,
 publish or delete a save, replay a receipt, or revoke devices.
+The same transaction-local check also joins the account
+moderation row, so a banned account's credential is rejected
+before any receipt lookup or mutation, and the request-start
+`authenticate` join refuses banned accounts (and, fail-closed,
+accounts whose moderation row is missing) the same way.
 Invalid credentials and database failures stay distinguished.
 Authenticate early only to bound costly I/O (for example before
 taking an upload slot); the transaction-local check is what
@@ -65,6 +70,27 @@ recovery keeps the server unready. The asynchronous backup RPO is
 separate from live transaction durability: the newest recoverable
 snapshot bounds what a restore can know, and the views above are
 how that bound surfaces to clients.
+
+## Account moderation
+
+Every account has exactly one `account_moderation` row, created
+atomically with the account (and backfilled for pre-existing
+accounts by migration), holding a random 32-lowercase-hex
+`report_ref` that never changes and is never client-selected.
+The offline operator ban runs under the exclusive storage lock:
+one transaction sets the ban timestamp and reason (1-256 Unicode
+scalars, no controls), revokes every active device, and deletes
+approved unclaimed pairings. A repeat ban is idempotent and keeps
+the first reason; unban clears both fields and leaves devices
+revoked, so return is by recovery-key issuance only. Recovery
+and pairing claim re-check eligibility inside their issuing
+transactions and mint nothing for a banned account — a refused
+claim leaves the pairing unconsumed. The ban deletes no saves,
+friend edges, or trade records, and a non-banned counterparty's
+committed trade outcome remains readable. As with every durable
+decision, a ban is only as current as the restored snapshot: a
+restore to a snapshot taken before the ban undoes it within the
+RPO, and operators reconcile bans issued after that snapshot.
 
 ## Bounded retention
 

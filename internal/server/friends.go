@@ -30,6 +30,7 @@ type friendEntryResponse struct {
 	FriendCode  string  `json:"friend_code"`
 	Mutual      bool    `json:"mutual"`
 	DisplayName *string `json:"display_name"`
+	ReportRef   *string `json:"report_ref,omitempty"`
 }
 
 type friendRosterResponse struct {
@@ -133,7 +134,9 @@ func (s *Server) friendRegistrationAllowed(w http.ResponseWriter, r *http.Reques
 func requireDeviceValidTx(ctx context.Context, tx *sql.Tx, p principal, epoch string) error {
 	var one int
 	err := tx.QueryRowContext(ctx,
-		"SELECT 1 FROM devices WHERE id = ? AND account_id = ? AND revoked_at IS NULL AND issued_epoch = ?",
+		`SELECT 1 FROM devices d
+		 JOIN account_moderation m ON m.account_id = d.account_id
+		 WHERE d.id = ? AND d.account_id = ? AND d.revoked_at IS NULL AND d.issued_epoch = ? AND m.banned_at IS NULL`,
 		p.deviceID, p.accountID, epoch).Scan(&one)
 	if errors.Is(err, sql.ErrNoRows) {
 		return invalidCredentialsError()
@@ -246,11 +249,19 @@ func (s *Server) putFriend(w http.ResponseWriter, r *http.Request, rawCode strin
 		entry.Mutual = reverse > 0
 		if entry.Mutual {
 			var name string
+			var ref string
+			var bannedAt sql.NullInt64
 			if err := tx.QueryRowContext(r.Context(),
-				"SELECT display_name FROM accounts WHERE id = ?", targetID).Scan(&name); err != nil {
+				`SELECT a.display_name, m.report_ref, m.banned_at
+				 FROM accounts a
+				 JOIN account_moderation m ON m.account_id = a.id
+				 WHERE a.id = ?`, targetID).Scan(&name, &ref, &bannedAt); err != nil {
 				return err
 			}
-			entry.DisplayName = &name
+			if !bannedAt.Valid {
+				entry.DisplayName = &name
+				entry.ReportRef = &ref
+			}
 		}
 		return nil
 	})
@@ -343,9 +354,11 @@ func (s *Server) listFriends(w http.ResponseWriter, r *http.Request) {
 		`SELECT other.friend_code, other.display_name,
 		 EXISTS (SELECT 1 FROM friend_registrations rev
 		         WHERE rev.account_id = mine.friend_account_id
-		           AND rev.friend_account_id = mine.account_id) AS mutual
+		           AND rev.friend_account_id = mine.account_id) AS mutual,
+		 m.report_ref, m.banned_at
 		 FROM friend_registrations mine
 		 JOIN accounts other ON other.id = mine.friend_account_id
+		 JOIN account_moderation m ON m.account_id = other.id
 		 WHERE mine.account_id = ?
 		 ORDER BY other.friend_code ASC`, p.accountID)
 	if err != nil {
@@ -359,14 +372,19 @@ func (s *Server) listFriends(w http.ResponseWriter, r *http.Request) {
 		var entry friendEntryResponse
 		var name string
 		var mutual int
-		if scanErr := rows.Scan(&entry.FriendCode, &name, &mutual); scanErr != nil {
+		var ref sql.NullString
+		var bannedAt sql.NullInt64
+		if scanErr := rows.Scan(&entry.FriendCode, &name, &mutual, &ref, &bannedAt); scanErr != nil {
 			s.log.Error("list friends scan failed", slog.String("request_id", requestIDFrom(r)), slog.String("error", scanErr.Error()))
 			s.writeError(w, r, unavailableError())
 			return
 		}
 		entry.Mutual = mutual != 0
-		if entry.Mutual {
+		if entry.Mutual && !bannedAt.Valid {
 			entry.DisplayName = &name
+			if ref.Valid {
+				entry.ReportRef = &ref.String
+			}
 		}
 		out.Friends = append(out.Friends, entry)
 	}

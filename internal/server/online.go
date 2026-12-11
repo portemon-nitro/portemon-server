@@ -128,6 +128,7 @@ type presence struct {
 	playthroughID string
 	facility      string
 	profile       presenceProfile
+	reportRef     string
 	advertisement advertisement
 
 	plazaID   *string
@@ -1373,6 +1374,17 @@ func (s *Server) createPresence(w http.ResponseWriter, r *http.Request) {
 			if ensureErr := s.ensureOnlinePlaythrough(r.Context(), p, *req.PlaythroughID, tradeSeq); ensureErr != nil {
 				return onlineReply{}, ensureErr
 			}
+			// Capture the server-owned report reference once, on
+			// admission outside the manager mutex; client-supplied
+			// profiles cannot set it (strict decoding rejects the
+			// unknown member).
+			moderation, modErr := loadModerationState(r.Context(), s.db, p.accountID)
+			if modErr != nil {
+				return onlineReply{}, modErr
+			}
+			if moderation.banned() {
+				return onlineReply{}, invalidCredentialsError()
+			}
 			m.mu.Lock()
 			if _, occupied := m.byAccount[p.accountID]; occupied {
 				m.mu.Unlock()
@@ -1386,6 +1398,7 @@ func (s *Server) createPresence(w http.ResponseWriter, r *http.Request) {
 				playthroughID: *req.PlaythroughID,
 				facility:      *req.Facility,
 				profile:       *req.Profile,
+				reportRef:     moderation.reportRef,
 				advertisement: cloneAdvertisement(*req.Advertisement),
 				leaseDeadline: now.Add(presenceLease),
 				notify:        make(chan struct{}),

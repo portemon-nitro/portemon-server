@@ -64,7 +64,7 @@ type versionResponse struct {
 
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		writeLine(stderr, "usage: portemon-server <init|serve|migrate|snapshot|db-check|restore|version>")
+		writeLine(stderr, "usage: portemon-server <init|serve|migrate|snapshot|db-check|restore|moderation|version>")
 		return 2
 	}
 	command, rest := args[0], args[1:]
@@ -86,11 +86,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		}
 		writeLine(stdout, string(body))
 		return 0
-	case "init", "serve", "migrate", "db-check", "snapshot", "restore":
+	case "init", "serve", "migrate", "db-check", "snapshot", "restore", "moderation":
 		// handled below
 	default:
 		writeLine(stderr, fmt.Sprintf("unknown command %q", command))
-		writeLine(stderr, "usage: portemon-server <init|serve|migrate|snapshot|db-check|restore|version>")
+		writeLine(stderr, "usage: portemon-server <init|serve|migrate|snapshot|db-check|restore|moderation|version>")
 		return 2
 	}
 
@@ -98,6 +98,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	// are reported consistently regardless of environment.
 	var snapshotOutput, restoreSnapshot, restoreConfirm string
 	var restoreResume bool
+	var moderationAction, moderationRef, moderationReason string
 	switch command {
 	case "init", "serve", "migrate", "db-check":
 		if len(rest) != 0 {
@@ -115,6 +116,31 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			return 2
 		}
 		restoreSnapshot, restoreConfirm, restoreResume = *snapshot, *confirm, *resume
+	case "moderation":
+		if len(rest) == 0 {
+			writeLine(stderr, "usage: portemon-server moderation <lookup|ban|unban> --report-ref REF [--reason TEXT]")
+			return 2
+		}
+		moderationAction = rest[0]
+		if moderationAction != "lookup" && moderationAction != "ban" && moderationAction != "unban" {
+			writeLine(stderr, "usage: portemon-server moderation <lookup|ban|unban> --report-ref REF [--reason TEXT]")
+			return 2
+		}
+		fs := flag.NewFlagSet("moderation "+moderationAction, flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		reportRef := fs.String("report-ref", "", "32 lowercase hex report reference")
+		var reasonFlag *string
+		if moderationAction == "ban" {
+			reasonFlag = fs.String("reason", "", "ban reason, 1-256 characters without control characters")
+		}
+		if err := fs.Parse(rest[1:]); err != nil || fs.NArg() != 0 || *reportRef == "" || (moderationAction == "ban" && reasonFlag == nil) {
+			writeLine(stderr, "usage: portemon-server moderation <lookup|ban|unban> --report-ref REF [--reason TEXT]")
+			return 2
+		}
+		moderationRef = *reportRef
+		if reasonFlag != nil {
+			moderationReason = *reasonFlag
+		}
 	case "snapshot":
 		fs := flag.NewFlagSet("snapshot", flag.ContinueOnError)
 		fs.SetOutput(io.Discard)
@@ -146,6 +172,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return runRestore(ctx, cfg, restoreSnapshot, restoreConfirm, restoreResume, stdout, stderr)
 	case "serve":
 		return runServe(ctx, cfg, log, stdout, stderr)
+	case "moderation":
+		return runModeration(ctx, cfg, moderationAction, moderationRef, moderationReason, stdout, stderr)
 	default:
 		return 2
 	}
@@ -343,6 +371,55 @@ func runSnapshot(ctx context.Context, cfg config.Config, output string, stdout, 
 		return 1
 	}
 	writeLine(stdout, `{"status":"ok","command":"snapshot"}`)
+	return 0
+}
+
+// runModeration executes one offline operator action under the
+// exclusive storage lock. The service must be stopped: while it
+// serves, the lock is held and the command refuses without
+// touching the database. Output is operator-only JSON with no
+// credential material.
+func runModeration(ctx context.Context, cfg config.Config, action, reportRef, reason string, stdout, stderr io.Writer) int {
+	release, ok := acquireStorageLocks(cfg, stderr)
+	if !ok {
+		return 1
+	}
+	defer release()
+	if !requireNoRestore(cfg, stderr) {
+		return 1
+	}
+	db, err := store.Open(ctx, databasePath(cfg))
+	if err != nil {
+		reportError(stderr, err)
+		return 1
+	}
+	defer closeReporting(stderr, "database", db)
+	if _, err := store.SchemaVersion(ctx, db, true); err != nil {
+		reportError(stderr, err)
+		return 1
+	}
+	var result server.ModerationAccount
+	switch action {
+	case "lookup":
+		result, err = server.LookupModerationAccount(ctx, db, reportRef)
+	case "ban":
+		result, err = server.BanModerationAccount(ctx, db, reportRef, reason)
+	case "unban":
+		result, err = server.UnbanModerationAccount(ctx, db, reportRef)
+	default:
+		reportError(stderr, fmt.Errorf("unknown moderation action %q", action))
+		return 1
+	}
+	if err != nil {
+		reportError(stderr, err)
+		return 1
+	}
+	body, err := json.Marshal(result)
+	if err != nil {
+		reportError(stderr, fmt.Errorf("marshal moderation result: %w", err))
+		return 1
+	}
+	writeLine(stdout, string(body))
 	return 0
 }
 
