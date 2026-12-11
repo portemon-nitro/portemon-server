@@ -1,0 +1,27 @@
+{
+  "profile": {
+    "game_id": "heartgold",
+    "trainer_name": "ExampleTrainer",
+    "avatar_id": "avatar-01",
+    "language": "eng",
+    "country": 103,
+    "region": 2
+  },
+  "trainer_type": 1,
+  "birth_month": 1,
+  "favorite_species": 25,
+  "records": [
+    {
+      "record_id": 1,
+      "value": "100"
+    },
+    {
+      "record_id": 2,
+      "value": "200"
+    },
+    {
+      "record_id": 3,
+      "value": "300"
+    }
+  ]
+}

@@ -1,0 +1,90 @@
+{
+  "publication_id": "00000000-0000-4000-8000-000000000103",
+  "profile": {
+    "game_id": "heartgold",
+    "trainer_name": "ExampleTrainer",
+    "avatar_id": "avatar-01",
+    "language": "eng",
+    "country": 103,
+    "region": 2
+  },
+  "facility": "colosseum",
+  "format": "single",
+  "engine": {
+    "id": "synthetic-engine",
+    "version": "1"
+  },
+  "ruleset": "gen4-colosseum-single-free",
+  "participants": [
+    {
+      "trainer_name": "ExampleTrainer",
+      "avatar_id": "avatar-01",
+      "side": 0
+    },
+    {
+      "trainer_name": "OpponentTrainer",
+      "avatar_id": "avatar-02",
+      "side": 1
+    }
+  ],
+  "species": [
+    25,
+    133
+  ],
+  "replay": {
+    "schema": "gen4-replay-v1",
+    "initial_state_base64": "c3ludGhldGljLWluaXRpYWwtc3RhdGUtZXhhbXBsZQ==",
+    "initial_state_sha256": "e71e257df027f20a09a20eb78bcb7d5daeaf1ad517aa6ba6e4ae3a54eae4e52e",
+    "rng": {
+      "algorithm": "gen4-lcrng",
+      "seed": 305419896
+    },
+    "batches": [
+      {
+        "boundary": 0,
+        "required_slots": [
+          0,
+          1
+        ],
+        "choices": [
+          {
+            "seat": 0,
+            "choice_base64": "c3ludGhldGljLWNob2ljZS1leGFtcGxlLWJhdGNoLTAtc2VhdC0w",
+            "sha256": "72fda61776e6ab9777753ef25ab208759e99ac9bf1a330d869ecd2fd409fd368"
+          },
+          {
+            "seat": 1,
+            "choice_base64": "c3ludGhldGljLWNob2ljZS1leGFtcGxlLWJhdGNoLTAtc2VhdC0x",
+            "sha256": "0e9e554b54f190735981033a8122a1045da5c1ec94655378f27416addce3301b"
+          }
+        ],
+        "state_sha256": "f9c1c29ba94f904ac4907762eac2770fdff7c149ab50e12dc0ecfe9816bcad1a"
+      },
+      {
+        "boundary": 1,
+        "required_slots": [
+          0,
+          1
+        ],
+        "choices": [
+          {
+            "seat": 0,
+            "choice_base64": "c3ludGhldGljLWNob2ljZS1leGFtcGxlLWJhdGNoLTEtc2VhdC0w",
+            "sha256": "33151f319cf8827d6921dc83cc94a1274824da3df55da950e28aae0893765045"
+          },
+          {
+            "seat": 1,
+            "choice_base64": "c3ludGhldGljLWNob2ljZS1leGFtcGxlLWJhdGNoLTEtc2VhdC0x",
+            "sha256": "c6027e56fa6bd7fbc8431d48c9f094e3841804e91e498f6de91b21808587653f"
+          }
+        ],
+        "state_sha256": "db149f4c05ab89fc6020a7949503810d51f6830d33c6db908e2a6448e9772eba"
+      }
+    ],
+    "end": {
+      "winner_side": 0,
+      "reason": "win",
+      "final_state_sha256": "357bf50cd3e5a0dd4240bf1135cee2dd510a459d3bc65348c90303f89490156c"
+    }
+  }
+}

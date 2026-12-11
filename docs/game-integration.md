@@ -247,6 +247,46 @@ player can receive a gift in game, the client must:
 The server does not generate PIDs, simulate the card album, or know
 whether local redemption succeeded.
 
+## Global Terminal display and replays
+
+The server stores structured snapshots only; every picture is
+rendered by the client from local game assets. A client that
+publishes or views terminal content must:
+
+- project a box view from the published slots (species, form,
+  nickname, OT name, gender, egg flag) without importing
+  anything into PC storage — a downloaded box grants no record;
+- render a Dress-Up composition from its species/form, the
+  accessory and backdrop identifiers, their coordinates, and
+  the Easy Chat message words (bank, message, and word
+  identifiers only), drawing accessories in the published
+  order and escaping all published names as plain text;
+- define the canonical data-only serialization of the replay
+  initial state (all teams, NPC identity/control, and
+  engine-specific initial context) and of each choice batch,
+  verify every digest and the declared engine version before
+  decoding, and treat the payload strictly as data — never as
+  code to load. Compatibility with an older engine is an
+  explicit client-side refusal, not a server conversion. The
+  server validates shapes, bounds, and digests only; it does
+  not simulate the battle, verify the claimed result, or
+  certify that the replay came from a fair match;
+- remember the twelve-digit video number of videos it saves
+  locally, because numbers are the only lookup key and records
+  expire ninety days after upload;
+- measure its own ranking record values locally (the server
+  records claims and group sums, never verified scores) and
+  keep its game-data group memberships (trainer type, birth
+  month, favorite species) stable within a week;
+- take its Geonet location only from the player's explicit
+  in-game selection. The server never infers a location from
+  the connection and never writes encountered locations back
+  into saves; the client keeps its own location history
+  locally.
+
+Publications never affect ownership: viewing, saving, or
+ranking changes no trade sequence and grants no record.
+
 ## Battles
 
 The server battle relay is complete and exercised by synthetic

@@ -1,0 +1,62 @@
+{
+  "publication_id": "00000000-0000-4000-8000-000000000101",
+  "profile": {
+    "game_id": "heartgold",
+    "trainer_name": "ExampleTrainer",
+    "avatar_id": "avatar-01",
+    "language": "eng",
+    "country": 103,
+    "region": 2
+  },
+  "box_name": "ExampleBox",
+  "category": 0,
+  "wallpaper": 0,
+  "slots": [
+    {
+      "species": 25,
+      "form": 0,
+      "shiny": false,
+      "is_egg": false,
+      "nickname": "Sparky",
+      "ot_name": "OtExample",
+      "gender": "male"
+    },
+    {
+      "species": 133,
+      "form": 0,
+      "shiny": true,
+      "is_egg": true,
+      "nickname": "",
+      "ot_name": "OtExample",
+      "gender": "genderless"
+    },
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null
+  ]
+}

@@ -381,8 +381,12 @@ func (s *Server) gtsTotalChargesTx(ctx context.Context, tx *sql.Tx, accountID st
 	if err != nil {
 		return 0, 0, err
 	}
-	return accountSaves + tradeAccount + giftAccount + gtsAccount,
-		globalSaves + tradeGlobal + giftGlobal + gtsGlobal, nil
+	terminalAccount, terminalGlobal, err := terminalChargesTx(ctx, tx, accountID)
+	if err != nil {
+		return 0, 0, err
+	}
+	return accountSaves + tradeAccount + giftAccount + gtsAccount + terminalAccount,
+		globalSaves + tradeGlobal + giftGlobal + gtsGlobal + terminalGlobal, nil
 }
 
 // gtsStateInfo is the outstanding-listing projection shared by the

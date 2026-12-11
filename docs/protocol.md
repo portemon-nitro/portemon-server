@@ -740,6 +740,167 @@ refused for a new discretionary charge. A banned publisher's
 listing is invisible and cannot be matched, while a
 counterparty's already-committed outcome stays readable.
 
+## Global Terminal publications
+
+Authenticated players publish three kinds of display snapshot —
+PC box data, Dress-Up compositions, and battle videos — and
+read one another's snapshots. Publications are display data
+only: reading one never grants a record or any ownership, and
+no endpoint here advances a trade sequence. `/v1/info` lists
+`global_terminal` in `features`. Example payloads live under
+`testdata/protocol/terminal/`.
+
+Every publication carries the caller's profile
+`{game_id, trainer_name, avatar_id, language, country, region}`
+(`game_id` heartgold/soulsilver; trainer name 1-32 scalars with
+no control or bidirectional-control code points, preserved
+verbatim; avatar identifier in the shared opaque identifier
+grammar; language one of the supported set; country and region
+0-255 with a region requiring a country). The server copies the
+profile into the record and fills `report_ref` from the
+account's moderation row; clients never supply it. No account,
+device, or playthrough identifier appears in any publication
+response. A banned publisher's publications, rankings
+contributions, location count, and videos are hidden from every
+public read, including direct retrieval by number, until an
+operator unbans the account; the publisher's own prior
+snapshots are then visible again while unexpired.
+
+- `POST /v1/terminal/boxes` `{publication_id, profile,
+  box_name, category, wallpaper, slots}` publishes a box:
+  `box_name` 1-20 scalars; `category` one of the six box display
+  categories (0-5); `wallpaper` a defined wallpaper (default
+  set 0-15, bonus set 32-39); exactly 30 slots, each null or
+  `{species (1-493), form (0-31), shiny, is_egg, nickname
+  (0-32), ot_name (0-32), gender (male|female|genderless)}`.
+  Slots carry no record bytes, items, or moves.
+- `POST /v1/terminal/dress-up` `{publication_id, profile,
+  composition}` publishes `{species (1-493), form (0-31),
+  shiny, gender, pokemon_name (0-32), ot_name (0-32),
+  pokemon_position {x, y (0-255), z (-128..127)}, backdrop
+  (0-17, the defined backdrops), accessories (at most 10 of
+  {asset_id (0-99, the defined accessories), x, y, z} in draw
+  order), message}` where `message` is null or
+  `{bank_id (0-4), message_id (0-255), word_ids (at most two
+  Easy Chat word identifiers)}`. No image bytes or free text
+  beyond names is accepted; the client renders the assets.
+- `POST /v1/terminal/videos` `{publication_id, profile,
+  facility, format, engine {id, version}, ruleset,
+  participants, species, replay}` publishes a battle video.
+  `facility` is one of `colosseum`, `union_room`, `wifi_club`,
+  `tower`, `factory`, `hall`, `castle`, `arcade`; `format` one
+  of the negotiated battle formats (`single`, `double`, `mix`,
+  `flat_single`, `flat_double`, `multi`); `participants` 1-4
+  display records `{trainer_name, avatar_id, side (0|1)}` with
+  no account identifiers; `species` 1-24 distinct species
+  (1-493). The response carries a server-generated twelve-digit
+  `video_number` (leading zeros preserved). `replay` is the
+  data-only `gen4-replay-v1` envelope: canonical base64
+  `initial_state_base64` (at most 64 KiB decoded) with
+  `initial_state_sha256`, `rng {algorithm: "gen4-lcrng", seed}`,
+  1-4096 `batches` whose `boundary` numbers increase
+  contiguously from 0, whose `required_slots` are ordered and
+  unique, and whose choices match the required slots exactly
+  (each at most 8 KiB decoded with its `sha256`), plus `end
+  {winner_side, reason (win|draw), final_state_sha256}` where a
+  win requires a side and a draw carries none. The canonical
+  replay JSON is at most 256 KiB and the request body at most
+  512 KiB. The server validates this structure and its digests;
+  it does not simulate the battle or verify the claimed result,
+  and a video need not originate from a relayed battle.
+
+`publication_id` is a caller-chosen UUID unique across kinds.
+Repeating the exact request — the same idempotency key and
+body, or the same publication id and bytes while the record is
+retained — returns the stored record with no second effect;
+the same id with different bytes is `409 idempotency_conflict`.
+Creation charges the publication (4096 plus exact payload and
+profile bytes) against the shared account and aggregate
+budgets and the physical reserve; refusals publish nothing.
+Each account holds at most 20 active publications per kind
+(90-day retention from upload, never extended by views) and at
+most 256 retained rows in total.
+
+- `GET /v1/terminal/boxes?category&sort=recent|name|popular&after&limit`,
+  `GET /v1/terminal/dress-up?species&backdrop&sort=recent|popular&after&limit`,
+  and `GET /v1/terminal/videos?facility&species&country&region&sort=recent|popular&after&limit`
+  return `{entries, next_after}` headers (id, profile, kind
+  projections, view/save counts, creation time) with no replay
+  payload. `limit` defaults to 10 and caps at 20, and `after`
+  is a keyset cursor bound to the filter and sort; a cursor
+  that does not match is `400`. Lists are live views: ordering
+  may drift as new publications and views land between pages.
+- `GET /v1/terminal/boxes/{id}` and
+  `GET /v1/terminal/dress-up/{id}` return the full snapshot.
+  `GET /v1/terminal/videos/{video_number}` returns the full
+  video including its replay, under the shared download
+  admission. Unknown, deleted, expired, or banned-owned records
+  are `404` everywhere, including a well-formed unused number.
+- `DELETE` on a box, dress-up, or video route is owner-only
+  (another account's record is `404`), hides the record
+  immediately, and is idempotent for the owner. Payloads are
+  reclaimed by bounded cleanup after a seven-day tombstone;
+  expired records are reclaimed the same way.
+- `POST /v1/terminal/boxes/{id}/view`,
+  `POST /v1/terminal/dress-up/{id}/view`, and
+  `POST /v1/terminal/videos/{video_number}/view` record the
+  first view by an account (512 bytes charged to the viewer,
+  at most 1000 distinct viewers per item and 4096 viewer rows
+  per account); repeats and the publisher's own view change
+  nothing, and a view refused for quota records nothing.
+  Reading a detail never counts as a view.
+- `POST /v1/terminal/videos/{video_number}/saved` records the
+  first save mark per account, reported separately from views.
+- `GET /v1/terminal/videos/top?scope=colosseum|frontier`
+  returns the 30 most-viewed videos of the scope (frontier is
+  tower/factory/hall/castle/arcade), ordered by distinct views,
+  then recency, then id.
+
+## Weekly rankings and location
+
+`GET /v1/terminal/rankings` returns the current UTC week (the
+same Monday anchor as the gift rotation), its three selected
+record identifiers, the current group standings, and last
+week's group results. The three records rotate deterministically
+(`(week * 3) mod 71` over the supported record identifiers in
+ascending order) over the game's ranked-record list: records
+the game defines without a statistic are never selected. The
+record-to-statistic mapping is committed in
+`internal/server/terminal_records.go`. Standings are group
+totals only — trainer type (16 groups), birth month (12), and
+favorite species (top 20) — ordered by score descending then
+group identifier ascending, with zero-filled trainer-type and
+birth-month groups. There is no individual leaderboard, and the
+aggregation is this service's documented adaptation rather than
+the original service's algorithm. Last week's results are
+computed on read, so banning a contributor changes visible
+totals there too.
+
+- `PUT /v1/terminal/rankings/{week}` with `{profile,
+  trainer_type (0-15), birth_month (1-12), favorite_species
+  (0-493; 0 is the egg/no-species sentinel and stands in no
+  species group), records: [{record_id, value}]}` submits the
+  week's three selected records exactly. `value` is a canonical
+  decimal uint32 string. The week must be the current week
+  (`409 ranking_week_changed` for any other, including closed
+  weeks). Group memberships freeze at the first submission for
+  the week (`409 ranking_group_changed` afterwards), and a
+  resubmission keeps the largest value per record, so one
+  account contributes at most once per record and week. Rows
+  charge 1024 bytes each against the shared budgets; the
+  current and three previous weeks are retained and older rows
+  are removed by bounded cleanup.
+- `PUT /v1/terminal/geonet` `{country, region}` records the
+  account's voluntary location, or clears it with `{0, 0}`.
+  Countries use the game's enumeration (0 unset, 1-233 named)
+  and regions the 64-wide history space (0-63); a region
+  requires a country, and unsupported pairs are `400`. Nothing
+  is inferred from the connection. `GET /v1/terminal/geonet`
+  returns the caller's own selection plus aggregated counts of
+  non-banned opted-in locations; no account appears by name.
+  A publication's profile location is exactly what its
+  uploader submitted. The location row charges 1024 bytes.
+
 ## Rate limits
 
 Credential issuance, recovery, and pairing creation share 5 per minute
@@ -784,4 +945,6 @@ after ten idle minutes.
 `gift_not_active` (409),
 `gts_deposit_exists` (409), `gts_listing_changed` (409),
 `gts_mismatch` (409), `gts_indeterminate` (409), `gts_unknown`
-(409), and `transfer_protocol_required` (409).
+(409), and `transfer_protocol_required` (409),
+`ranking_week_changed` (409), and `ranking_group_changed`
+(409).

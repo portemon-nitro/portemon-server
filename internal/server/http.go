@@ -122,7 +122,7 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request) {
 				Commit:    s.build.Commit,
 				SourceURL: s.build.SourceURL,
 			},
-			Features: []string{"presence", "facilities", "recruitment", "negotiation", "events", "trades", "battles", "moderation", "mystery_gift", "gts"},
+			Features: []string{"presence", "facilities", "recruitment", "negotiation", "events", "trades", "battles", "moderation", "mystery_gift", "gts", "global_terminal"},
 		})
 	default:
 		s.writeError(rec, r, notFoundError())
@@ -705,6 +705,118 @@ func (s *Server) routeFeature(w http.ResponseWriter, r *http.Request) bool {
 			return true
 		}
 		s.getBattleTeam(w, r, rest[1], rest[3])
+		return true
+	case len(rest) == 2 && rest[0] == "terminal" && rest[1] == "boxes":
+		switch r.Method {
+		case http.MethodPost:
+			s.publishTerminalBox(w, r)
+		case http.MethodGet:
+			s.listTerminalPublications(w, r, terminalKindBox)
+		default:
+			s.methodNotAllowed(w, r, "POST, GET")
+		}
+		return true
+	case len(rest) == 3 && rest[0] == "terminal" && rest[1] == "boxes":
+		switch r.Method {
+		case http.MethodGet:
+			s.getTerminalBox(w, r, rest[2])
+		case http.MethodDelete:
+			s.deleteTerminalPublication(w, r, terminalKindBox, "id", rest[2])
+		default:
+			s.methodNotAllowed(w, r, "GET, DELETE")
+		}
+		return true
+	case len(rest) == 4 && rest[0] == "terminal" && rest[1] == "boxes" && rest[3] == "view":
+		if r.Method != http.MethodPost {
+			s.methodNotAllowed(w, r, http.MethodPost)
+			return true
+		}
+		s.recordTerminalMark(w, r, terminalKindBox, "id", rest[2], "view")
+		return true
+	case len(rest) == 2 && rest[0] == "terminal" && rest[1] == "dress-up":
+		switch r.Method {
+		case http.MethodPost:
+			s.publishTerminalDressUp(w, r)
+		case http.MethodGet:
+			s.listTerminalPublications(w, r, terminalKindDressUp)
+		default:
+			s.methodNotAllowed(w, r, "POST, GET")
+		}
+		return true
+	case len(rest) == 3 && rest[0] == "terminal" && rest[1] == "dress-up":
+		switch r.Method {
+		case http.MethodGet:
+			s.getTerminalDressUp(w, r, rest[2])
+		case http.MethodDelete:
+			s.deleteTerminalPublication(w, r, terminalKindDressUp, "id", rest[2])
+		default:
+			s.methodNotAllowed(w, r, "GET, DELETE")
+		}
+		return true
+	case len(rest) == 4 && rest[0] == "terminal" && rest[1] == "dress-up" && rest[3] == "view":
+		if r.Method != http.MethodPost {
+			s.methodNotAllowed(w, r, http.MethodPost)
+			return true
+		}
+		s.recordTerminalMark(w, r, terminalKindDressUp, "id", rest[2], "view")
+		return true
+	case len(rest) == 2 && rest[0] == "terminal" && rest[1] == "videos":
+		switch r.Method {
+		case http.MethodPost:
+			s.publishTerminalVideo(w, r)
+		case http.MethodGet:
+			s.listTerminalPublications(w, r, terminalKindVideo)
+		default:
+			s.methodNotAllowed(w, r, "POST, GET")
+		}
+		return true
+	case len(rest) == 3 && rest[0] == "terminal" && rest[1] == "videos" && rest[2] == "top":
+		if r.Method != http.MethodGet {
+			s.methodNotAllowed(w, r, http.MethodGet)
+			return true
+		}
+		s.listTerminalTopVideos(w, r)
+		return true
+	case len(rest) == 3 && rest[0] == "terminal" && rest[1] == "videos":
+		switch r.Method {
+		case http.MethodGet:
+			s.getTerminalVideo(w, r, rest[2])
+		case http.MethodDelete:
+			s.deleteTerminalPublication(w, r, terminalKindVideo, "video_number", rest[2])
+		default:
+			s.methodNotAllowed(w, r, "GET, DELETE")
+		}
+		return true
+	case len(rest) == 4 && rest[0] == "terminal" && rest[1] == "videos" && (rest[3] == "view" || rest[3] == "saved"):
+		if r.Method != http.MethodPost {
+			s.methodNotAllowed(w, r, http.MethodPost)
+			return true
+		}
+		s.recordTerminalMark(w, r, terminalKindVideo, "video_number", rest[2], rest[3])
+		return true
+	case len(rest) == 2 && rest[0] == "terminal" && rest[1] == "rankings":
+		if r.Method != http.MethodGet {
+			s.methodNotAllowed(w, r, http.MethodGet)
+			return true
+		}
+		s.getTerminalRankings(w, r)
+		return true
+	case len(rest) == 3 && rest[0] == "terminal" && rest[1] == "rankings":
+		if r.Method != http.MethodPut {
+			s.methodNotAllowed(w, r, "PUT")
+			return true
+		}
+		s.submitTerminalRankings(w, r, rest[2])
+		return true
+	case len(rest) == 2 && rest[0] == "terminal" && rest[1] == "geonet":
+		switch r.Method {
+		case http.MethodGet:
+			s.getTerminalGeonet(w, r)
+		case http.MethodPut:
+			s.putTerminalGeonet(w, r)
+		default:
+			s.methodNotAllowed(w, r, "GET, PUT")
+		}
 		return true
 	case len(rest) == 3 && rest[0] == "sessions" && rest[2] == "trades":
 		if r.Method != http.MethodPost {

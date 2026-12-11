@@ -147,11 +147,31 @@ account of the rules:
   buyer, and terminal completions are exempt from quota and
   reserve refusal. Operation rows are capped per account and
   are never pruned.
+- **Terminal publications.** A publication charges 4096 bytes
+  plus its exact profile and canonical payload bytes to the
+  publisher, a view or save row charges 512 bytes to the
+  viewer, and ranking and location rows charge 1024 bytes each,
+  all inside the same account and aggregate budgets. Active
+  publications cap at 20 per kind per account with a 256-row
+  retained total, views cap at 1000 distinct viewers per item
+  and 4096 rows per viewer, and ranking rows are retained for
+  the current and three previous weeks. Publications expire 90
+  days after upload (views never extend retention); owner
+  deletion hides a record immediately and leaves a tombstone
+  for at least the seven-day receipt window, after which the
+  bounded cleanup purges the payload, species projections, and
+  view rows together. Public reads re-check expiry, deletion,
+  and publisher eligibility at query time, so an expired or
+  banned-owned record is invisible before any purge runs.
+  Publication rows are display data only and never carry the
+  trade ledger or any ownership entitlement.
 - **Physical reserve.** The same admission predicate charges
   worst-case growth headroom against a 32 MiB free-space floor
   for *every* persistent-growth path: new accounts/devices and
   pairings, pairing claims, new friend edges, playthrough
-  identities, save versions, trade reservations/offers, and gift receipts.
+  identities, save versions, trade reservations/offers, gift receipts,
+  and new terminal publications, views, ranking contributions,
+  and location rows.
   Account recovery deliberately uses a smaller 4 MiB emergency
   floor; revocation and terminal trade transitions are never
   reserve-gated. The floor is a documented minimum safety

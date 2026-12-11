@@ -118,6 +118,7 @@ func (s *Server) runDurableCleanup() {
 			s.log.Debug("durable cleanup batch failed", slog.String("error", err.Error()))
 		}
 	}
+	s.runTerminalCleanup(ctx)
 }
 
 // writeMutationReply commits the error mapping for a writeOnce call:

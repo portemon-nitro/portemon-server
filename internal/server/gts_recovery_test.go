@@ -1,6 +1,8 @@
 package server
 
 import (
+	"context"
+	"database/sql"
 	"encoding/json/v2"
 	"net/http"
 	"path/filepath"
@@ -8,6 +10,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/portemon-nitro/portemon-server/internal/store"
 	uuidpkg "github.com/portemon-nitro/portemon-server/internal/uuid"
 )
 
@@ -588,5 +591,39 @@ func TestGTSQuotaAndModeration(t *testing.T) {
 		expectStatus(t, "buyer reads outcome after seller ban", opStatus, http.StatusOK, opData)
 		gtsAssertMon(t, "buyer outcome after seller ban incoming", gtsOutcomeOf(t, opData), "incoming", offered)
 		h.stop()
+	}
+}
+
+// The deposit projection reserve must be measured against the
+// full shared aggregate, including charges from domains added
+// after the exchange ledger: a published terminal video counts
+// toward the totals the projection compares with the budget.
+func TestGTSDepositProjectionCountsTerminalCharges(t *testing.T) {
+	h := startSvc(t, t.TempDir(), nil)
+	seller := mustCreateAccount(t, h, "ProjSeller", "proj-seller-phone")
+	replay := terminalReplay("projection", false, false)
+	body := terminalVideoBody(t, uuidpkg.New().String(), "ProjSeller", 1, 2, "colosseum", []int{25, 133}, replay)
+	status, data := terminalPost(t, h, seller.DeviceToken, "/v1/terminal/videos", body)
+	expectStatus(t, "publish projection video", status, http.StatusCreated, data)
+
+	var accountTotal, globalTotal, terminalAccount, terminalGlobal int64
+	err := store.Write(context.Background(), h.db, func(tx *sql.Tx) error {
+		var err error
+		accountTotal, globalTotal, err = h.srv.gtsTotalChargesTx(context.Background(), tx, seller.AccountID)
+		if err != nil {
+			return err
+		}
+		terminalAccount, terminalGlobal, err = terminalChargesTx(context.Background(), tx, seller.AccountID)
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if terminalAccount == 0 || terminalGlobal == 0 {
+		t.Fatalf("terminal charges = %d/%d, want nonzero", terminalAccount, terminalGlobal)
+	}
+	if accountTotal < terminalAccount || globalTotal < terminalGlobal {
+		t.Fatalf("deposit projection totals = %d/%d, want at least the terminal charges %d/%d",
+			accountTotal, globalTotal, terminalAccount, terminalGlobal)
 	}
 }
