@@ -508,7 +508,7 @@ func TestTerminalBoxAndDressUpSharing(t *testing.T) {
 	h.stop()
 	setModerationBanOffline(t, dirPath, alice.AccountID, "synthetic operator ban")
 	h = startSvc(t, dirPath, nil)
-	h.srv.now = clock.Now
+	h.srv.setNow(clock.Now)
 
 	status, data = terminalGet(t, h, bob.DeviceToken, "/v1/terminal/boxes/"+boxID)
 	expectStatus(t, "banned publisher box detail", status, http.StatusNotFound, data)
@@ -700,7 +700,7 @@ func TestTerminalBattleVideos(t *testing.T) {
 	// the semantic level, then expires ninety days after upload
 	// even though it was viewed.
 	h = h.restartSvc(t)
-	h.srv.now = clock.Now
+	h.srv.setNow(clock.Now)
 	status, data = terminalGet(t, h, bob.DeviceToken, "/v1/terminal/videos/"+aliceCode)
 	expectStatus(t, "fetch video after restart", status, http.StatusOK, data)
 	afterRestart := giftDecodeObject(t, data)

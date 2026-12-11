@@ -332,7 +332,7 @@ run_as_scheduler chown -R "$APP_UID:$APP_GID" "$RESTORED_SNAP_DIR"
 PORTEMON_IMAGE="$IMAGE" \
   PORTEMON_CONTAINER_RUNTIME="$RUNTIME" \
   PORTEMON_MODE=production \
-  "PORTEMON_DATA_DIR=$DATA_DIR" \
+  PORTEMON_DATA_DIR="$DATA_DIR" \
   "$SCRIPT_ROOT/scripts/restore.sh" \
   --snapshot "$RESTORED_SNAP_DIR" --confirm-service-id "$SERVICE_ID"
 serve_container

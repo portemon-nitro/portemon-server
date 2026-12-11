@@ -124,8 +124,11 @@ all bounded in code, evicted queue entries are cleared rather
 than retained by backing arrays, and the container carries
 `GOMEMLIMIT` plus operator-set memory/CPU ceilings so admission
 refuses gracefully instead of relying on OOM. Admission failures
-happen *before* side effects: receipt capacity is reserved
-before the mutation callback runs, `withReceipt` releases its
+happen *before* side effects: mutation-receipt growth is
+admitted inside the mutation transaction (domain-owned
+operations store only a compact hash binding and skip it when
+the budgets refuse, returning the committed domain reply),
+`withReceipt` releases its
 reservation on every exit path including panic, quota checks
 cover every charged account, and the physical free-space
 reserve gates every persistent-growth path (identities, friend

@@ -840,7 +840,11 @@ func TestSaveStorageBudgetRejectsGrowth(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("PORTEMON_MODE", "development")
 	t.Setenv("PORTEMON_DATA_DIR", dir)
-	t.Setenv("PORTEMON_STORAGE_BUDGET_BYTES", "2048")
+	// The budget covers the payload plus the mutation receipt
+	// its put commits (fixed charge plus response bytes), so
+	// the over-budget payload exceeds the whole budget alone
+	// while the under-budget put fits payload and receipt.
+	t.Setenv("PORTEMON_STORAGE_BUDGET_BYTES", "8192")
 	cfg, err := config.Load()
 	if err != nil {
 		t.Fatal(err)
@@ -849,7 +853,7 @@ func TestSaveStorageBudgetRejectsGrowth(t *testing.T) {
 	account := mustCreateAccount(t, h, "Saver", "saver-phone")
 
 	bigID := uuidpkg.New().String()
-	status, _, data := putSaveDo(t, h, account.DeviceToken, bigID, uuidpkg.New().String(), saveBody(t, "0", "0", make([]byte, 4096)), nil)
+	status, _, data := putSaveDo(t, h, account.DeviceToken, bigID, uuidpkg.New().String(), saveBody(t, "0", "0", make([]byte, 16384)), nil)
 	if status != http.StatusConflict && status != http.StatusRequestEntityTooLarge {
 		t.Fatalf("over-budget put = %d, want quota refusal 409 or 413 (body: %s)", status, data)
 	}

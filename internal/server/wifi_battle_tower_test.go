@@ -263,12 +263,15 @@ func towerAssertPublishedEntry(t *testing.T, what string, entry map[string]any, 
 
 func towerCreateBody(t *testing.T, challengeID string, rank, room int, mode string) []byte {
 	t.Helper()
-	body, err := json.Marshal(map[string]any{
-		"challenge_id": challengeID,
-		"game_id":      "heartgold",
-		"rank":         rank,
-		"room":         room,
-		"mode":         mode,
+	// A struct encodes deterministically, so two calls produce
+	// the exact same request bytes for retry scenarios (map
+	// member order is not a retry contract).
+	body, err := json.Marshal(towerCreateRequest{
+		ChallengeID: &challengeID,
+		GameID:      strPtr("heartgold"),
+		Rank:        &rank,
+		Room:        &room,
+		Mode:        &mode,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -996,7 +999,7 @@ func TestWifiTowerAtomicResultRankAndRecovery(t *testing.T) {
 	snapshotSvc(t, h, snapDir)
 	_, h2 := restoreSvc(t, h, snapDir)
 	h = h2
-	h.srv.now = clock.Now
+	h.srv.setNow(clock.Now)
 	recoverBody, err := json.Marshal(map[string]string{
 		"account_id": carol.AccountID, "recovery_key": carol.RecoveryKey, "device_name": "carol-renewed",
 	})

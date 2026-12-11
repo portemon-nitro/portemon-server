@@ -19,8 +19,8 @@
      "source_region": "jpn",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 9
+       "ability_id": 9,
+       "mode": "only_first"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -114,7 +114,7 @@
       "species_id": 25
      },
      "template_game_family": "hgss",
-     "template_sha256": "dc55e767ff3f9945f7269f0ea42714d6defcc27d5e8960af31bf733c7133bab9",
+     "template_sha256": "22c51e2ce98826eeb86d6cbeb6e09543965dfd6724298a43df694e03537240ce",
      "variant_id": "jpn"
     }
    ]
@@ -137,8 +137,8 @@
      "source_region": "eng",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 123
+       "ability_id": 123,
+       "mode": "pid_low_bit"
       },
       "ball_dppt": 4,
       "ball_hgss": 0,
@@ -232,7 +232,7 @@
       "species_id": 491
      },
      "template_game_family": "hgss",
-     "template_sha256": "f2a2f33f8d6b9c094b4b663c97eb4a1f8354f99b5e5dea7ae1e526d26122e3fb",
+     "template_sha256": "d13db3cf527fb5cb9bf4db1604fba0fbc7db47cb8a7fc3f613e05baf211df20b",
      "variant_id": "eng"
     },
     {
@@ -246,8 +246,8 @@
      "source_region": "jpn",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 123
+       "ability_id": 123,
+       "mode": "pid_low_bit"
       },
       "ball_dppt": 4,
       "ball_hgss": 0,
@@ -341,7 +341,7 @@
       "species_id": 491
      },
      "template_game_family": "hgss",
-     "template_sha256": "c186acb53af2325f479ddddf2105873a9ffae5345aa3d44e9e4a8a6af934250d",
+     "template_sha256": "b7f5de61502d3bf00d1992c5c0ee4180cc2b95e5ccb02f9f1ad4904b62c7fa89",
      "variant_id": "jpn"
     },
     {
@@ -355,8 +355,8 @@
      "source_region": "fre",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 123
+       "ability_id": 123,
+       "mode": "pid_low_bit"
       },
       "ball_dppt": 4,
       "ball_hgss": 0,
@@ -450,7 +450,7 @@
       "species_id": 491
      },
      "template_game_family": "hgss",
-     "template_sha256": "45e8d4aee7b4f2c6624ffd0ead559823c5e76d9080d2192fe32d5aa13b7cfde6",
+     "template_sha256": "81ccc8cf87cc51d00a9c5cb0f89476569628b3e376162ff042ee208b97fb0ac0",
      "variant_id": "fre"
     },
     {
@@ -464,8 +464,8 @@
      "source_region": "ger",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 123
+       "ability_id": 123,
+       "mode": "pid_low_bit"
       },
       "ball_dppt": 4,
       "ball_hgss": 0,
@@ -559,7 +559,7 @@
       "species_id": 491
      },
      "template_game_family": "hgss",
-     "template_sha256": "14c9fac5232c4247016df6986db49ad621a69f20db94c2e854cce9237d5a5f14",
+     "template_sha256": "1a39a906e7e2ca817ffb8a6787d0b2fded80fff07d8fdb423a14ee793b822629",
      "variant_id": "ger"
     },
     {
@@ -573,8 +573,8 @@
      "source_region": "ita",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 123
+       "ability_id": 123,
+       "mode": "pid_low_bit"
       },
       "ball_dppt": 4,
       "ball_hgss": 0,
@@ -668,7 +668,7 @@
       "species_id": 491
      },
      "template_game_family": "hgss",
-     "template_sha256": "975883f96e477cfa6a6437b8d6bfd2ca875d3b15e4d0c1ee85b179e5009304ca",
+     "template_sha256": "6e29a68c3a24ef4e43043f00a8ebfaf6d0816262e07631027ab4de9d6d9734e4",
      "variant_id": "ita"
     },
     {
@@ -682,8 +682,8 @@
      "source_region": "spa",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 123
+       "ability_id": 123,
+       "mode": "pid_low_bit"
       },
       "ball_dppt": 4,
       "ball_hgss": 0,
@@ -777,7 +777,7 @@
       "species_id": 491
      },
      "template_game_family": "hgss",
-     "template_sha256": "0aa5e30a2fc852e5a3b4aa669525cbd459cfd838fe9436efb79c2c123d39d707",
+     "template_sha256": "f666f3f0537537d055efad15784565a04cd6bb9ff1971ddb6eedc741fa94f271",
      "variant_id": "spa"
     }
    ]
@@ -800,8 +800,8 @@
      "source_region": "eng",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 28
+       "ability_id": 28,
+       "mode": "pid_low_bit"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -880,7 +880,7 @@
       "species_id": 151
      },
      "template_game_family": "hgss",
-     "template_sha256": "33eeab05d8ad368dd07e429299747f28a2845cae7220807267a5b169b009d1de",
+     "template_sha256": "31dea594099ecfc3268d57fde4590b335b934d4c08bd7e42f78aa6a04122f638",
      "variant_id": "eng"
     },
     {
@@ -894,8 +894,8 @@
      "source_region": "jpn",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 28
+       "ability_id": 28,
+       "mode": "pid_low_bit"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -974,7 +974,7 @@
       "species_id": 151
      },
      "template_game_family": "hgss",
-     "template_sha256": "07b9d577a1f16fef75a892953fb7c07216205a79e3c913bc944575cb1e87746b",
+     "template_sha256": "4e1026f79b4618aff4c4263bfe5bf6461c87fb6367b8f2ca3a11f7f69d52a667",
      "variant_id": "jpn"
     },
     {
@@ -988,8 +988,8 @@
      "source_region": "fre",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 28
+       "ability_id": 28,
+       "mode": "pid_low_bit"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -1068,7 +1068,7 @@
       "species_id": 151
      },
      "template_game_family": "hgss",
-     "template_sha256": "9e36f00d7f341430ea3a0832c32c84ba7b27cf065387a1c8a03654e8592e02d3",
+     "template_sha256": "e87e65518d3c666a15099fad48f734098af6c30b0708084faaf6f0fdf0fff2db",
      "variant_id": "fre"
     },
     {
@@ -1082,8 +1082,8 @@
      "source_region": "ger",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 28
+       "ability_id": 28,
+       "mode": "pid_low_bit"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -1162,7 +1162,7 @@
       "species_id": 151
      },
      "template_game_family": "hgss",
-     "template_sha256": "5a421d279b65d477bf7cc1b95416c0700bd5149586fbdc0d92a91a7a39739e52",
+     "template_sha256": "5174b00eab1091415cfe87ac554969c86af8d5b27805e918d588061860ce874e",
      "variant_id": "ger"
     },
     {
@@ -1176,8 +1176,8 @@
      "source_region": "ita",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 28
+       "ability_id": 28,
+       "mode": "pid_low_bit"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -1256,7 +1256,7 @@
       "species_id": 151
      },
      "template_game_family": "hgss",
-     "template_sha256": "b938d22dd6fdd16f4e2abdabff679cec3d89fd245c09612f3dde164b5c977762",
+     "template_sha256": "8e5da240216c4ae3fc2940ebabc9bb864fa5c39e10a926e00dae02536c6ea2ca",
      "variant_id": "ita"
     },
     {
@@ -1270,8 +1270,8 @@
      "source_region": "spa",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 28
+       "ability_id": 28,
+       "mode": "pid_low_bit"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -1350,7 +1350,7 @@
       "species_id": 151
      },
      "template_game_family": "hgss",
-     "template_sha256": "970a4ad39bb7f39546431af57567d1be8d7fde74b155261ba3db4788a33a8a85",
+     "template_sha256": "dead491c43d2480c20959b1ccf4a057aaddc4bf27f1ddd171b5f818fb2a5fcd2",
      "variant_id": "spa"
     }
    ]
@@ -1373,8 +1373,8 @@
      "source_region": "jpn",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 9
+       "ability_id": 9,
+       "mode": "only_first"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -1468,7 +1468,7 @@
       "species_id": 25
      },
      "template_game_family": "hgss",
-     "template_sha256": "89e4c0e8c8e811022b8a5deec196893a4140847f021a756d84fed92fe241a08a",
+     "template_sha256": "3fe53a006e17c4f86af27655c5135d561dff3925890fd89020e4f1efa494ad2c",
      "variant_id": "jpn"
     }
    ]
@@ -1491,8 +1491,8 @@
      "source_region": "eng",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 9
+       "ability_id": 9,
+       "mode": "only_first"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -1588,7 +1588,7 @@
       "species_id": 25
      },
      "template_game_family": "hgss",
-     "template_sha256": "d9953797c927395b88f536aba6fced6dba899069cd96ca74db257a7500e17574",
+     "template_sha256": "5812c58bd2f5043891bd6df6785526b29145de6e3e4795ed894d82f8a909f2e1",
      "variant_id": "eng"
     }
    ]
@@ -1611,8 +1611,8 @@
      "source_region": "jpn",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 66
+       "ability_id": 66,
+       "mode": "only_second"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -1708,7 +1708,7 @@
       "species_id": 4
      },
      "template_game_family": "hgss",
-     "template_sha256": "71eed25461a591176fa0ab4a29635b5a6cafd1a793425cd88daaf2542a3e1ea1",
+     "template_sha256": "3c2e6f584c73dd74b25f1957d6525bf4bafe9c3e04a2c7e88a75a066e4ba10c6",
      "variant_id": "jpn"
     }
    ]
@@ -1731,8 +1731,8 @@
      "source_region": "jpn",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 66
+       "ability_id": 66,
+       "mode": "only_second"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -1823,12 +1823,12 @@
        "classic"
       ],
       "shiny_policy": {
-       "mode": "always"
+       "mode": "never"
       },
       "species_id": 4
      },
      "template_game_family": "hgss",
-     "template_sha256": "c1f5d968e2f3bdb7eac5c9f9b7385d12b4b81bafbb78fab0771f6f02ee88f857",
+     "template_sha256": "58077dd84058edc6f955236a742779b78b20a359805b126745b01087c87586aa",
      "variant_id": "jpn"
     }
    ]
@@ -1851,8 +1851,8 @@
      "source_region": "jpn",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 66
+       "ability_id": 66,
+       "mode": "only_first"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -1948,7 +1948,7 @@
       "species_id": 4
      },
      "template_game_family": "hgss",
-     "template_sha256": "c929f30875bddf8671fe476fb0694525b70d621a974d0ebe2182c8acc12bb246",
+     "template_sha256": "29b49c04f6a7c62c17cf094515a7929be1869c908cc32883db048936d45757a6",
      "variant_id": "jpn"
     }
    ]
@@ -1971,8 +1971,8 @@
      "source_region": "jpn",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 66
+       "ability_id": 66,
+       "mode": "only_first"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -2068,7 +2068,7 @@
       "species_id": 390
      },
      "template_game_family": "hgss",
-     "template_sha256": "e33f9ca1ee91f1183b9cddd313f320102c6e438fd68c6b219d94cca4cfda7e48",
+     "template_sha256": "4f10eb178a6a20ee49ae3b4e5fb0a20111e0db344b6bc06474f7cfac15cc4047",
      "variant_id": "jpn"
     }
    ]
@@ -2091,8 +2091,8 @@
      "source_region": "jpn",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 66
+       "ability_id": 66,
+       "mode": "only_first"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -2188,7 +2188,7 @@
       "species_id": 390
      },
      "template_game_family": "hgss",
-     "template_sha256": "0e82e3ebedefd1ae469c8818846d39307818ad37a877a03d386ebc49250a8901",
+     "template_sha256": "686fd32d5b3875dc31a58c395ee2b6d4a1dc16d97fe518dd1ccb71404d4d53c6",
      "variant_id": "jpn"
     }
    ]
@@ -2211,8 +2211,8 @@
      "source_region": "jpn",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 9
+       "ability_id": 9,
+       "mode": "only_second"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -2303,7 +2303,7 @@
       "species_id": 25
      },
      "template_game_family": "hgss",
-     "template_sha256": "77fa40182ccf02f497ef4e6f681047221fb61f620049044b7436ba151595db3d",
+     "template_sha256": "04679d36d17c02486537f6b5681321968ccc38e576c04a1dce15347ef91ff859",
      "variant_id": "jpn"
     }
    ]
@@ -2326,8 +2326,8 @@
      "source_region": "jpn",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 9
+       "ability_id": 9,
+       "mode": "only_first"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -2418,7 +2418,7 @@
       "species_id": 25
      },
      "template_game_family": "hgss",
-     "template_sha256": "b575fdf3a081da4b18979ff305db8d9e04e4ff07d30a670dfeefd9eff05c11ae",
+     "template_sha256": "b7dab6b0b7892ac9adfc1855dd8c5764c75f6b67e975fcddbb6590240be0fa55",
      "variant_id": "jpn"
     }
    ]
@@ -2441,8 +2441,8 @@
      "source_region": "ita",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 80
+       "ability_id": 80,
+       "mode": "only_first"
       },
       "ball_dppt": 4,
       "ball_hgss": 0,
@@ -2538,7 +2538,7 @@
       "species_id": 447
      },
      "template_game_family": "hgss",
-     "template_sha256": "191e6eb1014eef1d07dd811f3313377aabb199d73c7d7106fb9513cd95a08fa4",
+     "template_sha256": "94c40c138fe02e2c89bd631251325f562f7905dd6a9ed76d2f39b63691808848",
      "variant_id": "ita"
     }
    ]
@@ -2561,8 +2561,8 @@
      "source_region": "kor",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 30
+       "ability_id": 30,
+       "mode": "pid_low_bit"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -2656,7 +2656,7 @@
       "species_id": 251
      },
      "template_game_family": "hgss",
-     "template_sha256": "e1104fdd270c2a7b7663c2a08c562eb59627f2326316a7afa46f1fa1e9ed04df",
+     "template_sha256": "8c82fc53a2d5fb9b78d59d455af9d40cd095de6dcceb23d694463fe5e6ee087b",
      "variant_id": "kor"
     }
    ]
@@ -2679,8 +2679,8 @@
      "source_region": "jpn",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 51
+       "ability_id": 51,
+       "mode": "only_second"
       },
       "ball_dppt": 4,
       "ball_hgss": 0,
@@ -2774,7 +2774,7 @@
       "species_id": 441
      },
      "template_game_family": "hgss",
-     "template_sha256": "f92f47dac0e42298a87ec66d203f34ce9306700d56497825bee32d55614f8d77",
+     "template_sha256": "731454a7de04cef3608dfddbb5c3861ab5d8f80dada2d4308934262bcaf64b55",
      "variant_id": "jpn"
     }
    ]
@@ -2797,8 +2797,8 @@
      "source_region": "jpn",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 46
+       "ability_id": 46,
+       "mode": "only_first"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -2894,7 +2894,7 @@
       "species_id": 244
      },
      "template_game_family": "hgss",
-     "template_sha256": "14e692aff6d53f3601e588c750eb91bae8c6433d4e847c44760efdc2b1335931",
+     "template_sha256": "2657736da9556b3e17d9f9288d1c007215b4cea844934298ab387ea17c436b63",
      "variant_id": "jpn"
     }
    ]
@@ -2917,8 +2917,8 @@
      "source_region": "jpn",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 46
+       "ability_id": 46,
+       "mode": "only_first"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -3014,7 +3014,7 @@
       "species_id": 243
      },
      "template_game_family": "hgss",
-     "template_sha256": "e7226ae45c5a2c63d2f21e8a343437f27efd46d9a00d110f2611a3b76c847f46",
+     "template_sha256": "eba7eab8c5d41009bd7c39089681f913337148650b7a5838cdcb17b3cf5a6b4f",
      "variant_id": "jpn"
     }
    ]
@@ -3037,8 +3037,8 @@
      "source_region": "jpn",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 46
+       "ability_id": 46,
+       "mode": "only_first"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -3134,7 +3134,7 @@
       "species_id": 245
      },
      "template_game_family": "hgss",
-     "template_sha256": "442ca62d5e04683e7e4c4c274db30453a00236befa8c9d1ec99bf37f6144a9a5",
+     "template_sha256": "dbc28764975761da4a1b1271dbe1dd7bfc48cf76b6a087957de6385d3fad5a51",
      "variant_id": "jpn"
     }
    ]
@@ -3157,8 +3157,8 @@
      "source_region": "jpn",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 91
+       "ability_id": 91,
+       "mode": "only_first"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -3254,7 +3254,7 @@
       "species_id": 133
      },
      "template_game_family": "hgss",
-     "template_sha256": "3896a7758984c76bbf4e372f661e500a9a2fda73d202e3e26b73c558fb03982e",
+     "template_sha256": "1aaf15c5b02d2c0ae003d8bc18accfefb136e693a7a33c95e51b9f4cfae5365a",
      "variant_id": "jpn"
     }
    ]
@@ -3277,8 +3277,8 @@
      "source_region": "kor",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 46
+       "ability_id": 46,
+       "mode": "only_first"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -3374,7 +3374,7 @@
       "species_id": 244
      },
      "template_game_family": "hgss",
-     "template_sha256": "423a688b1982e889ec14251e89449bed22f438453489bee35567b1e1ee35c70c",
+     "template_sha256": "31cf83a07b0a029fc560499efde3a187daa430ea0054f9fb8fc7c5e2ed56d0cc",
      "variant_id": "kor"
     }
    ]
@@ -3397,8 +3397,8 @@
      "source_region": "jpn",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 49
+       "ability_id": 49,
+       "mode": "only_first"
       },
       "ball_dppt": 4,
       "ball_hgss": 0,
@@ -3492,7 +3492,7 @@
       "species_id": 126
      },
      "template_game_family": "hgss",
-     "template_sha256": "3a87a337b74029c84f0b519194ac647cf33e477a6a2ca43cb0672c10c2fca916",
+     "template_sha256": "60b081696b4332f4db91117a7519f5065792f56977a6c7f4ca789a502b44416c",
      "variant_id": "jpn"
     }
    ]
@@ -3515,8 +3515,8 @@
      "source_region": "eng",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 30
+       "ability_id": 30,
+       "mode": "pid_low_bit"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -3610,7 +3610,7 @@
       "species_id": 251
      },
      "template_game_family": "hgss",
-     "template_sha256": "3aa3b3ff2e0f997459a6a1426360f82b595b5fbc28eeaeee577568a63737a618",
+     "template_sha256": "06e68073c027e19a172a21d6fb9bb27bd83175c7f77aeaa59a169a34f0a45e1b",
      "variant_id": "eng"
     }
    ]
@@ -3633,8 +3633,8 @@
      "source_region": "eng",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 46
+       "ability_id": 46,
+       "mode": "only_first"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -3730,7 +3730,7 @@
       "species_id": 244
      },
      "template_game_family": "hgss",
-     "template_sha256": "3e2b923df91eaeb706efe0ff23770a101a07244dc169042bd81cc49554bce535",
+     "template_sha256": "9444a4463840f41a7a343d72d028b16ef402065866824145c979fa11df875f02",
      "variant_id": "eng"
     }
    ]
@@ -3753,8 +3753,8 @@
      "source_region": "eng",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 46
+       "ability_id": 46,
+       "mode": "only_first"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -3850,7 +3850,7 @@
       "species_id": 243
      },
      "template_game_family": "hgss",
-     "template_sha256": "a9e3f17286e4ad9f969c04592e98c9fe21c4b97549467f2dfceaa077f12d42f4",
+     "template_sha256": "61b2a29a2985f8e93c322c337b4f90576f42dc0c030f4d63b8c568d29a344432",
      "variant_id": "eng"
     }
    ]
@@ -3873,8 +3873,8 @@
      "source_region": "eng",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 46
+       "ability_id": 46,
+       "mode": "only_first"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -3970,7 +3970,7 @@
       "species_id": 245
      },
      "template_game_family": "hgss",
-     "template_sha256": "a5bd34e04cd06f630677da9606d03bb818969d7fcdcb8693b4a91bc67be6f7a4",
+     "template_sha256": "380657be08b397dcc725ed577aa52e1119b1158c68fd8837f40dbc7907272b46",
      "variant_id": "eng"
     }
    ]
@@ -3993,8 +3993,8 @@
      "source_region": "jpn",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 68
+       "ability_id": 68,
+       "mode": "only_first"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -4090,7 +4090,7 @@
       "species_id": 212
      },
      "template_game_family": "hgss",
-     "template_sha256": "fec277e0c8c854613d2d036f4cd978782ccdcce4ac987855ce05c7477c4e4c08",
+     "template_sha256": "5e5fa9f9f97737aa63d79623c5725c3e3e169d19f72c50fd9212a688c77fca74",
      "variant_id": "jpn"
     }
    ]
@@ -10038,8 +10038,8 @@
      "source_region": "jpn",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 80
+       "ability_id": 80,
+       "mode": "only_first"
       },
       "ball_dppt": 4,
       "ball_hgss": 0,
@@ -10135,7 +10135,7 @@
       "species_id": 447
      },
      "template_game_family": "hgss",
-     "template_sha256": "68398580ff075d4298f262eadb5276edaf089bbc200881a4340ab9e76d6cb5cd",
+     "template_sha256": "e7d10674f69f33e5e41167b7610c8789b1cf8b80fb93fdbe9511d2d123af3fd3",
      "variant_id": "jpn"
     }
    ]
@@ -10158,8 +10158,8 @@
      "source_region": "fre",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 80
+       "ability_id": 80,
+       "mode": "only_first"
       },
       "ball_dppt": 4,
       "ball_hgss": 0,
@@ -10255,7 +10255,7 @@
       "species_id": 447
      },
      "template_game_family": "hgss",
-     "template_sha256": "aa70b63b2b29e5c76623090b5be852a8d312f5fc05441cfe1b9a82dba1184da4",
+     "template_sha256": "38d1ed1186e681d3cc0b3b8630c50764a816dffb725af4fa9b6115148fa0a6c2",
      "variant_id": "fre"
     }
    ]
@@ -10278,8 +10278,8 @@
      "source_region": "spa",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 80
+       "ability_id": 80,
+       "mode": "only_first"
       },
       "ball_dppt": 4,
       "ball_hgss": 0,
@@ -10375,7 +10375,7 @@
       "species_id": 447
      },
      "template_game_family": "hgss",
-     "template_sha256": "c2dbfecb3bfb8b3c1004bdbcc86ac07e8179dcf557fb401dabbf6672c2455838",
+     "template_sha256": "06e8da6beaa5517a4c965a143bb8890a67e96e14c915dca42f29d12fbe9ec6e9",
      "variant_id": "spa"
     }
    ]
@@ -10398,8 +10398,8 @@
      "source_region": "eng",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 80
+       "ability_id": 80,
+       "mode": "only_first"
       },
       "ball_dppt": 4,
       "ball_hgss": 0,
@@ -10495,7 +10495,7 @@
       "species_id": 447
      },
      "template_game_family": "hgss",
-     "template_sha256": "e68f1a0a3f36932fe7c156b4cf6aa2ecf2e821b96044b25ddb92c1c355857288",
+     "template_sha256": "d5c832a5f2491df6396762d8733ee0edec92d0d7062b296b1b568078ea44f28e",
      "variant_id": "eng"
     },
     {
@@ -10509,8 +10509,8 @@
      "source_region": "ger",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 80
+       "ability_id": 80,
+       "mode": "only_first"
       },
       "ball_dppt": 4,
       "ball_hgss": 0,
@@ -10606,7 +10606,7 @@
       "species_id": 447
      },
      "template_game_family": "hgss",
-     "template_sha256": "884fae027d3a123a80afc5c90babf6e980fb1be8baac38e5bf3611f7f2247ae0",
+     "template_sha256": "8bd11f22889b5d68cc648e435c53390b79fdff71fc44df4090817258836d8e88",
      "variant_id": "ger"
     }
    ]
@@ -10629,8 +10629,8 @@
      "source_region": "jpn",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 9
+       "ability_id": 9,
+       "mode": "only_first"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -10726,7 +10726,7 @@
       "species_id": 25
      },
      "template_game_family": "hgss",
-     "template_sha256": "db194a1a7a51a4034f0d06823a30de6adb7f06aef47578647b0813fcbc9f9007",
+     "template_sha256": "5e0853a6a8f4d65e097951caababcce240c10a10b9ab13923b1dc2206e146cf9",
      "variant_id": "jpn"
     }
    ]
@@ -10749,8 +10749,8 @@
      "source_region": "kor",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 93
+       "ability_id": 93,
+       "mode": "only_first"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -10846,7 +10846,7 @@
       "species_id": 490
      },
      "template_game_family": "hgss",
-     "template_sha256": "5bc609bd5d89463f5360b9c0ac978bbde75ef251e2b2bdcfaed3ddd9b7848938",
+     "template_sha256": "f2641b59a083bfa3222ab0bdc829fe24088aaf2446dfa33f5c0deb2757e4fc1d",
      "variant_id": "kor"
     }
    ]
@@ -10869,8 +10869,8 @@
      "source_region": "jpn",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 30
+       "ability_id": 30,
+       "mode": "pid_low_bit"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -10964,7 +10964,7 @@
       "species_id": 251
      },
      "template_game_family": "hgss",
-     "template_sha256": "7d149e231359940c84f98f00bd41bf489c7b45bef498927be5998db6e5986ab4",
+     "template_sha256": "aa9bf274e2d648a3cef43963d11d6a5861bb4f08b4eac487a48df573f6960be2",
      "variant_id": "jpn"
     }
    ]
@@ -10987,8 +10987,8 @@
      "source_region": "fre",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 121
+       "ability_id": 121,
+       "mode": "pid_low_bit"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -11082,7 +11082,7 @@
       "species_id": 493
      },
      "template_game_family": "hgss",
-     "template_sha256": "cf383f0408d44bb94c693df2d52958d2cf6753168ca8230a2650ae073fd52ee0",
+     "template_sha256": "e8b9767e9fa6fc0c083f99cd681d5d2ad786a0af170cf046259d3e5111003135",
      "variant_id": "fre"
     },
     {
@@ -11096,8 +11096,8 @@
      "source_region": "ger",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 121
+       "ability_id": 121,
+       "mode": "pid_low_bit"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -11191,7 +11191,7 @@
       "species_id": 493
      },
      "template_game_family": "hgss",
-     "template_sha256": "e6d29a80fe624c7573a6ab375f3e681ae60c7d68ab7cf22208708c6e113a7b3d",
+     "template_sha256": "8f8e5234b895c05785d9ca9efbd5094a64ce2d8c634dc79c1cae0d6f4610d125",
      "variant_id": "ger"
     },
     {
@@ -11205,8 +11205,8 @@
      "source_region": "ita",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 121
+       "ability_id": 121,
+       "mode": "pid_low_bit"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -11300,7 +11300,7 @@
       "species_id": 493
      },
      "template_game_family": "hgss",
-     "template_sha256": "3c59650dc44ea23e5a3b282e64d1c506135b1d8b5676af59573c308ee650a1d2",
+     "template_sha256": "f5df9ef9cacb97badf5804530051c17391ce72e59e080530a8ddc43818852bf6",
      "variant_id": "ita"
     },
     {
@@ -11314,8 +11314,8 @@
      "source_region": "spa",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 121
+       "ability_id": 121,
+       "mode": "pid_low_bit"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -11409,7 +11409,7 @@
       "species_id": 493
      },
      "template_game_family": "hgss",
-     "template_sha256": "f7a355a0f3e9c5531321cbcf9cb0e0d44e65faa87c2da4c7ae61878526c0c24b",
+     "template_sha256": "b558182b88411664a649d64e153c271ae39bd0be41f0f3adcebb158435c0b5dc",
      "variant_id": "spa"
     }
    ]
@@ -11432,8 +11432,8 @@
      "source_region": "eng",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 121
+       "ability_id": 121,
+       "mode": "pid_low_bit"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -11527,7 +11527,7 @@
       "species_id": 493
      },
      "template_game_family": "hgss",
-     "template_sha256": "43a577b17f781b8f80cdc31eed78090ea63ae33cdf03dd2b9e0c637cbca64f72",
+     "template_sha256": "2ea3ad3acc4fc004624cbbb0f847b06acc626946072ac8fda16965048d4e9053",
      "variant_id": "eng"
     }
    ]
@@ -11550,8 +11550,8 @@
      "source_region": "eng",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 121
+       "ability_id": 121,
+       "mode": "pid_low_bit"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -11645,7 +11645,7 @@
       "species_id": 493
      },
      "template_game_family": "hgss",
-     "template_sha256": "2fb4b5d18e4d182b25e50efafbfcb060f15ecd16094d43575fb7d3ef07733fcb",
+     "template_sha256": "2b71c56e72ef750be43e22ad41045c5d6ee8fecd21904396bf69c9b281b4212d",
      "variant_id": "eng"
     }
    ]
@@ -11668,8 +11668,8 @@
      "source_region": "eng",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 121
+       "ability_id": 121,
+       "mode": "pid_low_bit"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -11763,7 +11763,7 @@
       "species_id": 493
      },
      "template_game_family": "hgss",
-     "template_sha256": "dbeff46b9cda01a29452cf6c3cb590ee8a0b58e992d895efd510937d9e844bfe",
+     "template_sha256": "86a2924c8f8c65c7ae0ed005b916c7e89558aa4f0362d8dacf9e901fd67ca721",
      "variant_id": "eng"
     }
    ]
@@ -11786,8 +11786,8 @@
      "source_region": "eng",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 32
+       "ability_id": 32,
+       "mode": "pid_low_bit"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -11881,7 +11881,7 @@
       "species_id": 385
      },
      "template_game_family": "hgss",
-     "template_sha256": "364bd1abfab5312341586b3bae2c5fec7519d3986652f4f16bfe1ff0a1450e9e",
+     "template_sha256": "de653afe32b9eebff5e5272c4e4aeef426013ecf0dede517b73559e0fce8a3d4",
      "variant_id": "eng"
     },
     {
@@ -11895,8 +11895,8 @@
      "source_region": "fre",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 32
+       "ability_id": 32,
+       "mode": "pid_low_bit"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -11990,7 +11990,7 @@
       "species_id": 385
      },
      "template_game_family": "hgss",
-     "template_sha256": "84290aa711c0e2200a6a05bc84e547dd29b657bdea6155253cb32c7b3e689cd4",
+     "template_sha256": "7c7a9292b8e3727ea6b420a6db3c1dd00efd905c5b263a8ed739cb425cae0611",
      "variant_id": "fre"
     },
     {
@@ -12004,8 +12004,8 @@
      "source_region": "ger",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 32
+       "ability_id": 32,
+       "mode": "pid_low_bit"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -12099,7 +12099,7 @@
       "species_id": 385
      },
      "template_game_family": "hgss",
-     "template_sha256": "ad58f20fa9277d89612b0e72eda8503c4cfdf6b62e1581116b84212b927efef5",
+     "template_sha256": "a1a5ffb11c6ccc998f809245e775cce59c7b106f5dd43d7c63ef3835d0131833",
      "variant_id": "ger"
     },
     {
@@ -12113,8 +12113,8 @@
      "source_region": "ita",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 32
+       "ability_id": 32,
+       "mode": "pid_low_bit"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -12208,7 +12208,7 @@
       "species_id": 385
      },
      "template_game_family": "hgss",
-     "template_sha256": "758a8f2f6242b7da07345bca1355933240a72673b06713b588db4ecaa1e237d1",
+     "template_sha256": "bb8b8a029f830cf75044c292198e577e39edfdb4663255268f6359a77c0c2c96",
      "variant_id": "ita"
     },
     {
@@ -12222,8 +12222,8 @@
      "source_region": "spa",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 32
+       "ability_id": 32,
+       "mode": "pid_low_bit"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -12317,7 +12317,7 @@
       "species_id": 385
      },
      "template_game_family": "hgss",
-     "template_sha256": "50ca649eee0920fb7b33d10245fe22ad2dcf53fedb5edd71d1548c621987e33a",
+     "template_sha256": "6be3448605c16f5dbe741aeb6108ecbb79335c53953867df38506cd50d1a4f42",
      "variant_id": "spa"
     }
    ]
@@ -12340,8 +12340,8 @@
      "source_region": "eng",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 32
+       "ability_id": 32,
+       "mode": "pid_low_bit"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -12435,7 +12435,7 @@
       "species_id": 385
      },
      "template_game_family": "hgss",
-     "template_sha256": "ecfc8e5267d01f0bcbcf31e4c54aab0f42ebdcdc8e2ebc0b36e82932b69e8fa6",
+     "template_sha256": "228580527aacc7d624ca161d23f7bead7b2780acfe659608d1612ddd86f22b21",
      "variant_id": "eng"
     }
    ]
@@ -12458,8 +12458,8 @@
      "source_region": "jpn",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 93
+       "ability_id": 93,
+       "mode": "only_first"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -12555,7 +12555,7 @@
       "species_id": 490
      },
      "template_game_family": "hgss",
-     "template_sha256": "ea9772040130aa4828f98e3698a5ea383e2898d0936c5c13fd78bcca685b3e85",
+     "template_sha256": "05a86b0ce519b248af8f08c00ace713aade43c74ee72ddfcf6993ec43a33e97d",
      "variant_id": "jpn"
     }
    ]
@@ -12578,8 +12578,8 @@
      "source_region": "ger",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 9
+       "ability_id": 9,
+       "mode": "only_first"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -12673,7 +12673,7 @@
       "species_id": 25
      },
      "template_game_family": "hgss",
-     "template_sha256": "f88f51e11fdf460c03dabc4a435478828127593e3eec19ee908ab6e5207b3560",
+     "template_sha256": "79f83dc72db8f06a9f4cb06f61891ad575548badc58637d30fdfe238dfe15c12",
      "variant_id": "ger"
     }
    ]
@@ -12696,8 +12696,8 @@
      "source_region": "eng",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 46
+       "ability_id": 46,
+       "mode": "pid_low_bit"
       },
       "ball_dppt": 4,
       "ball_hgss": 0,
@@ -12791,7 +12791,7 @@
       "species_id": 386
      },
      "template_game_family": "hgss",
-     "template_sha256": "419577a4ffa66b1d57e83c32506643def54e95a12d38069aeedbca060cc43f7a",
+     "template_sha256": "b3c961471726f8627d8ab90a4af92ea61034a4200ae0e3729e7db57fdbed2c26",
      "variant_id": "eng"
     },
     {
@@ -12805,8 +12805,8 @@
      "source_region": "jpn",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 46
+       "ability_id": 46,
+       "mode": "pid_low_bit"
       },
       "ball_dppt": 4,
       "ball_hgss": 0,
@@ -12900,7 +12900,7 @@
       "species_id": 386
      },
      "template_game_family": "hgss",
-     "template_sha256": "867ffe16ae523f5eb244a8564d39144bafaf313daee9e2720ccd4931a2bb1b3e",
+     "template_sha256": "ffb3d94dcc7cdf7ea1308f22d69c24a27677707462c83d207219d73f9befdac0",
      "variant_id": "jpn"
     },
     {
@@ -12914,8 +12914,8 @@
      "source_region": "fre",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 46
+       "ability_id": 46,
+       "mode": "pid_low_bit"
       },
       "ball_dppt": 4,
       "ball_hgss": 0,
@@ -13009,7 +13009,7 @@
       "species_id": 386
      },
      "template_game_family": "hgss",
-     "template_sha256": "fbb4f694ec2894e77b534630df09ceaf4201c05fe876f662d74b89ed6197fb49",
+     "template_sha256": "80f19d3574a150bf33c2c169eaa912a1a5b6a26d2c7ee08efa3328691512c3f9",
      "variant_id": "fre"
     },
     {
@@ -13023,8 +13023,8 @@
      "source_region": "ger",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 46
+       "ability_id": 46,
+       "mode": "pid_low_bit"
       },
       "ball_dppt": 4,
       "ball_hgss": 0,
@@ -13118,7 +13118,7 @@
       "species_id": 386
      },
      "template_game_family": "hgss",
-     "template_sha256": "94cd381677512e7603f25c89611bf160e68a3318a0873f014b051e4b5056e656",
+     "template_sha256": "cf59f71b6dec4a656c7604956e22d5a381dc26a539e0b8ea92698e9d8d4e1108",
      "variant_id": "ger"
     },
     {
@@ -13132,8 +13132,8 @@
      "source_region": "ita",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 46
+       "ability_id": 46,
+       "mode": "pid_low_bit"
       },
       "ball_dppt": 4,
       "ball_hgss": 0,
@@ -13227,7 +13227,7 @@
       "species_id": 386
      },
      "template_game_family": "hgss",
-     "template_sha256": "fcd9fd2a6756788e2a65d881ffc11cba083491c6a79592d18eb27df043d2fcae",
+     "template_sha256": "7cf194c07ebdae74ca2a65d3436a3b1e750f319a5ee3d355cf81cc49bf4ce410",
      "variant_id": "ita"
     },
     {
@@ -13241,8 +13241,8 @@
      "source_region": "spa",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 46
+       "ability_id": 46,
+       "mode": "pid_low_bit"
       },
       "ball_dppt": 4,
       "ball_hgss": 0,
@@ -13336,7 +13336,7 @@
       "species_id": 386
      },
      "template_game_family": "hgss",
-     "template_sha256": "3dd17521580dc7f4b81232509a79fc2a8f585ec21299b5de9579d279ab97e899",
+     "template_sha256": "2bd45aefadf41182670800afab916753f42ccc45cd003e3cfd452d18a970f384",
      "variant_id": "spa"
     }
    ]
@@ -13359,8 +13359,8 @@
      "source_region": "eng",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 46
+       "ability_id": 46,
+       "mode": "pid_low_bit"
       },
       "ball_dppt": 4,
       "ball_hgss": 0,
@@ -13454,7 +13454,7 @@
       "species_id": 386
      },
      "template_game_family": "hgss",
-     "template_sha256": "819c20721873402e0b9714537270c0c686ea9077970fbd2992b7fbb0475ef20d",
+     "template_sha256": "78f98dede702c488403ab2eec22264010f88b8ba70581ac10e2ad96e9ebdd8f0",
      "variant_id": "eng"
     },
     {
@@ -13468,8 +13468,8 @@
      "source_region": "jpn",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 46
+       "ability_id": 46,
+       "mode": "pid_low_bit"
       },
       "ball_dppt": 4,
       "ball_hgss": 0,
@@ -13563,7 +13563,7 @@
       "species_id": 386
      },
      "template_game_family": "hgss",
-     "template_sha256": "fd69344902b7d9919ce0725034b3bb8ce7ed415b399f2e876cf0c8427870c97e",
+     "template_sha256": "3ea109b2e486ea88412bea0213cd0154ed610d7d613b3e3a302830f44433fb47",
      "variant_id": "jpn"
     },
     {
@@ -13577,8 +13577,8 @@
      "source_region": "fre",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 46
+       "ability_id": 46,
+       "mode": "pid_low_bit"
       },
       "ball_dppt": 4,
       "ball_hgss": 0,
@@ -13672,7 +13672,7 @@
       "species_id": 386
      },
      "template_game_family": "hgss",
-     "template_sha256": "daa421b827a9dcef1f4aae59bff3ad6bfb57a2c0c6cc93a2a41ef4b2bf6f54e3",
+     "template_sha256": "0425c5aa30fdd8218b9dc84473d7426b9195153568dee93173ce02615827dc06",
      "variant_id": "fre"
     },
     {
@@ -13686,8 +13686,8 @@
      "source_region": "ger",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 46
+       "ability_id": 46,
+       "mode": "pid_low_bit"
       },
       "ball_dppt": 4,
       "ball_hgss": 0,
@@ -13781,7 +13781,7 @@
       "species_id": 386
      },
      "template_game_family": "hgss",
-     "template_sha256": "3162c5ec2c23e92779f6b34737b74a5428ff750d4639fb8ed677d3000545a2d0",
+     "template_sha256": "b05d17513cf55b6102fc5cbafee0848057b11aa3ae3ae23e495f3bf6e7ba0e85",
      "variant_id": "ger"
     },
     {
@@ -13795,8 +13795,8 @@
      "source_region": "ita",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 46
+       "ability_id": 46,
+       "mode": "pid_low_bit"
       },
       "ball_dppt": 4,
       "ball_hgss": 0,
@@ -13890,7 +13890,7 @@
       "species_id": 386
      },
      "template_game_family": "hgss",
-     "template_sha256": "f6101a6946e93464939570c54a5b6b03d50e556bcb37cf78f68c3b91208937d9",
+     "template_sha256": "ccc557551c2d2cd40bd58a7792c3f053046821211e9b352e6c45a2c1d04e9704",
      "variant_id": "ita"
     },
     {
@@ -13904,8 +13904,8 @@
      "source_region": "spa",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 46
+       "ability_id": 46,
+       "mode": "pid_low_bit"
       },
       "ball_dppt": 4,
       "ball_hgss": 0,
@@ -13999,7 +13999,7 @@
       "species_id": 386
      },
      "template_game_family": "hgss",
-     "template_sha256": "136b7cb0547e258ae0c55620ce442abfcd7205be7aa41aedbc2d8771f3c75e33",
+     "template_sha256": "27bf61759c7c80c3f41e16dff7a0ace3386ac75b50c3b3a0ae2c3cdc22ad12e8",
      "variant_id": "spa"
     }
    ]
@@ -14022,8 +14022,8 @@
      "source_region": "eng",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 46
+       "ability_id": 46,
+       "mode": "pid_low_bit"
       },
       "ball_dppt": 4,
       "ball_hgss": 0,
@@ -14117,7 +14117,7 @@
       "species_id": 386
      },
      "template_game_family": "hgss",
-     "template_sha256": "d63976f43d8de9d9c088cb7d3e68a2585a41512adf2faa75f8085e7336616d70",
+     "template_sha256": "d41b5fa94abc8c4219ab6ef54db56551954d684db3b812714d22e8b540834ea5",
      "variant_id": "eng"
     },
     {
@@ -14131,8 +14131,8 @@
      "source_region": "jpn",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 46
+       "ability_id": 46,
+       "mode": "pid_low_bit"
       },
       "ball_dppt": 4,
       "ball_hgss": 0,
@@ -14226,7 +14226,7 @@
       "species_id": 386
      },
      "template_game_family": "hgss",
-     "template_sha256": "51df6dc0673db9d79d07a1111be9392db084996895c230a2b86ceefccde49c2d",
+     "template_sha256": "e56ee2ec6fc3d9fcbba234ea1ea48ee89cc09cc03a388dbaf3a3d9878ae90692",
      "variant_id": "jpn"
     },
     {
@@ -14240,8 +14240,8 @@
      "source_region": "fre",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 46
+       "ability_id": 46,
+       "mode": "pid_low_bit"
       },
       "ball_dppt": 4,
       "ball_hgss": 0,
@@ -14335,7 +14335,7 @@
       "species_id": 386
      },
      "template_game_family": "hgss",
-     "template_sha256": "f1ce74840df3bb4df237f831cab08d20002f0d494f2fc537ec9eac1d6f818b86",
+     "template_sha256": "846ec1be0e4ed940f9e41071405ae6a227534cd0f91d52d7513041f1db4eaa7c",
      "variant_id": "fre"
     },
     {
@@ -14349,8 +14349,8 @@
      "source_region": "ger",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 46
+       "ability_id": 46,
+       "mode": "pid_low_bit"
       },
       "ball_dppt": 4,
       "ball_hgss": 0,
@@ -14444,7 +14444,7 @@
       "species_id": 386
      },
      "template_game_family": "hgss",
-     "template_sha256": "9d7c705b2cc89bfc0b1aff10eef003e25d6baeede23d3692c2be3a17d07ac891",
+     "template_sha256": "898ce0213ce75c379ac036cb84685f2e9273fd8683bf99962ee9c3b6ef377a15",
      "variant_id": "ger"
     },
     {
@@ -14458,8 +14458,8 @@
      "source_region": "ita",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 46
+       "ability_id": 46,
+       "mode": "pid_low_bit"
       },
       "ball_dppt": 4,
       "ball_hgss": 0,
@@ -14553,7 +14553,7 @@
       "species_id": 386
      },
      "template_game_family": "hgss",
-     "template_sha256": "6e5fb261cf28fc0652e234d33deb5bca9f490832477581dc7e7079320a16a7a2",
+     "template_sha256": "30ea0e6426297174e67707eed58e810cbc194b928b72b5efd30d908da79887e9",
      "variant_id": "ita"
     },
     {
@@ -14567,8 +14567,8 @@
      "source_region": "spa",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 46
+       "ability_id": 46,
+       "mode": "pid_low_bit"
       },
       "ball_dppt": 4,
       "ball_hgss": 0,
@@ -14662,7 +14662,7 @@
       "species_id": 386
      },
      "template_game_family": "hgss",
-     "template_sha256": "b351cc38f0593e5cc1684610071aa4f2a0d4e1debc60ee812f17d553b6ada85a",
+     "template_sha256": "a622cf2b7cfbf4d807cf1da4c6d3582e06e93bbea6172f689f8f71bae598ef71",
      "variant_id": "spa"
     }
    ]
@@ -14685,8 +14685,8 @@
      "source_region": "eng",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 46
+       "ability_id": 46,
+       "mode": "pid_low_bit"
       },
       "ball_dppt": 4,
       "ball_hgss": 0,
@@ -14780,7 +14780,7 @@
       "species_id": 386
      },
      "template_game_family": "hgss",
-     "template_sha256": "050ac1667bd416f11baf38e8f1dc4b472239e9025f2e0ff0d10a7308ffb1d69f",
+     "template_sha256": "6512c4dd1f35fa1df1d058733dacf30ca0ab82b744c1f1d0f7fe084122a27a69",
      "variant_id": "eng"
     },
     {
@@ -14794,8 +14794,8 @@
      "source_region": "jpn",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 46
+       "ability_id": 46,
+       "mode": "pid_low_bit"
       },
       "ball_dppt": 4,
       "ball_hgss": 0,
@@ -14889,7 +14889,7 @@
       "species_id": 386
      },
      "template_game_family": "hgss",
-     "template_sha256": "0b1399a73db55743f3db5f6cf25e7952346f3282f09bab083d6b2d7963f1dada",
+     "template_sha256": "4c7479a3915a862e7d1dedc5d4ed8416912a3548769566665bc6a00ee0dbaf8c",
      "variant_id": "jpn"
     },
     {
@@ -14903,8 +14903,8 @@
      "source_region": "fre",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 46
+       "ability_id": 46,
+       "mode": "pid_low_bit"
       },
       "ball_dppt": 4,
       "ball_hgss": 0,
@@ -14998,7 +14998,7 @@
       "species_id": 386
      },
      "template_game_family": "hgss",
-     "template_sha256": "68d20acb73a2866ce3d5a1960aedc599148ab8d4474a672bc0267b5f74a8f7c5",
+     "template_sha256": "dfae6edffe3f52282aac61841c4c95872c8e93bc93c8b3c322cf03c508476633",
      "variant_id": "fre"
     },
     {
@@ -15012,8 +15012,8 @@
      "source_region": "ger",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 46
+       "ability_id": 46,
+       "mode": "pid_low_bit"
       },
       "ball_dppt": 4,
       "ball_hgss": 0,
@@ -15107,7 +15107,7 @@
       "species_id": 386
      },
      "template_game_family": "hgss",
-     "template_sha256": "3ff60d1f798a98a3a5ffad4210e70805733b61e965348afa465ecc09175dae7e",
+     "template_sha256": "1dc5ed497c7dc8cf2f36737604e90d2ad37374d83a3c8239d75abcc1e062d82d",
      "variant_id": "ger"
     },
     {
@@ -15121,8 +15121,8 @@
      "source_region": "ita",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 46
+       "ability_id": 46,
+       "mode": "pid_low_bit"
       },
       "ball_dppt": 4,
       "ball_hgss": 0,
@@ -15216,7 +15216,7 @@
       "species_id": 386
      },
      "template_game_family": "hgss",
-     "template_sha256": "9c76a841c19a661e7957aa62999fa557e703071a72e312f17e4b62d230f4c855",
+     "template_sha256": "095a0f12716a3df9e361b4895d69c81dd642442dfa1b2325321ab08e0c835316",
      "variant_id": "ita"
     },
     {
@@ -15230,8 +15230,8 @@
      "source_region": "spa",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 46
+       "ability_id": 46,
+       "mode": "pid_low_bit"
       },
       "ball_dppt": 4,
       "ball_hgss": 0,
@@ -15325,7 +15325,7 @@
       "species_id": 386
      },
      "template_game_family": "hgss",
-     "template_sha256": "36a3baabb7f35ed2f7b3d6315c80e8466364f495f3e1843286f548bb71a750c5",
+     "template_sha256": "66cf1605e062b750548805d5bec53b54937b1887c48272e797af3ad347826a9e",
      "variant_id": "spa"
     }
    ]
@@ -15348,8 +15348,8 @@
      "source_region": "eng",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 18
+       "ability_id": 18,
+       "mode": "only_first"
       },
       "ball_dppt": 4,
       "ball_hgss": 0,
@@ -15445,7 +15445,7 @@
       "species_id": 485
      },
      "template_game_family": "hgss",
-     "template_sha256": "eb9f77d61d971f9c339355bd0a97bccf2acad38217b9179ef1aa69da1ba46ae1",
+     "template_sha256": "8b8bba1e184a0bb29b3fe7aa38cfb51abac3ce3aa88a5fae2cd6fb5f3cf3563d",
      "variant_id": "eng"
     }
    ]
@@ -15468,8 +15468,8 @@
      "source_region": "ita",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 18
+       "ability_id": 18,
+       "mode": "only_first"
       },
       "ball_dppt": 4,
       "ball_hgss": 0,
@@ -15565,7 +15565,7 @@
       "species_id": 485
      },
      "template_game_family": "hgss",
-     "template_sha256": "221fb30f1207bbe99567cd3d5b752791ff991a15da98d36e0280d842174e6e79",
+     "template_sha256": "a09696efc391c9a36fa78097c20990a91a92e663e9bcf3295e4e2c4d327cc04b",
      "variant_id": "ita"
     }
    ]
@@ -15588,8 +15588,8 @@
      "source_region": "jpn",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 18
+       "ability_id": 18,
+       "mode": "only_first"
       },
       "ball_dppt": 4,
       "ball_hgss": 0,
@@ -15685,7 +15685,7 @@
       "species_id": 485
      },
      "template_game_family": "hgss",
-     "template_sha256": "f8520f80caed1db41a7334fc0c87b0936f6ec5d064553822218c8b3d2efb348a",
+     "template_sha256": "29e4e34ef755d49b49a61dd735f7ea0ca311dcd6a0e4de58de7b9df06662b6ce",
      "variant_id": "jpn"
     }
    ]
@@ -15708,8 +15708,8 @@
      "source_region": "fre",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 18
+       "ability_id": 18,
+       "mode": "only_first"
       },
       "ball_dppt": 4,
       "ball_hgss": 0,
@@ -15805,7 +15805,7 @@
       "species_id": 485
      },
      "template_game_family": "hgss",
-     "template_sha256": "ecb39df934606ad8ce28b5a347930270251b6721d20c6373887c8931e2fa5cc4",
+     "template_sha256": "627f82f9a4bfb57fb1e5b09d858720d83166ce1834523ecb3986669478ae3563",
      "variant_id": "fre"
     }
    ]
@@ -15828,8 +15828,8 @@
      "source_region": "ger",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 18
+       "ability_id": 18,
+       "mode": "only_first"
       },
       "ball_dppt": 4,
       "ball_hgss": 0,
@@ -15925,7 +15925,7 @@
       "species_id": 485
      },
      "template_game_family": "hgss",
-     "template_sha256": "e79caa848aae167779bcc11511a4fc87fd901de5c1e6dd37cc816fce5bce020b",
+     "template_sha256": "12c2e9b36ee360b259b89eb14c95270b3ec46fe59c770c5a594857efbcc538e7",
      "variant_id": "ger"
     }
    ]
@@ -15948,8 +15948,8 @@
      "source_region": "spa",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 18
+       "ability_id": 18,
+       "mode": "only_first"
       },
       "ball_dppt": 4,
       "ball_hgss": 0,
@@ -16045,7 +16045,7 @@
       "species_id": 485
      },
      "template_game_family": "hgss",
-     "template_sha256": "ea6f7db3d29cb304edd1d64e5e2815611abeae4162bcb2bfb3c68ff03c9ca59e",
+     "template_sha256": "e485f48571099cd616ab2daf5ed841b22e575e7ff38ba21eb5124cb415498de8",
      "variant_id": "spa"
     }
    ]
@@ -16068,8 +16068,8 @@
      "source_region": "eng",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 30
+       "ability_id": 30,
+       "mode": "pid_low_bit"
       },
       "ball_dppt": 4,
       "ball_hgss": 0,
@@ -16163,7 +16163,7 @@
       "species_id": 492
      },
      "template_game_family": "hgss",
-     "template_sha256": "928c2b719cd3b0154ec038af941aee5d3e90693f5a37cb201a9e05aa5e4cbbb4",
+     "template_sha256": "45558254c3fce96f2264bbb302295291a1bf62187d2c3c321caeb832dc1f2994",
      "variant_id": "eng"
     },
     {
@@ -16177,8 +16177,8 @@
      "source_region": "jpn",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 30
+       "ability_id": 30,
+       "mode": "pid_low_bit"
       },
       "ball_dppt": 4,
       "ball_hgss": 0,
@@ -16272,7 +16272,7 @@
       "species_id": 492
      },
      "template_game_family": "hgss",
-     "template_sha256": "442dfd8a3b2692c64eebf06903ca33f7c76dd6b86436a4fce29dc777e62c06a9",
+     "template_sha256": "d34a229543482ce0ad08e1f63d92b9c4d8c23eda16704fb179a2de71134ee70f",
      "variant_id": "jpn"
     },
     {
@@ -16286,8 +16286,8 @@
      "source_region": "fre",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 30
+       "ability_id": 30,
+       "mode": "pid_low_bit"
       },
       "ball_dppt": 4,
       "ball_hgss": 0,
@@ -16381,7 +16381,7 @@
       "species_id": 492
      },
      "template_game_family": "hgss",
-     "template_sha256": "deaf36698ce4a587ff23278a0489491533d617538faeabc0d7560c5550f87282",
+     "template_sha256": "6f32d4f9cb259f6fd8df8cc17ed2c0fddbcd2a4cbd07674dbc8b66ed22a8def1",
      "variant_id": "fre"
     },
     {
@@ -16395,8 +16395,8 @@
      "source_region": "ger",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 30
+       "ability_id": 30,
+       "mode": "pid_low_bit"
       },
       "ball_dppt": 4,
       "ball_hgss": 0,
@@ -16490,7 +16490,7 @@
       "species_id": 492
      },
      "template_game_family": "hgss",
-     "template_sha256": "294c76b801f70cc5b040485baba9f55701a91f2d8962aca83a2ecf7c6d908ca7",
+     "template_sha256": "d154e003be380eb84838f4f6055a6c65cf06aa091fd7f18ad9cc5cf3008f1e6e",
      "variant_id": "ger"
     },
     {
@@ -16504,8 +16504,8 @@
      "source_region": "ita",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 30
+       "ability_id": 30,
+       "mode": "pid_low_bit"
       },
       "ball_dppt": 4,
       "ball_hgss": 0,
@@ -16599,7 +16599,7 @@
       "species_id": 492
      },
      "template_game_family": "hgss",
-     "template_sha256": "dcee64e15bcc715d319f4a4b4cb9bc8fa1eb7766eb7f5d55d01721fa94caea5a",
+     "template_sha256": "87507ac79fea12fb94a4477fe172051a56798b136b86c7329c95e046513cea52",
      "variant_id": "ita"
     },
     {
@@ -16613,8 +16613,8 @@
      "source_region": "spa",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 30
+       "ability_id": 30,
+       "mode": "pid_low_bit"
       },
       "ball_dppt": 4,
       "ball_hgss": 0,
@@ -16708,7 +16708,7 @@
       "species_id": 492
      },
      "template_game_family": "hgss",
-     "template_sha256": "47857503e82fc1fa2dac7c4f94513f9dc153686ff1a7ac5883f30d672c3ae51d",
+     "template_sha256": "b4798b47e4a09c42da6725d159108fbf3929d8844005b57507bc795495461e22",
      "variant_id": "spa"
     }
    ]
@@ -16731,8 +16731,8 @@
      "source_region": "jpn",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 9
+       "ability_id": 9,
+       "mode": "only_second"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -16828,7 +16828,7 @@
       "species_id": 25
      },
      "template_game_family": "hgss",
-     "template_sha256": "2aeb17840c2a896c32541a472334b905a783a660de093f164c2098b83bb6d2b8",
+     "template_sha256": "5103816e492344b0d25403455010521b29962f8fef2faa908e4950c461cf84b3",
      "variant_id": "jpn"
     }
    ]
@@ -16851,8 +16851,8 @@
      "source_region": "jpn",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 53
+       "ability_id": 53,
+       "mode": "only_first"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -16948,7 +16948,7 @@
       "species_id": 52
      },
      "template_game_family": "hgss",
-     "template_sha256": "a2642f028b10e75e7f88905a2f2f9b99596bfa06ab02b362c3e140892b173a98",
+     "template_sha256": "f84ec2f0f3ddf36fde85febf5140aa32fa44bf588db6b32bb503708be04cd7ce",
      "variant_id": "jpn"
     }
    ]
@@ -16971,8 +16971,8 @@
      "source_region": "jpn",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 9
+       "ability_id": 9,
+       "mode": "only_second"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -17063,7 +17063,7 @@
       "species_id": 25
      },
      "template_game_family": "hgss",
-     "template_sha256": "a3c94cbd5241f6e0ddcd9e283b3ed73a7683260c5e2a97b200da7983f1c38137",
+     "template_sha256": "7b21aa50543cc683e32a182bf7c03814cae91d40e9f8cfec1bd8d6faf137d16b",
      "variant_id": "jpn"
     }
    ]
@@ -17086,8 +17086,8 @@
      "source_region": "kor",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 9
+       "ability_id": 9,
+       "mode": "only_first"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -17183,7 +17183,7 @@
       "species_id": 25
      },
      "template_game_family": "hgss",
-     "template_sha256": "c427def8f37afe8306ac1bcfe98ec615ab8c766c35a680c966c8b8fffb0281f1",
+     "template_sha256": "f161d73dcd9ab81eefe8af312cb1f081668fa022254617b58006974756376014",
      "variant_id": "kor"
     }
    ]
@@ -17206,8 +17206,8 @@
      "source_region": "jpn",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 9
+       "ability_id": 9,
+       "mode": "only_second"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -17303,7 +17303,7 @@
       "species_id": 172
      },
      "template_game_family": "hgss",
-     "template_sha256": "24e844237e69f73ab1bacec1c71f5b8745158a6092114d8e08bc89c81307b186",
+     "template_sha256": "cf69013950e93259cac7133b102f13ad775623b35369fe8cad943b4afd483282",
      "variant_id": "jpn"
     }
    ]
@@ -17326,8 +17326,8 @@
      "source_region": "ger",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 9
+       "ability_id": 9,
+       "mode": "only_first"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -17423,7 +17423,7 @@
       "species_id": 172
      },
      "template_game_family": "hgss",
-     "template_sha256": "825108c842c45f927924d5e245e17af52e1affa99dadc0f6a738a103e4b05cd0",
+     "template_sha256": "6de7909752d6f58b48da52e238db8dfbbd7b0a3b886c8963c38341eea3a2607c",
      "variant_id": "ger"
     }
    ]
@@ -17446,8 +17446,8 @@
      "source_region": "fre",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 9
+       "ability_id": 9,
+       "mode": "only_first"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -17543,7 +17543,7 @@
       "species_id": 172
      },
      "template_game_family": "hgss",
-     "template_sha256": "357e849c53416324bb053c88878db3c9925a5c7e632e39b8c973412c1ed71a10",
+     "template_sha256": "324d7230760f4bec52bef7d0daaad2df6d55c3aa4cbef2a51dc8efe3b9f5fa04",
      "variant_id": "fre"
     }
    ]
@@ -17566,8 +17566,8 @@
      "source_region": "spa",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 9
+       "ability_id": 9,
+       "mode": "only_first"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -17663,7 +17663,7 @@
       "species_id": 172
      },
      "template_game_family": "hgss",
-     "template_sha256": "ad75302d8f69c4fe4941ad1e72c3aef1b24a423ba0d33ad83a383940c0bd3807",
+     "template_sha256": "699e4142243e12bea17606c1ae5ba5d9cb22dad3481df9aed82eb91999a6390d",
      "variant_id": "spa"
     }
    ]
@@ -17686,8 +17686,8 @@
      "source_region": "ita",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 9
+       "ability_id": 9,
+       "mode": "only_first"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -17783,7 +17783,7 @@
       "species_id": 172
      },
      "template_game_family": "hgss",
-     "template_sha256": "98f106409138c65d8c4da7da72957da53b292f5a13a370c7c258d10302dc2ebc",
+     "template_sha256": "2a131ccb5f4abbc385c7b992ae42e8681dec345bfae4eed1a9bdfb05021fd740",
      "variant_id": "ita"
     }
    ]
@@ -17806,8 +17806,8 @@
      "source_region": "eng",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 9
+       "ability_id": 9,
+       "mode": "only_first"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -17903,7 +17903,7 @@
       "species_id": 172
      },
      "template_game_family": "hgss",
-     "template_sha256": "3b46d87344abb3c3f77f4c84448c063334cd20665fc95b12d0e550275565b93b",
+     "template_sha256": "0ee467597ed86a9b6e6c4ea4a75c1c9d01b7847287deef82965f249df740ae6d",
      "variant_id": "eng"
     }
    ]
@@ -17926,8 +17926,8 @@
      "source_region": "eng",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 9
+       "ability_id": 9,
+       "mode": "only_first"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -18023,7 +18023,7 @@
       "species_id": 172
      },
      "template_game_family": "hgss",
-     "template_sha256": "16eb2438f4ff7b0301d479001cdc739586ac0579132da7fe96037661b5c627f6",
+     "template_sha256": "bf2e8cd8924745fd19bc651aefd27c8cf897a0864f9b83bf063e2c596366652e",
      "variant_id": "eng"
     }
    ]
@@ -18046,8 +18046,8 @@
      "source_region": "eng",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 78
+       "ability_id": 78,
+       "mode": "only_first"
       },
       "ball_dppt": 4,
       "ball_hgss": 0,
@@ -18141,7 +18141,7 @@
       "species_id": 466
      },
      "template_game_family": "hgss",
-     "template_sha256": "4978d0feb29835cd1d112c92e64b7ed0444cc56e7043f7443e229d85b09f99a4",
+     "template_sha256": "7a9210a0339ba2ace027aef4564fb520b5089be2c7fb73f99c3c0970e7f6a667",
      "variant_id": "eng"
     },
     {
@@ -18155,8 +18155,8 @@
      "source_region": "fre",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 78
+       "ability_id": 78,
+       "mode": "only_first"
       },
       "ball_dppt": 4,
       "ball_hgss": 0,
@@ -18250,7 +18250,7 @@
       "species_id": 466
      },
      "template_game_family": "hgss",
-     "template_sha256": "1fd6859d3e58b82614b60089ac9564b4d8fe14d70ea73ea643a467c967e52c4c",
+     "template_sha256": "db0bc31f1b51e6347ed128b6f310d1f018b965bf898cac32a593b0f6d100fddf",
      "variant_id": "fre"
     },
     {
@@ -18264,8 +18264,8 @@
      "source_region": "ger",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 78
+       "ability_id": 78,
+       "mode": "only_first"
       },
       "ball_dppt": 4,
       "ball_hgss": 0,
@@ -18359,7 +18359,7 @@
       "species_id": 466
      },
      "template_game_family": "hgss",
-     "template_sha256": "697200d8c5b4c0b1d809e4179af8dc9c09728281e30888a4ed63015f55a8d368",
+     "template_sha256": "18309902c37ac7d39defa7b34dd76ff11b453f730c0a2c9da0c89ee024a2cb0f",
      "variant_id": "ger"
     },
     {
@@ -18373,8 +18373,8 @@
      "source_region": "ita",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 78
+       "ability_id": 78,
+       "mode": "only_first"
       },
       "ball_dppt": 4,
       "ball_hgss": 0,
@@ -18468,7 +18468,7 @@
       "species_id": 466
      },
      "template_game_family": "hgss",
-     "template_sha256": "23aff9044c47c7e0c1c432496aee5a224ae2f5fad4f492c1b1e14953242df37a",
+     "template_sha256": "6cdd92bb834b8a18b5b634fb2979b1e0d8d27661ececef437d7fa83751a7093f",
      "variant_id": "ita"
     },
     {
@@ -18482,8 +18482,8 @@
      "source_region": "spa",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 78
+       "ability_id": 78,
+       "mode": "only_first"
       },
       "ball_dppt": 4,
       "ball_hgss": 0,
@@ -18577,7 +18577,7 @@
       "species_id": 466
      },
      "template_game_family": "hgss",
-     "template_sha256": "82fb607a6164ff23f52809fe3be9405be805f96b436eb0fa2955747f4a44a4ad",
+     "template_sha256": "d823c75d310641c17638405a92604c0923d8b4d56b1ee49a513411be0f53357c",
      "variant_id": "spa"
     }
    ]
@@ -18600,8 +18600,8 @@
      "source_region": "eng",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 49
+       "ability_id": 49,
+       "mode": "only_first"
       },
       "ball_dppt": 4,
       "ball_hgss": 0,
@@ -18695,7 +18695,7 @@
       "species_id": 467
      },
      "template_game_family": "hgss",
-     "template_sha256": "d3da8bc8528aa8c0f75620e75d85fd574ed0509c5fd0560fb03ec7c5655d57d7",
+     "template_sha256": "50a56586d95383cb45e03b609b40cec1a609d73dfe915008f729c139dd281c3a",
      "variant_id": "eng"
     },
     {
@@ -18709,8 +18709,8 @@
      "source_region": "fre",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 49
+       "ability_id": 49,
+       "mode": "only_first"
       },
       "ball_dppt": 4,
       "ball_hgss": 0,
@@ -18804,7 +18804,7 @@
       "species_id": 467
      },
      "template_game_family": "hgss",
-     "template_sha256": "26e57d0d7a0a8b41135a5098f3bc2c5374f053579f933e987e5c60f1b1701cea",
+     "template_sha256": "9470854e1941529aa7fad46698bd0a71de7d0f71b1cfa266de6fe7a103f3c31a",
      "variant_id": "fre"
     },
     {
@@ -18818,8 +18818,8 @@
      "source_region": "ger",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 49
+       "ability_id": 49,
+       "mode": "only_first"
       },
       "ball_dppt": 4,
       "ball_hgss": 0,
@@ -18913,7 +18913,7 @@
       "species_id": 467
      },
      "template_game_family": "hgss",
-     "template_sha256": "a0089eaa0e03c1ea618ff894a59c0f2848147afc09d8d7981aa7f6db7699f3c3",
+     "template_sha256": "34f8f5619818afd4d58ab39ad3666308c5ed3e4a691ab0f464bca99f099f33b8",
      "variant_id": "ger"
     },
     {
@@ -18927,8 +18927,8 @@
      "source_region": "ita",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 49
+       "ability_id": 49,
+       "mode": "only_first"
       },
       "ball_dppt": 4,
       "ball_hgss": 0,
@@ -19022,7 +19022,7 @@
       "species_id": 467
      },
      "template_game_family": "hgss",
-     "template_sha256": "0d7ac7caa913c299d3f2a6a1ad90a6d40e9a9043b7034fb52d40ddad61676522",
+     "template_sha256": "3b66167b27c404c8835de924362de422ceef91ec342bd571919f1ace1a5fd79a",
      "variant_id": "ita"
     },
     {
@@ -19036,8 +19036,8 @@
      "source_region": "spa",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 49
+       "ability_id": 49,
+       "mode": "only_first"
       },
       "ball_dppt": 4,
       "ball_hgss": 0,
@@ -19131,7 +19131,7 @@
       "species_id": 467
      },
      "template_game_family": "hgss",
-     "template_sha256": "9ee3e8d526e9c436bea78b65274a67614956965961a0e5d9f5e4cba487fd74b0",
+     "template_sha256": "5daa2bd654be3160572356747e5c3f6d22b9c38bcc52aa8e39594c097cb81865",
      "variant_id": "spa"
     }
    ]
@@ -19154,8 +19154,8 @@
      "source_region": "eng",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 9
+       "ability_id": 9,
+       "mode": "only_second"
       },
       "ball_dppt": 4,
       "ball_hgss": 0,
@@ -19249,7 +19249,7 @@
       "species_id": 25
      },
      "template_game_family": "hgss",
-     "template_sha256": "618164bdc983c74b59bcfe3b5bb3bf44179bf90f83104fa7f2df86e81a49556c",
+     "template_sha256": "447cff23b2c89c7ab32f5690ab7861722696dc7386270029c2b4bdee901f2c00",
      "variant_id": "eng"
     },
     {
@@ -19263,8 +19263,8 @@
      "source_region": "jpn",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 9
+       "ability_id": 9,
+       "mode": "only_second"
       },
       "ball_dppt": 4,
       "ball_hgss": 0,
@@ -19358,7 +19358,7 @@
       "species_id": 25
      },
      "template_game_family": "hgss",
-     "template_sha256": "c7b5d1e09d860b20746cc99ffbfd92ff7442d92a5539b12b413b8cf94faaad22",
+     "template_sha256": "1d84b35b54831b934e0b71539f44723168cd173c8bdac1223b6d03e9ed0ec36f",
      "variant_id": "jpn"
     },
     {
@@ -19372,8 +19372,8 @@
      "source_region": "fre",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 9
+       "ability_id": 9,
+       "mode": "only_second"
       },
       "ball_dppt": 4,
       "ball_hgss": 0,
@@ -19467,7 +19467,7 @@
       "species_id": 25
      },
      "template_game_family": "hgss",
-     "template_sha256": "7037a7b699633959626a5f8a052bb34a4c4330fe8f4c565808d50bd90256d540",
+     "template_sha256": "0bb44a1df5523e3a0ee311c07cf16a15899edd952f80c206a346ba8fa8007681",
      "variant_id": "fre"
     },
     {
@@ -19481,8 +19481,8 @@
      "source_region": "ger",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 9
+       "ability_id": 9,
+       "mode": "only_second"
       },
       "ball_dppt": 4,
       "ball_hgss": 0,
@@ -19576,7 +19576,7 @@
       "species_id": 25
      },
      "template_game_family": "hgss",
-     "template_sha256": "803db8e21e32144bceb2216f64953bbb98470def16c2cd6a4ea5fd5e4469e289",
+     "template_sha256": "00a7b7c6ec213d6e9824daed34413b7eb0a105731dc945dce3c1a5fc25db262f",
      "variant_id": "ger"
     },
     {
@@ -19590,8 +19590,8 @@
      "source_region": "ita",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 9
+       "ability_id": 9,
+       "mode": "only_second"
       },
       "ball_dppt": 4,
       "ball_hgss": 0,
@@ -19685,7 +19685,7 @@
       "species_id": 25
      },
      "template_game_family": "hgss",
-     "template_sha256": "7de2530332374d6c5e012ab79c50e36c8d67ccf77e54992ce20ee1a2b72ea625",
+     "template_sha256": "ddb25d82f6a1281101756af0e3554324e09d980d85aade118bc31880e0991d63",
      "variant_id": "ita"
     },
     {
@@ -19699,8 +19699,8 @@
      "source_region": "spa",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 9
+       "ability_id": 9,
+       "mode": "only_second"
       },
       "ball_dppt": 4,
       "ball_hgss": 0,
@@ -19794,7 +19794,7 @@
       "species_id": 25
      },
      "template_game_family": "hgss",
-     "template_sha256": "233f80886dd8c912b707b9dcb2c643d1008c126d8c04d64c4750cfce84b46f50",
+     "template_sha256": "003cf1c70622db0752d57d46651cd6aba546ead181b4b392ef2d6ddbcc4a3d0d",
      "variant_id": "spa"
     }
    ]
@@ -19817,8 +19817,8 @@
      "source_region": "kor",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 46
+       "ability_id": 46,
+       "mode": "only_first"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -19914,8 +19914,101 @@
       "species_id": 243
      },
      "template_game_family": "hgss",
-     "template_sha256": "83e6dd4a56119ebed78670d9d39f58fd26608d4d05c615178c5b4fc0f41487fc",
+     "template_sha256": "348299953a08d0bf40a7ec9cc2b14f93e0debcc9289973233e0153f8985995c8",
      "variant_id": "kor"
+    }
+   ]
+  },
+  {
+   "campaign": "Pokemon Ranger Manaphy Egg",
+   "canonical_variant_id": "eng",
+   "gift_id": "ranger-manaphy-egg",
+   "gift_type_detail": "ManaphyEgg",
+   "kind": "egg",
+   "variants": [
+    {
+     "compatibility": 384,
+     "filename_game_mask": null,
+     "gift_type_detail": "ManaphyEgg",
+     "language": "eng",
+     "original_card_id": 0,
+     "provenance": "reconstructed companion-game distribution (Ranger, Shadows of Almia, Guardian Signs share one egg reward); recipient determines trainer, language, version, PID and IVs at generation following the pinned PGT ManaphyEgg conversion; no standalone archived card",
+     "source_card_id": 0,
+     "source_region": "eng",
+     "template": {
+      "ability_policy": {
+       "ability_id": 67,
+       "mode": "any_12"
+      },
+      "ball_dppt": 4,
+      "ball_hgss": 4,
+      "ball_id": 4,
+      "contest": {},
+      "egg_location_effective": 3001,
+      "egg_location_source": 1,
+      "evs": {},
+      "fateful_encounter": true,
+      "form": 0,
+      "friendship": 120,
+      "gender_policy": {
+       "mode": "fixed",
+       "value": 2
+      },
+      "held_item_id": 0,
+      "is_egg": true,
+      "iv_policy": {
+       "mode": "random"
+      },
+      "language_policy": {
+       "mode": "fixed",
+       "value": "recipient"
+      },
+      "level": 1,
+      "met_level": 0,
+      "met_location_effective": null,
+      "met_location_source": 0,
+      "moves": [
+       {
+        "move_id": 294,
+        "pp": 20,
+        "pp_ups": 0
+       },
+       {
+        "move_id": 145,
+        "pp": 30,
+        "pp_ups": 0
+       },
+       {
+        "move_id": 346,
+        "pp": 15,
+        "pp_ups": 0
+       }
+      ],
+      "nature_policy": {
+       "mode": "random"
+      },
+      "nickname_policy": {
+       "is_nicknamed": false,
+       "mode": "template",
+       "value": ""
+      },
+      "origin_version": "unspecified",
+      "origin_version_id": 0,
+      "original_trainer_policy": {
+       "mode": "recipient"
+      },
+      "pid_policy": {
+       "mode": "random"
+      },
+      "ribbons": [],
+      "shiny_policy": {
+       "mode": "random"
+      },
+      "species_id": 490
+     },
+     "template_game_family": "hgss",
+     "template_sha256": "912709a7425fecfff6bdfb8e6eda7a5767618fdcbcdb16a7716be1a0254bb5f5",
+     "variant_id": "eng"
     }
    ]
   },
@@ -19937,8 +20030,8 @@
      "source_region": "jpn",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 9
+       "ability_id": 9,
+       "mode": "only_first"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -20034,7 +20127,7 @@
       "species_id": 25
      },
      "template_game_family": "hgss",
-     "template_sha256": "4ff53f11635dca249207c405de41614a340044495e8e41153383cd01784a9a54",
+     "template_sha256": "824f1effe1aa45c6284278b564e31207baf5411d07ea75c1f47f5dcd27423926",
      "variant_id": "jpn"
     }
    ]
@@ -20057,8 +20150,8 @@
      "source_region": "kor",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 68
+       "ability_id": 68,
+       "mode": "only_first"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -20154,7 +20247,7 @@
       "species_id": 212
      },
      "template_game_family": "hgss",
-     "template_sha256": "07eb04c072a3841e9fd9b370a0782ba7575a2ffa5a68942f43161d1e277b21ce",
+     "template_sha256": "771981a1f5453ee4d16a9e61b77281b09e3fb2b517286bddeaec96ad0a0455d1",
      "variant_id": "kor"
     }
    ]
@@ -20177,8 +20270,8 @@
      "source_region": "kor",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 30
+       "ability_id": 30,
+       "mode": "pid_low_bit"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -20272,7 +20365,7 @@
       "species_id": 492
      },
      "template_game_family": "hgss",
-     "template_sha256": "d87f401e4bdf5378426a470cbf46d36af33ab6bab836c74a3e136ee56e5360a2",
+     "template_sha256": "8ada48fced45b26102a7c044f1fd59ac046b98499ea31afc418225bda236cdda",
      "variant_id": "kor"
     }
    ]
@@ -20295,8 +20388,8 @@
      "source_region": "kor",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 46
+       "ability_id": 46,
+       "mode": "only_first"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -20392,7 +20485,7 @@
       "species_id": 244
      },
      "template_game_family": "hgss",
-     "template_sha256": "d5973fb4b664e8d1a728a65e3099aaf6305ec4dea1a78e3dcef20a5ccf881483",
+     "template_sha256": "488d62eacefcfdeeba021bd48a618264e449e0d64bf9c58b6ae620d05874f893",
      "variant_id": "kor"
     }
    ]
@@ -20415,8 +20508,8 @@
      "source_region": "kor",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 63
+       "ability_id": 63,
+       "mode": "only_first"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -20512,7 +20605,7 @@
       "species_id": 350
      },
      "template_game_family": "hgss",
-     "template_sha256": "670a194c9a98cd61c7af92f3b6a5006c66ec7d48232a5170f2356b2ce220ed21",
+     "template_sha256": "bc302c1e64ba1755add7e5f74f61aee5b78d3f4aa78a1ccc0ccb178d75b21507",
      "variant_id": "kor"
     }
    ]
@@ -20535,8 +20628,8 @@
      "source_region": "kor",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 46
+       "ability_id": 46,
+       "mode": "only_first"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -20632,7 +20725,7 @@
       "species_id": 243
      },
      "template_game_family": "hgss",
-     "template_sha256": "51d6504932772009988125bec3ead9381015eaf74725479c060ff44a59a0f397",
+     "template_sha256": "2cb8dcd274527c1f1fa55cc0b9bcca4c8b96a11b23ec8a304a2802f8871d1afb",
      "variant_id": "kor"
     }
    ]
@@ -20655,8 +20748,8 @@
      "source_region": "kor",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 46
+       "ability_id": 46,
+       "mode": "only_first"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -20752,7 +20845,7 @@
       "species_id": 245
      },
      "template_game_family": "hgss",
-     "template_sha256": "cfd427291840ee8ce3c20dd29dc74d2859dfb19e597c0327d4882113815ba495",
+     "template_sha256": "b5478ee569fd83cd8b3aa43a75bc81e1b9c717b90a21198e09c11eeab0dc773e",
      "variant_id": "kor"
     }
    ]
@@ -20775,8 +20868,8 @@
      "source_region": "eng",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 91
+       "ability_id": 91,
+       "mode": "only_second"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -20872,7 +20965,7 @@
       "species_id": 133
      },
      "template_game_family": "hgss",
-     "template_sha256": "98d0d92e20cb0f74b949993fff2e13e7824161d904fec1f6c76b1e61ba7a2105",
+     "template_sha256": "737aa42505ee60f8784097b209a7012608678b85f55a0bde0ce0cf9aab441ad2",
      "variant_id": "eng"
     }
    ]
@@ -20895,8 +20988,8 @@
      "source_region": "spa",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 91
+       "ability_id": 91,
+       "mode": "only_second"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -20992,7 +21085,7 @@
       "species_id": 133
      },
      "template_game_family": "hgss",
-     "template_sha256": "9d3a5b7fdfacf1fd258b6ea0858b5feba7449a2ca83c8ef19074498e72d3a9f0",
+     "template_sha256": "d09787d53b8da481c33b2bd9438ef9be6c64ae74cf0c13c1c7806d3ad9b5c5a2",
      "variant_id": "spa"
     }
    ]
@@ -21015,8 +21108,8 @@
      "source_region": "ger",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 91
+       "ability_id": 91,
+       "mode": "only_second"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -21112,7 +21205,7 @@
       "species_id": 133
      },
      "template_game_family": "hgss",
-     "template_sha256": "70aaefaf47fdd2b5d5a16c8a2a3b08b3cce115d0ecfdb6f6ee7d204bce1e135d",
+     "template_sha256": "2907dcfdb579ec8054c0f280b852de592d3d451dbaedff76a66f0d8ca54548e7",
      "variant_id": "ger"
     }
    ]
@@ -21135,8 +21228,8 @@
      "source_region": "fre",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 91
+       "ability_id": 91,
+       "mode": "only_second"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -21232,7 +21325,7 @@
       "species_id": 133
      },
      "template_game_family": "hgss",
-     "template_sha256": "9dce0372eb4fb6d2aa95c5473f3d847840df90accfe394e9a5a7d252e4cc8450",
+     "template_sha256": "fc99aae4f769c119dde9f176a27058317cf1507ea8f872012fe90440bace2f69",
      "variant_id": "fre"
     }
    ]
@@ -21255,8 +21348,8 @@
      "source_region": "jpn",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 91
+       "ability_id": 91,
+       "mode": "only_second"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -21352,7 +21445,7 @@
       "species_id": 133
      },
      "template_game_family": "hgss",
-     "template_sha256": "15cdb9f76e88e11b13c77abca58a6b8ab747ec6a148b5180276c857ecb2fb383",
+     "template_sha256": "57cf36c1bb33de9094ecf3ddf3c0d6c5e63125d4c8cb48adce40f91eda1d8cf1",
      "variant_id": "jpn"
     }
    ]
@@ -21375,8 +21468,8 @@
      "source_region": "fre",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 30
+       "ability_id": 30,
+       "mode": "pid_low_bit"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -21470,7 +21563,7 @@
       "species_id": 251
      },
      "template_game_family": "hgss",
-     "template_sha256": "0ef806adc8303eeea9e5382df35c8720c900a6a184ec6db4c5e4a7fa6130bd44",
+     "template_sha256": "35737c85cb7367c738270a75ac188e92b1672a16b21218bf69ffbc2642e5fac3",
      "variant_id": "fre"
     },
     {
@@ -21484,8 +21577,8 @@
      "source_region": "ger",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 30
+       "ability_id": 30,
+       "mode": "pid_low_bit"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -21579,7 +21672,7 @@
       "species_id": 251
      },
      "template_game_family": "hgss",
-     "template_sha256": "324803ca96ad3fec2272a63fb5048c57613954332edd2cf4887dba6568c26c7b",
+     "template_sha256": "32c6f89830510f06853689298844671c4b897250ceac5de1fc0d5ff7b3b6fd55",
      "variant_id": "ger"
     },
     {
@@ -21593,8 +21686,8 @@
      "source_region": "ita",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 30
+       "ability_id": 30,
+       "mode": "pid_low_bit"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -21688,7 +21781,7 @@
       "species_id": 251
      },
      "template_game_family": "hgss",
-     "template_sha256": "a2fbb6a5823ff9f477d6aaa369cced6feac7c92cb5da356e6ba53e4054c8c4ff",
+     "template_sha256": "fef7d410c906f3fad35d8c11ead458afef83a05fd7bf27e985e6c6d3d6075ddc",
      "variant_id": "ita"
     },
     {
@@ -21702,8 +21795,8 @@
      "source_region": "spa",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 30
+       "ability_id": 30,
+       "mode": "pid_low_bit"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -21797,7 +21890,7 @@
       "species_id": 251
      },
      "template_game_family": "hgss",
-     "template_sha256": "9af8c6b9ad066b7b90487e38bbab339315c67c1f94ccb53123d56c6b328fab83",
+     "template_sha256": "29b74f5f9eaf857f7bdf966501bdd8f6764c251c7d4a6fb6c702e16c8d5885f1",
      "variant_id": "spa"
     }
    ]
@@ -21820,8 +21913,8 @@
      "source_region": "eng",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 30
+       "ability_id": 30,
+       "mode": "pid_low_bit"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -21915,7 +22008,7 @@
       "species_id": 251
      },
      "template_game_family": "hgss",
-     "template_sha256": "b2cfdd29b073edf1a8c1b4e03c5b7d108d051058e8e8298cca30d292053f52a0",
+     "template_sha256": "3fe268345dcdeef866d7dd3c64fcab479d07098296804d46766ac888b22f9333",
      "variant_id": "eng"
     }
    ]
@@ -21938,8 +22031,8 @@
      "source_region": "eng",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 30
+       "ability_id": 30,
+       "mode": "pid_low_bit"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -22033,7 +22126,7 @@
       "species_id": 251
      },
      "template_game_family": "hgss",
-     "template_sha256": "065195f1d78f52e0ff221777ff73ce4cd733bfbf02a774cec91f32401463fd58",
+     "template_sha256": "1e22e6f13f86c619fe4f0bd13a161e853c235b0f8fc56df1fab035b3ef191c51",
      "variant_id": "eng"
     }
    ]
@@ -22056,8 +22149,8 @@
      "source_region": "ger",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 46
+       "ability_id": 46,
+       "mode": "only_first"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -22153,7 +22246,7 @@
       "species_id": 244
      },
      "template_game_family": "hgss",
-     "template_sha256": "d8ac9585dca43318898a1ce09c6296871d6f52c2a503396ad9fa714eb899745a",
+     "template_sha256": "d0e6964dd0f8faa0923a4e37aa2b8e10307594933ce829e0a475fe9149e85250",
      "variant_id": "ger"
     }
    ]
@@ -22176,8 +22269,8 @@
      "source_region": "ita",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 46
+       "ability_id": 46,
+       "mode": "only_first"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -22273,7 +22366,7 @@
       "species_id": 244
      },
      "template_game_family": "hgss",
-     "template_sha256": "4c99f8a5c150bfdf4d8727b7965ecb0711b7eaa71df9a9750525658f5fbc5425",
+     "template_sha256": "4c62a8498b3f3772d9e01db90f43faf7baa43101d4d4c23c5d766749d7d49764",
      "variant_id": "ita"
     }
    ]
@@ -22296,8 +22389,8 @@
      "source_region": "fre",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 46
+       "ability_id": 46,
+       "mode": "only_first"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -22393,7 +22486,7 @@
       "species_id": 244
      },
      "template_game_family": "hgss",
-     "template_sha256": "0f8b5525ca613ea7d7c58608bf169808c4c95a240209e80d10f0138941843965",
+     "template_sha256": "3f0fdd1dfd2184742b6aabf68a170aa406cdc816bb0c218cbce00f1649ecd6dc",
      "variant_id": "fre"
     }
    ]
@@ -22416,8 +22509,8 @@
      "source_region": "spa",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 46
+       "ability_id": 46,
+       "mode": "only_first"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -22513,7 +22606,7 @@
       "species_id": 244
      },
      "template_game_family": "hgss",
-     "template_sha256": "d0746a7a545353e3800b56cd426d0677d98915f040a8c16da312619bc75ff1cd",
+     "template_sha256": "7847e75d293fd618fd913bed636e2f9e7300dab18daaec1f102f985074b12cba",
      "variant_id": "spa"
     }
    ]
@@ -22536,8 +22629,8 @@
      "source_region": "eng",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 46
+       "ability_id": 46,
+       "mode": "only_first"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -22633,7 +22726,7 @@
       "species_id": 244
      },
      "template_game_family": "hgss",
-     "template_sha256": "080f54b37c5a0b288af1cf77e966538a5c6e10680f31fdb79fbb77cb1eb4811e",
+     "template_sha256": "0c02cf69885c4bb8c11e86706e26c1c67d7ba4aaf862cb5a8c2cb81c193a1c66",
      "variant_id": "eng"
     }
    ]
@@ -22656,8 +22749,8 @@
      "source_region": "fre",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 46
+       "ability_id": 46,
+       "mode": "only_first"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -22753,7 +22846,7 @@
       "species_id": 243
      },
      "template_game_family": "hgss",
-     "template_sha256": "c73d117880a63629f7020b56d72af6f2299063d55b2c004ee96356e35d047804",
+     "template_sha256": "a2a290eb8e8b902947a9e8a427d64d093ab6e7aed0184f93b6a850e1d069832a",
      "variant_id": "fre"
     }
    ]
@@ -22776,8 +22869,8 @@
      "source_region": "ita",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 46
+       "ability_id": 46,
+       "mode": "only_first"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -22873,7 +22966,7 @@
       "species_id": 243
      },
      "template_game_family": "hgss",
-     "template_sha256": "cf8aff2288da4ff369deb701a19e3ff11205acf6bfe2b8960b740cfddc72a53c",
+     "template_sha256": "141bdcf33043d592b0c2e146a0a216beacc60ad9e64184550f1698d8f6cba393",
      "variant_id": "ita"
     }
    ]
@@ -22896,8 +22989,8 @@
      "source_region": "ger",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 46
+       "ability_id": 46,
+       "mode": "only_first"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -22993,7 +23086,7 @@
       "species_id": 243
      },
      "template_game_family": "hgss",
-     "template_sha256": "b8c3f09d7208b6eb6d6807bf942e146a50bec8911440d7a845758cb54f27c437",
+     "template_sha256": "e0991e3ebce21a38d3d59f836464bd602af37800724ed217fd31aefe896ef87a",
      "variant_id": "ger"
     }
    ]
@@ -23016,8 +23109,8 @@
      "source_region": "eng",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 46
+       "ability_id": 46,
+       "mode": "only_first"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -23113,7 +23206,7 @@
       "species_id": 243
      },
      "template_game_family": "hgss",
-     "template_sha256": "38793415f903337fadf4b3882bc2b4646e3f4c5c2cc52cc3ffb8696fbdc32ec2",
+     "template_sha256": "4a9e23f2d9f4f855f5149b807220a389baf96bf4725868cac1e042bd68bfdf9b",
      "variant_id": "eng"
     }
    ]
@@ -23136,8 +23229,8 @@
      "source_region": "spa",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 46
+       "ability_id": 46,
+       "mode": "only_first"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -23233,7 +23326,7 @@
       "species_id": 243
      },
      "template_game_family": "hgss",
-     "template_sha256": "a83b2b8013c51b42d37c3c54e5da05c9ccfe75b18c9e449a0946010dc27a8a9f",
+     "template_sha256": "4f53e8a6031b3e46a552d901b190341d7072d5170f8d3993516d2f90437ed2d1",
      "variant_id": "spa"
     }
    ]
@@ -23256,8 +23349,8 @@
      "source_region": "ita",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 46
+       "ability_id": 46,
+       "mode": "only_first"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -23353,7 +23446,7 @@
       "species_id": 245
      },
      "template_game_family": "hgss",
-     "template_sha256": "3767fe9db53647b6ef702043225a34f830b78b54309cea57077b22fdeccc13d0",
+     "template_sha256": "9bd86027da69d33e79726a62bcc67263da5aa7b44d62a7e0762780236b01276c",
      "variant_id": "ita"
     }
    ]
@@ -23376,8 +23469,8 @@
      "source_region": "ger",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 46
+       "ability_id": 46,
+       "mode": "only_first"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -23473,7 +23566,7 @@
       "species_id": 245
      },
      "template_game_family": "hgss",
-     "template_sha256": "50b46265d731e9bf65f7ce73c7602f92c8c7babc511630995152c161bb4ea212",
+     "template_sha256": "3ccb52bf020a9c89e28828fe0cbcf1f9b7b6ee6be6c06bb2ce0b564a66aa09c9",
      "variant_id": "ger"
     }
    ]
@@ -23496,8 +23589,8 @@
      "source_region": "eng",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 46
+       "ability_id": 46,
+       "mode": "only_first"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -23593,7 +23686,7 @@
       "species_id": 245
      },
      "template_game_family": "hgss",
-     "template_sha256": "d405b2e0be07c1744794e4193fd6e595e57d613cbb792b7b0386716199500ff7",
+     "template_sha256": "75ce8fc57506dd4cf5bfef4c596536d346ee90b7074029a4db12ada3abeb7d76",
      "variant_id": "eng"
     }
    ]
@@ -23616,8 +23709,8 @@
      "source_region": "fre",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 46
+       "ability_id": 46,
+       "mode": "only_first"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -23713,7 +23806,7 @@
       "species_id": 245
      },
      "template_game_family": "hgss",
-     "template_sha256": "3870368870f36a025067a7d9207a498eb48de94b2f699a16a6a88558e16e570b",
+     "template_sha256": "67777f4ff9493651847e5fd7c3369e353ad2fe6a70dadfc376777356bd72d17c",
      "variant_id": "fre"
     }
    ]
@@ -23736,8 +23829,8 @@
      "source_region": "spa",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 46
+       "ability_id": 46,
+       "mode": "only_first"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -23833,7 +23926,7 @@
       "species_id": 245
      },
      "template_game_family": "hgss",
-     "template_sha256": "727008586a9a78e80d455086d70aedd2a6deefd254a4eae0b0e0efc898a67ce4",
+     "template_sha256": "0ae14c1c5b2f175438c4a26533bd3ee9a50adf82d70577ef3ab5ee9285755bfa",
      "variant_id": "spa"
     }
    ]
@@ -23856,8 +23949,8 @@
      "source_region": "eng",
      "template": {
       "ability_policy": {
-       "mode": "slot",
-       "value": 39
+       "ability_id": 39,
+       "mode": "only_first"
       },
       "ball_dppt": 16,
       "ball_hgss": 0,
@@ -23953,7 +24046,7 @@
       "species_id": 169
      },
      "template_game_family": "hgss",
-     "template_sha256": "49ee2157234009a0b25e8d7d24049288c22e9d772b509023202c254748945f89",
+     "template_sha256": "3e31598f7b33114e92bf12e94e7723bdbfa6bb9e2805d90327b9a638b1bc748e",
      "variant_id": "eng"
     }
    ]

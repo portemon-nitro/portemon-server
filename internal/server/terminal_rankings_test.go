@@ -381,7 +381,7 @@ func TestTerminalWeeklyRankingsAndGeonet(t *testing.T) {
 	h.stop()
 	setModerationBanOffline(t, dirPath, bob.AccountID, "synthetic operator ban")
 	h = startSvc(t, dirPath, nil)
-	h.srv.now = clock.Now
+	h.srv.setNow(clock.Now)
 
 	rankings = terminalRankingsGet(t, h, alice.DeviceToken)
 	previous = terminalFindWeek(rankings, week)

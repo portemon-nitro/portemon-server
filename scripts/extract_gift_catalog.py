@@ -172,9 +172,26 @@ def campaign_slug(campaign):
 
 
 def shiny_checksum(pid, tid, sid):
-    tsv = ((tid ^ sid) >> 3) & 31
-    psv = (((pid >> 16) ^ pid) >> 3) & 31
-    return tsv == psv
+    # Gen IV shininess compares the full 16-bit XOR of the trainer
+    # ids and both PID halves: shiny exactly when the XOR is
+    # below 8. Masking the shifted halves to five bits would
+    # accept false shinies (the 2009 birthday Charmander vector
+    # has full XOR 7427 and is not shiny).
+    return (tid ^ sid ^ (pid >> 16) ^ (pid & 0xFFFF)) < 8
+
+
+def ability_policy(pk, gift_type, pid):
+    # The source byte is the raw ability id. The generation
+    # permission follows the PID: a fixed PID fixes the slot by
+    # its low bit, a generated PID leaves the slot to the
+    # generated parity, and the Manaphy egg may take either slot.
+    if gift_type == 7:
+        mode = "any_12"
+    elif pid > 1:
+        mode = "only_second" if pid & 1 else "only_first"
+    else:
+        mode = "pid_low_bit"
+    return {"mode": mode, "ability_id": pk[0x15]}
 
 
 def pokemon_template(pk, gift_type):
@@ -243,7 +260,7 @@ def pokemon_template(pk, gift_type):
         "is_egg": is_egg,
         "fateful_encounter": bool(pk[0x40] & 1) or is_manaphy_egg,
         "gender_policy": {"mode": "fixed", "value": (pk[0x40] >> 1) & 3},
-        "ability_policy": {"mode": "slot", "value": pk[0x15]},
+        "ability_policy": ability_policy(pk, gift_type, pid),
         "nature_policy": nature_policy,
         "pid_policy": pid_policy,
         "shiny_policy": shiny_policy,
@@ -282,7 +299,7 @@ def semantic_core(decoded, template):
                 template["held_item_id"], template["ball_id"], template["met_level"],
                 template["egg_location_source"], template["met_location_source"],
                 template["friendship"], template["fateful_encounter"],
-                template["gender_policy"]["value"], template["ability_policy"]["value"],
+                template["gender_policy"]["value"], json.dumps(template["ability_policy"], sort_keys=True),
                 tuple((m["move_id"], m["pp"], m["pp_ups"]) for m in template["moves"]),
                 tuple(template["ribbons"])]
         return tuple(core)

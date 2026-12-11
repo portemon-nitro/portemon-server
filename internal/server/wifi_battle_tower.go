@@ -328,10 +328,20 @@ func towerResponseFromSnapshot(playthroughID string, snap towerSnapshot, digest,
 	}
 }
 
-func towerResponseFromRow(ch towerChallengeRow, now int64) (towerChallengeResponse, error) {
+// towerResponseFromRow projects one challenge row to its wire
+// state using the single effective-state rule shared by create
+// replay, reads, result admission, and expiry: an open challenge
+// from another recovery epoch is indeterminate (never silently
+// expired), a current-epoch open challenge past its lifetime is
+// expired, and terminal states project as stored.
+func towerResponseFromRow(ch towerChallengeRow, now int64, currentEpoch string) (towerChallengeResponse, error) {
 	state := ch.state
-	if state == "open" && ch.expiresAt <= now {
-		state = "expired"
+	if state == "open" {
+		if ch.creationEpoch != currentEpoch {
+			state = "indeterminate"
+		} else if ch.expiresAt <= now {
+			state = "expired"
+		}
 	}
 	if len(ch.snapshot) == 0 {
 		snap := towerSnapshot{ChallengeID: ch.id, Rank: ch.rank, Room: ch.room, Mode: ch.mode, Entries: []towerRoomEntry{}}
@@ -404,11 +414,11 @@ func towerRankTx(ctx context.Context, tx *sql.Tx, accountID, playthroughID strin
 	return rank, true, nil
 }
 
-func towerExpireOpenTx(ctx context.Context, tx *sql.Tx, accountID, playthroughID string, now int64) error {
+func towerExpireOpenTx(ctx context.Context, tx *sql.Tx, accountID, playthroughID string, now int64, currentEpoch string) error {
 	_, err := tx.ExecContext(ctx,
 		`UPDATE tower_challenges SET state = 'expired', terminal_at = expires_at
-		 WHERE account_id = ? AND playthrough_id = ? AND state = 'open' AND expires_at <= ?`,
-		accountID, playthroughID, now)
+		 WHERE account_id = ? AND playthrough_id = ? AND state = 'open' AND expires_at <= ? AND creation_epoch = ?`,
+		accountID, playthroughID, now, currentEpoch)
 	return err
 }
 
@@ -760,17 +770,13 @@ func (s *Server) createTowerChallenge(w http.ResponseWriter, r *http.Request, pl
 	rank := *req.Rank
 	room := *req.Room
 	mode := *req.Mode
-	// Idempotency digesting uses the canonical re-encoding of the
-	// validated request, so a retry whose JSON members arrive in a
-	// different order still replays the frozen challenge.
-	canonicalBody, encErr := json.Marshal(req)
-	if encErr != nil {
-		s.writeError(w, r, unavailableError())
-		return
-	}
-	requestHash := sha256.Sum256(canonicalBody)
+	// Request identity is the exact original body bytes, as for
+	// every other mutation: a retry with reordered JSON members
+	// is a different request, not a replay. Canonical encoding is
+	// reserved for the frozen snapshot and stored result.
+	requestHash := sha256.Sum256(rawBody)
 	budget := storageBudget(s.cfg.StorageBudgetBytes)
-	reply, writeErr := s.writeOnce(r.Context(), p, http.MethodPost, r.URL.Path, key, canonicalBody, func(tx *sql.Tx) (mutationReply, error) {
+	reply, writeErr := s.writeOnce(r.Context(), p, http.MethodPost, r.URL.Path, key, rawBody, true, func(tx *sql.Tx) (mutationReply, error) {
 		ctx := r.Context()
 		now := s.now().Unix()
 		existing, found, loadErr := loadTowerChallengeTx(ctx, tx, challengeID)
@@ -781,10 +787,16 @@ func (s *Server) createTowerChallenge(w http.ResponseWriter, r *http.Request, pl
 			if existing.accountID != p.accountID {
 				return mutationReply{}, notFoundError()
 			}
+			if existing.playthroughID != playthroughID {
+				return mutationReply{}, conflictError("idempotency_conflict", "challenge_id was already used for a different playthrough")
+			}
 			if !bytes.Equal(existing.requestHash, requestHash[:]) {
 				return mutationReply{}, conflictError("idempotency_conflict", "challenge_id was already used with different request bytes")
 			}
-			resp, respErr := towerResponseFromRow(existing, now)
+			if existing.state == "open" && existing.creationEpoch != s.meta.RecoveryEpoch {
+				return mutationReply{}, towerIndeterminateError()
+			}
+			resp, respErr := towerResponseFromRow(existing, now, s.meta.RecoveryEpoch)
 			if respErr != nil {
 				return mutationReply{}, respErr
 			}
@@ -807,7 +819,7 @@ func (s *Server) createTowerChallenge(w http.ResponseWriter, r *http.Request, pl
 		if ensureErr := s.ensurePlaythroughTx(ctx, tx, p.accountID, playthroughID); ensureErr != nil {
 			return mutationReply{}, ensureErr
 		}
-		if expireErr := towerExpireOpenTx(ctx, tx, p.accountID, playthroughID, now); expireErr != nil {
+		if expireErr := towerExpireOpenTx(ctx, tx, p.accountID, playthroughID, now, s.meta.RecoveryEpoch); expireErr != nil {
 			return mutationReply{}, expireErr
 		}
 		var activeCount, retainedCount int
@@ -931,11 +943,11 @@ func (s *Server) getTowerChallenge(w http.ResponseWriter, r *http.Request, chall
 		return
 	}
 	now := s.now().Unix()
-	if row.state == "open" && row.expiresAt > now && row.creationEpoch != s.meta.RecoveryEpoch {
+	if row.state == "open" && row.creationEpoch != s.meta.RecoveryEpoch {
 		s.writeError(w, r, towerIndeterminateError())
 		return
 	}
-	resp, respErr := towerResponseFromRow(row, now)
+	resp, respErr := towerResponseFromRow(row, now, s.meta.RecoveryEpoch)
 	if respErr != nil {
 		s.log.Error("read tower challenge decode failed", slog.String("request_id", requestIDFrom(r)), slog.String("error", respErr.Error()))
 		s.writeError(w, r, unavailableError())
@@ -953,15 +965,6 @@ type towerResultRequest struct {
 	Publish        *bool                      `json:"publish"`
 	Profile        *publicTrainerProfileInput `json:"profile"`
 	Team           *towerTeamInput            `json:"team"`
-}
-
-type towerResultCanonical struct {
-	SnapshotSHA256 *string                    `json:"snapshot_sha256"`
-	Wins           *int                       `json:"wins"`
-	Completed      *bool                      `json:"completed"`
-	Publish        *bool                      `json:"publish"`
-	Profile        *publicTrainerProfileInput `json:"profile,omitempty"`
-	Team           *towerTeamRecord           `json:"team,omitempty"`
 }
 
 type towerResultResponse struct {
@@ -1072,25 +1075,11 @@ func (s *Server) submitTowerResult(w http.ResponseWriter, r *http.Request, chall
 	if req.Profile != nil {
 		profileInput = *req.Profile
 	}
-	// Idempotency digesting uses the canonical re-encoding of the
-	// validated result (see challenge creation), so a retry with
-	// reordered JSON members replays the committed outcome.
-	completedValue := *req.Completed
-	canonicalReq := towerResultCanonical{
-		SnapshotSHA256: req.SnapshotSHA256, Wins: req.Wins,
-		Completed: &completedValue, Publish: req.Publish,
-	}
-	if publish {
-		canonicalReq.Profile = req.Profile
-		canonicalReq.Team = &validatedTeam
-	}
-	canonicalBody, encErr := json.Marshal(canonicalReq)
-	if encErr != nil {
-		s.writeError(w, r, unavailableError())
-		return
-	}
-	requestHash := sha256.Sum256(canonicalBody)
-	reply, writeErr := s.writeOnce(r.Context(), p, http.MethodPost, r.URL.Path, key, canonicalBody, func(tx *sql.Tx) (mutationReply, error) {
+	// Request identity is the exact original body bytes (see
+	// challenge creation); the validated team record is still
+	// canonically encoded for storage inside the transaction.
+	requestHash := sha256.Sum256(rawBody)
+	reply, writeErr := s.writeOnce(r.Context(), p, http.MethodPost, r.URL.Path, key, rawBody, true, func(tx *sql.Tx) (mutationReply, error) {
 		ctx := r.Context()
 		now := s.now().Unix()
 		ch, found, loadErr := loadTowerChallengeTx(ctx, tx, challengeID)
@@ -1115,11 +1104,11 @@ func (s *Server) submitTowerResult(w http.ResponseWriter, r *http.Request, chall
 			}
 			return mutationReply{}, towerClosedError()
 		}
-		if ch.expiresAt <= now {
-			return mutationReply{}, towerUnknownError()
-		}
 		if ch.creationEpoch != s.meta.RecoveryEpoch {
 			return mutationReply{}, towerIndeterminateError()
+		}
+		if ch.expiresAt <= now {
+			return mutationReply{}, towerUnknownError()
 		}
 		if snapshotSHA != ch.snapshotSHA256 {
 			return mutationReply{}, invalidRequest("snapshot_sha256 does not match the frozen challenge")
@@ -1263,9 +1252,8 @@ func (s *Server) abandonTowerChallenge(w http.ResponseWriter, r *http.Request, c
 		return
 	}
 	key := r.Header.Get("Idempotency-Key")
-	canonicalBody := []byte("{}")
-	requestHash := sha256.Sum256(canonicalBody)
-	reply, writeErr := s.writeOnce(r.Context(), p, http.MethodPost, r.URL.Path, key, canonicalBody, func(tx *sql.Tx) (mutationReply, error) {
+	requestHash := sha256.Sum256(rawBody)
+	reply, writeErr := s.writeOnce(r.Context(), p, http.MethodPost, r.URL.Path, key, rawBody, true, func(tx *sql.Tx) (mutationReply, error) {
 		ctx := r.Context()
 		now := s.now().Unix()
 		ch, found, loadErr := loadTowerChallengeTx(ctx, tx, challengeID)
@@ -1280,7 +1268,7 @@ func (s *Server) abandonTowerChallenge(w http.ResponseWriter, r *http.Request, c
 			return mutationReply{}, towerClosedError()
 		case "abandoned":
 			if ch.abandonKey.Valid && ch.abandonKey.String == key && bytes.Equal(ch.abandonHash, requestHash[:]) {
-				resp, respErr := towerResponseFromRow(ch, now)
+				resp, respErr := towerResponseFromRow(ch, now, s.meta.RecoveryEpoch)
 				if respErr != nil {
 					return mutationReply{}, respErr
 				}
@@ -1292,7 +1280,7 @@ func (s *Server) abandonTowerChallenge(w http.ResponseWriter, r *http.Request, c
 			}
 			return mutationReply{}, towerClosedError()
 		case "expired":
-			resp, respErr := towerResponseFromRow(ch, now)
+			resp, respErr := towerResponseFromRow(ch, now, s.meta.RecoveryEpoch)
 			if respErr != nil {
 				return mutationReply{}, respErr
 			}
@@ -1326,7 +1314,7 @@ func (s *Server) abandonTowerChallenge(w http.ResponseWriter, r *http.Request, c
 		ch.terminalAt = sql.NullInt64{Int64: terminalAt, Valid: true}
 		ch.abandonHash = abandonHash
 		ch.abandonKey = abandonKey
-		resp, respErr := towerResponseFromRow(ch, now)
+		resp, respErr := towerResponseFromRow(ch, now, s.meta.RecoveryEpoch)
 		if respErr != nil {
 			return mutationReply{}, respErr
 		}
@@ -1352,8 +1340,8 @@ func (s *Server) runTowerCleanup(ctx context.Context) {
 	}{
 		{
 			`UPDATE tower_challenges SET state = 'expired', terminal_at = expires_at
-		 WHERE rowid IN (SELECT rowid FROM tower_challenges WHERE state = 'open' AND expires_at <= ? LIMIT 100)`,
-			[]any{now},
+		 WHERE rowid IN (SELECT rowid FROM tower_challenges WHERE state = 'open' AND expires_at <= ? AND creation_epoch = ? LIMIT 100)`,
+			[]any{now, s.meta.RecoveryEpoch},
 		},
 		{
 			`UPDATE tower_challenges SET snapshot = X''

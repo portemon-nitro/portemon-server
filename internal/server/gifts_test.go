@@ -49,7 +49,7 @@ func (c *giftClock) Set(at time.Time) {
 
 func installGiftClock(h *svcHandle, at time.Time) *giftClock {
 	clock := &giftClock{now: at}
-	h.srv.now = clock.Now
+	h.srv.setNow(clock.Now)
 	return clock
 }
 

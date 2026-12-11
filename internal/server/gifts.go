@@ -273,7 +273,7 @@ func (s *Server) claimGift(w http.ResponseWriter, r *http.Request, playthroughID
 		return
 	}
 	budget := storageBudget(s.cfg.StorageBudgetBytes)
-	reply, writeErr := s.writeOnce(r.Context(), p, http.MethodPost, r.URL.Path, key, rawBody, func(tx *sql.Tx) (mutationReply, error) {
+	reply, writeErr := s.writeOnce(r.Context(), p, http.MethodPost, r.URL.Path, key, rawBody, true, func(tx *sql.Tx) (mutationReply, error) {
 		ctx := r.Context()
 		// An existing receipt is the entitlement: replay it before
 		// any schedule, quota, reserve, or deleted-save check.

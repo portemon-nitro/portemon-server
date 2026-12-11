@@ -374,10 +374,12 @@ func (s *Server) checkEmergencyReserve() error {
 // domainChargesTx sums the logical storage charge of every
 // charged domain for one account and globally: save payloads,
 // synchronous trades, gift receipts, exchange rows (including
-// held listing reserves), terminal publications and views, and
-// tower ranks, challenges, and teams. It is the single aggregate
-// the quota check and admission projections compare with the
-// account cap and the configured budget.
+// held listing reserves), terminal publications and views,
+// tower ranks, challenges, and teams, and mutation receipts
+// (fixed charge per row plus any stored response bytes). It is
+// the single aggregate the quota check and admission
+// projections compare with the account cap and the configured
+// budget.
 func domainChargesTx(ctx context.Context, tx *sql.Tx, accountID string) (int64, int64, error) {
 	var accountBytes, globalBytes int64
 	if err := tx.QueryRowContext(ctx,
@@ -394,6 +396,7 @@ func domainChargesTx(ctx context.Context, tx *sql.Tx, accountID string) (int64, 
 		gtsChargesTx,
 		terminalChargesTx,
 		towerChargesTx,
+		mutationReceiptChargesTx,
 	}
 	for _, charge := range charges {
 		account, global, err := charge(ctx, tx, accountID)
@@ -549,7 +552,7 @@ func (s *Server) putSave(w http.ResponseWriter, r *http.Request, saveID string) 
 		return
 	}
 	budget := storageBudget(s.cfg.StorageBudgetBytes)
-	reply, writeErr := s.writeOnce(r.Context(), p, http.MethodPut, r.URL.Path, key, rawBody, func(tx *sql.Tx) (mutationReply, error) {
+	reply, writeErr := s.writeOnce(r.Context(), p, http.MethodPut, r.URL.Path, key, rawBody, false, func(tx *sql.Tx) (mutationReply, error) {
 		ctx := r.Context()
 		// A new version grows the files by up to the payload;
 		// charge that worst case against the reserve before any
@@ -725,7 +728,7 @@ func (s *Server) deleteSave(w http.ResponseWriter, r *http.Request, saveID strin
 		s.writeError(w, r, invalidRequest("trade_seq must be a canonical decimal string"))
 		return
 	}
-	reply, writeErr := s.writeOnce(r.Context(), p, http.MethodDelete, r.URL.Path, key, rawBody, func(tx *sql.Tx) (mutationReply, error) {
+	reply, writeErr := s.writeOnce(r.Context(), p, http.MethodDelete, r.URL.Path, key, rawBody, false, func(tx *sql.Tx) (mutationReply, error) {
 		ctx := r.Context()
 		head, err := tradeHeadTx(ctx, tx, p.accountID, saveID)
 		if errors.Is(err, sql.ErrNoRows) {

@@ -630,7 +630,7 @@ func (c *onlineFakeClock) Advance(d time.Duration) {
 
 func installOnlineClock(h *svcHandle) *onlineFakeClock {
 	clock := &onlineFakeClock{now: time.Now()}
-	h.srv.now = clock.Now
+	h.srv.setNow(clock.Now)
 	return clock
 }
 

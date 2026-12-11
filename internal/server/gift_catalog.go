@@ -110,6 +110,17 @@ type giftFixedValuePolicy struct {
 	Value *int   `json:"value,omitempty"`
 }
 
+// giftAbilityPolicy separates the raw historical ability id stored
+// in the source template from the generation permission: in Gen
+// IV the ability slot follows the generated PID's low bit (a
+// fixed PID therefore fixes the slot, a generated PID leaves the
+// slot to the generated parity), and the Ranger Manaphy egg may
+// take either slot of its single-ability species.
+type giftAbilityPolicy struct {
+	Mode      string `json:"mode"`
+	AbilityID *int   `json:"ability_id,omitempty"`
+}
+
 type giftOTPolicy struct {
 	Mode                  string `json:"mode"`
 	TrainerID             *int   `json:"trainer_id,omitempty"`
@@ -159,7 +170,7 @@ type giftTemplate struct {
 	IsEgg                *bool                 `json:"is_egg,omitempty"`
 	FatefulEncounter     *bool                 `json:"fateful_encounter,omitempty"`
 	GenderPolicy         *giftFixedValuePolicy `json:"gender_policy,omitempty"`
-	AbilityPolicy        *giftFixedValuePolicy `json:"ability_policy,omitempty"`
+	AbilityPolicy        *giftAbilityPolicy    `json:"ability_policy,omitempty"`
 	NaturePolicy         *giftFixedValuePolicy `json:"nature_policy,omitempty"`
 	PIDPolicy            *giftPIDPolicy        `json:"pid_policy,omitempty"`
 	ShinyPolicy          *giftShinyPolicy      `json:"shiny_policy,omitempty"`
@@ -454,8 +465,16 @@ func validateGiftTemplate(gift *giftDefinition, variant *giftVariant) error {
 	if !intInRange(t.GenderPolicy.Value, 0, 3) || t.GenderPolicy.Mode != "fixed" {
 		return fail("gender policy")
 	}
-	if !intInRange(t.AbilityPolicy.Value, 0, 255) || t.AbilityPolicy.Mode != "slot" {
-		return fail("ability policy")
+	if !intInRange(t.AbilityPolicy.AbilityID, 0, 255) {
+		return fail("ability policy id")
+	}
+	switch t.AbilityPolicy.Mode {
+	case "only_first", "only_second", "pid_low_bit", "any_12":
+	default:
+		return fail("ability policy mode")
+	}
+	if gift.GiftTypeDetail == "ManaphyEgg" && t.AbilityPolicy.Mode != "any_12" {
+		return fail("manaphy egg ability policy")
 	}
 	pidMode := t.PIDPolicy.Mode
 	switch pidMode {
@@ -532,12 +551,28 @@ func validateGiftTemplate(gift *giftDefinition, variant *giftVariant) error {
 	} else if t.NaturePolicy.Mode != pidMode {
 		return fail("nature policy does not match pid policy")
 	}
-	if pidMode == "fixed" && t.OTPolicy.Mode == "fixed" && !*t.IsEgg {
+	if pidMode == "fixed" && gift.GiftTypeDetail != "ManaphyEgg" {
 		pid := *t.PIDPolicy.Value
-		tsv := uint((*t.OTPolicy.TrainerID^*t.OTPolicy.SecretID)>>3) & 31
-		psv := uint(((pid>>16)^pid)>>3) & 31
+		wantAbility := "only_first"
+		if pid&1 == 1 {
+			wantAbility = "only_second"
+		}
+		if t.AbilityPolicy.Mode != wantAbility {
+			return fail("ability policy does not match fixed pid parity")
+		}
+	}
+	if pidMode != "fixed" && gift.GiftTypeDetail != "ManaphyEgg" && t.AbilityPolicy.Mode != "pid_low_bit" {
+		return fail("generated pid ability policy")
+	}
+	if pidMode == "fixed" && t.OTPolicy.Mode == "fixed" && !*t.IsEgg {
+		// Gen IV shininess compares the full 16-bit XOR of the
+		// trainer ids and both PID halves: shiny exactly when
+		// TID ^ SID ^ PID-high ^ PID-low is below 8. Masking the
+		// shifted values to five bits would accept false shinies.
+		pid := *t.PIDPolicy.Value
+		xor := uint32(*t.OTPolicy.TrainerID^*t.OTPolicy.SecretID) ^ (pid >> 16) ^ (pid & 0xFFFF)
 		want := "never"
-		if tsv == psv {
+		if xor < 8 {
 			want = "always"
 		}
 		if t.ShinyPolicy.Mode != want {

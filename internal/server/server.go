@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/portemon-nitro/portemon-server/internal/config"
@@ -44,7 +45,10 @@ type Server struct {
 	uploadSem   chan struct{}
 	downloadSem chan struct{}
 
-	now func() time.Time
+	// nowFunc holds the clock (func() time.Time) atomically: the
+	// server runs maintenance goroutines from construction, and
+	// tests install fake clocks after Serve has started.
+	nowFunc atomic.Value
 	// freeSpace reports bytes available on the data filesystem;
 	// nil uses statfs. In-package tests override it as the narrow
 	// capacity seam for low-space admission tests.
@@ -67,6 +71,20 @@ type Server struct {
 	shutdownDone    chan struct{}
 	shutdownErr     error
 	maintenanceDone chan struct{}
+}
+
+// now reports the current time from the installed clock.
+func (s *Server) now() time.Time {
+	if fn, ok := s.nowFunc.Load().(func() time.Time); ok && fn != nil {
+		return fn()
+	}
+	return time.Now()
+}
+
+// setNow installs the server clock. It is safe to call while the
+// server is serving; tests use it to install fake clocks.
+func (s *Server) setNow(fn func() time.Time) {
+	s.nowFunc.Store(fn)
 }
 
 const defaultSourceURL = "https://github.com/portemon-nitro/portemon-server"
@@ -116,9 +134,9 @@ func New(cfg config.Config, db *sql.DB, log *slog.Logger, build BuildInfo) (*Ser
 		shutdownDone: make(chan struct{}),
 		cancel:       rootCancel,
 		rootCtx:      rootCtx,
-		now:          time.Now,
 		tradeBrowses: map[string]*tradeBrowse{},
 	}
+	s.nowFunc.Store(time.Now)
 	s.online = newOnlineManager(s)
 	s.battles = newBattleManager(s)
 	catalog, err := loadGiftCatalog()

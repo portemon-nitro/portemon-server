@@ -140,11 +140,15 @@ account of the rules:
   the save is deleted) and are never pruned to make room.
 - **Exchange ledger.** Listings charge 4096 bytes per row plus
   exact stored record and preview bytes; operations charge
-  4096 per row plus their stored decision bytes outside the
-  embedded payloads (each payload is charged once, at raw size,
-  where it is held on the listing or supplied by the exchange
-  caller), plus one row charge once application is
-  acknowledged. A deposit is admitted only if the aggregate
+  4096 per row plus the full stored decision bytes, including
+  the payloads embedded in the decision, because the decision
+  is a second persisted representation of those bytes; the
+  fixed row charge already covers the application
+  acknowledgement columns, so acknowledging adds no charge.
+  New operations are admitted only within the per-account
+  operation cap after reserving one completion row per
+  outstanding listing, so terminal settlement always has its
+  reserved slot. A deposit is admitted only if the aggregate
   budget also covers the worst-case eventual incoming record
   and one terminal decision, so a committed claim or withdrawal
   never needs a new discretionary charge; exchanges charge the
@@ -208,6 +212,16 @@ account of the rules:
   `docs/deployment.md` and `docs/backup-and-recovery.md`).
   Logical budgets are not disk budgets: save payload bytes
   exclude indexes, metadata, and table growth.
+- **Mutation receipts.** Ordinary receipts charge 4096 bytes
+  per row plus their exact stored response bytes in the same
+  budgets, admitted (with the physical reserve) inside the
+  mutation transaction before commit. Operations whose durable
+  domain record owns the response store only a compact
+  hash-bound receipt with no response body; when the budgets
+  or reserve refuse even that row, the committed domain reply
+  is returned without growing storage, so a known replay never
+  fails on receipt growth and repeated publications or claims
+  cannot amplify stored bytes.
 - **Ephemeral cleanup.** Expired mutation receipts, expired
   pairings (after a day past expiry), and consumed pairings
   (after a week, keeping the no-double-claim answer meanwhile)

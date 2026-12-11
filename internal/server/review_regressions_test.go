@@ -2,11 +2,14 @@ package server
 
 import (
 	"context"
+	"database/sql"
+	"encoding/base64"
 	"encoding/json/v2"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -890,4 +893,381 @@ func TestServeWaitsForHandlerDrainBeforeReturning(t *testing.T) {
 		t.Fatal("Serve did not return after drain")
 	}
 	<-clientDone
+}
+
+// A repeated large publication under fresh ordinary idempotency
+// keys must replay from the durable publication row without
+// storing another copy of the response body per key.
+func TestTerminalVideoReplayUnderFreshKeysDoesNotAmplifyReceipts(t *testing.T) {
+	h := startSvc(t, t.TempDir(), nil)
+	alice := mustCreateAccount(t, h, "ReceiptAlice", "receipt-alice-phone")
+	publicationID := uuidpkg.New().String()
+	replay := terminalReplay("pad", false, false)
+	initial := []byte(strings.Repeat("receipt-padding-", 3000))
+	replay["initial_state_base64"] = base64.StdEncoding.EncodeToString(initial)
+	replay["initial_state_sha256"] = sha256Hex(initial)
+	body := terminalVideoBody(t, publicationID, "ReceiptTrainer", 1, 2, "colosseum", []int{25, 133}, replay)
+	if len(body) < 50000 {
+		t.Fatalf("test video body = %d bytes, want a large payload", len(body))
+	}
+	for i := 0; i < 5; i++ {
+		status, data := terminalPost(t, h, alice.DeviceToken, "/v1/terminal/videos", body)
+		terminalExpectCreated(t, "publish/replay video", status, data)
+	}
+	var publications int
+	if err := h.db.QueryRowContext(context.Background(),
+		"SELECT COUNT(*) FROM terminal_publications WHERE owner_account_id = ?", alice.AccountID).Scan(&publications); err != nil {
+		t.Fatal(err)
+	}
+	if publications != 1 {
+		t.Fatalf("publications = %d, want exactly 1", publications)
+	}
+	var receiptBytes int64
+	var receiptRows int
+	if err := h.db.QueryRowContext(context.Background(),
+		"SELECT COUNT(*), COALESCE(SUM(length(response)), 0) FROM mutation_receipts WHERE account_id = ?", alice.AccountID).Scan(&receiptRows, &receiptBytes); err != nil {
+		t.Fatal(err)
+	}
+	if receiptBytes >= int64(len(body)) {
+		t.Fatalf("stored receipt bodies = %d bytes across %d rows for one %d-byte publication, want bounded well below one body copy", receiptBytes, receiptRows, len(body))
+	}
+}
+
+// A deleted cloud save is a terminal admission boundary for new
+// exchange ownership changes, while unsynced playthroughs stay
+// admissible.
+func TestGTSNewTransfersRefuseDeletedSave(t *testing.T) {
+	h := startSvc(t, t.TempDir(), nil)
+	seller := mustCreateAccount(t, h, "DeletedSeller", "deleted-seller-phone")
+	buyer := mustCreateAccount(t, h, "DeletedBuyer", "deleted-buyer-phone")
+	sellerPT := uuidpkg.New().String()
+	buyerPT := uuidpkg.New().String()
+
+	// The buyer saves once, then deletes the cloud save. The
+	// playthrough identity and its trade head are retained.
+	saveID := buyerPT
+	status, _, data := onlineDo(t, h, http.MethodPut, "/v1/saves/"+saveID,
+		saveBody(t, "0", "0", []byte("deleted-buyer-save")), saveHeaders(buyer.DeviceToken, h.epoch, randomKey(t)))
+	expectStatus(t, "buyer saves", status, http.StatusOK, data)
+	deleteBody, _ := json.Marshal(map[string]any{"base_revision": "1", "trade_seq": "0"})
+	status, _, data = onlineDo(t, h, http.MethodDelete, "/v1/saves/"+saveID, deleteBody,
+		saveHeaders(buyer.DeviceToken, h.epoch, randomKey(t)))
+	expectStatus(t, "buyer deletes save", status, http.StatusOK, data)
+
+	// A fresh deposit on the deleted playthrough is refused.
+	depositBody := gtsDepositBody(t, h, buyerPT, uuidpkg.New().String(), uuidpkg.New().String(), "0", "BuyerTrainer",
+		gtsTestMon{label: "deleted-deposit", species: 25, level: 5, gender: "male"},
+		gtsWanted(133, "any", 1, 100))
+	var depositProbe struct {
+		OperationID string `json:"operation_id"`
+	}
+	decodeInto(t, depositBody, &depositProbe)
+	status, data = gtsDoOp(t, h, buyer.DeviceToken, "/v1/gts/listings", depositBody, depositProbe.OperationID)
+	if status != http.StatusConflict || errorBodyOf(t, data).Code != "save_deleted" {
+		t.Fatalf("deposit on deleted save = %d (%s), want 409 save_deleted", status, data)
+	}
+
+	// A valid seller listing exists; exchanging into the deleted
+	// buyer playthrough is refused the same way.
+	sellerMon := gtsTestMon{label: "seller-mon", species: 133, level: 5, gender: "female"}
+	listingID := uuidpkg.New().String()
+	sellerDeposit := gtsDepositBody(t, h, sellerPT, listingID, uuidpkg.New().String(), "0", "SellerTrainer", sellerMon, gtsWanted(25, "any", 1, 100))
+	var sellerProbe struct {
+		OperationID string `json:"operation_id"`
+	}
+	decodeInto(t, sellerDeposit, &sellerProbe)
+	status, data = gtsDoOp(t, h, seller.DeviceToken, "/v1/gts/listings", sellerDeposit, sellerProbe.OperationID)
+	expectStatus(t, "seller deposit", status, http.StatusCreated, data)
+
+	buyerMon := gtsTestMon{label: "buyer-mon", species: 25, level: 5, gender: "male"}
+	exchangeBody := gtsExchangeBody(t, h, buyerPT, uuidpkg.New().String(), "0", buyerMon, sellerMon)
+	var exchangeProbe struct {
+		OperationID string `json:"operation_id"`
+	}
+	decodeInto(t, exchangeBody, &exchangeProbe)
+	status, data = gtsDoOp(t, h, buyer.DeviceToken, "/v1/gts/listings/"+listingID+"/exchange", exchangeBody, exchangeProbe.OperationID)
+	if status != http.StatusConflict || errorBodyOf(t, data).Code != "save_deleted" {
+		t.Fatalf("exchange on deleted save = %d (%s), want 409 save_deleted", status, data)
+	}
+	var sellerOps int
+	if err := h.db.QueryRowContext(context.Background(),
+		"SELECT COUNT(*) FROM gts_operations WHERE account_id = ?", seller.AccountID).Scan(&sellerOps); err != nil {
+		t.Fatal(err)
+	}
+	if sellerOps != 1 {
+		t.Fatalf("seller operations = %d, want only the original deposit", sellerOps)
+	}
+}
+
+// newBlockingResponseWriter returns the shared blocking writer
+// (see download_admission_test.go) ready for one stalled delivery.
+func newBlockingResponseWriter() *blockingResponseWriter {
+	return &blockingResponseWriter{header: http.Header{}, entered: make(chan struct{}), release: make(chan struct{})}
+}
+
+// A completed exchange mutation must release the identity gate
+// before its response is written, and a history read must end
+// its transaction before writing, so a slow reader cannot stall
+// unrelated accounts on the single connection.
+func TestGTSResponsesReleaseGateAndTransactionBeforeWrite(t *testing.T) {
+	h := startSvc(t, t.TempDir(), nil)
+	owner := mustCreateAccount(t, h, "GateOwner", "gate-owner-phone")
+	playthroughID := uuidpkg.New().String()
+	listingID := uuidpkg.New().String()
+	operationID := uuidpkg.New().String()
+	body := gtsDepositBody(t, h, playthroughID, listingID, operationID, "0", "GateTrainer",
+		gtsTestMon{label: "gate-mon", species: 25, level: 5, gender: "male"}, gtsWanted(133, "any", 1, 100))
+
+	writer := newBlockingResponseWriter()
+	req := httptest.NewRequest(http.MethodPost, "/v1/gts/listings", strings.NewReader(string(body)))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+owner.DeviceToken)
+	req.Header.Set("X-Portemon-Recovery-Epoch", h.epoch)
+	req.Header.Set("Idempotency-Key", operationID)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.srv.dispatch(writer, req)
+	}()
+	select {
+	case <-writer.entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("exchange mutation never reached the response write")
+	}
+	acquired := make(chan struct{})
+	go func() {
+		unlock := h.srv.lockIdentity()
+		unlock()
+		close(acquired)
+	}()
+	select {
+	case <-acquired:
+	case <-time.After(3 * time.Second):
+		t.Fatal("identity gate still held while the exchange response is being written")
+	}
+	close(writer.release)
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("exchange mutation never finished")
+	}
+
+	// History: while its (large) response write is paused, an
+	// independent database query on the single connection must
+	// still complete.
+	historyWriter := newBlockingResponseWriter()
+	historyReq := httptest.NewRequest(http.MethodGet, "/v1/playthroughs/"+playthroughID+"/transfers", nil)
+	historyReq.Header.Set("Authorization", "Bearer "+owner.DeviceToken)
+	historyReq.Header.Set("X-Portemon-Recovery-Epoch", h.epoch)
+	historyDone := make(chan struct{})
+	go func() {
+		defer close(historyDone)
+		h.srv.dispatch(historyWriter, historyReq)
+	}()
+	select {
+	case <-historyWriter.entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("transfer history never reached the response write")
+	}
+	queried := make(chan error, 1)
+	go func() {
+		var count int
+		queried <- h.db.QueryRowContext(context.Background(), "SELECT COUNT(*) FROM accounts").Scan(&count)
+	}()
+	select {
+	case err := <-queried:
+		if err != nil {
+			t.Fatalf("independent query failed: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("transfer history still holds the connection while its response is being written")
+	}
+	close(historyWriter.release)
+	select {
+	case <-historyDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("transfer history never finished")
+	}
+}
+
+// Exchange charges count the full stored decision bytes (the
+// decision is a second persisted representation of its payloads),
+// and new-operation admission reserves one completion slot per
+// outstanding listing.
+func TestGTSChargesAndOperationSlotsReserveCompletion(t *testing.T) {
+	h := startSvc(t, t.TempDir(), nil)
+	owner := mustCreateAccount(t, h, "ChargeOwner", "charge-owner-phone")
+	playthroughID := uuidpkg.New().String()
+	listingID := uuidpkg.New().String()
+	operationID := uuidpkg.New().String()
+	mon := gtsTestMon{label: "charge-mon", species: 25, level: 5, gender: "male"}
+	body := gtsDepositBody(t, h, playthroughID, listingID, operationID, "0", "ChargeTrainer", mon, gtsWanted(133, "any", 1, 100))
+	status, data := gtsDoOp(t, h, owner.DeviceToken, "/v1/gts/listings", body, operationID)
+	expectStatus(t, "deposit for charge accounting", status, http.StatusCreated, data)
+
+	ctx := context.Background()
+	tx, err := h.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	accountCharge, _, chargeErr := gtsChargesTx(ctx, tx, owner.AccountID)
+	if chargeErr != nil {
+		t.Fatal(chargeErr)
+	}
+	var decisionLen, offeredLen, previewLen int64
+	if err := tx.QueryRowContext(ctx, "SELECT length(decision) FROM gts_operations WHERE id = ?", operationID).Scan(&decisionLen); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.QueryRowContext(ctx,
+		"SELECT length(offered_blob), length(offered_preview_json) FROM gts_listings WHERE id = ?", listingID).Scan(&offeredLen, &previewLen); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	want := int64(gtsRowChargeBytes) + offeredLen + previewLen + int64(gtsDepositProjectionReserveBytes) +
+		int64(gtsRowChargeBytes) + decisionLen
+	if accountCharge != want {
+		t.Fatalf("exchange charge = %d, want %d (listing bytes + reserve + full decision bytes)", accountCharge, want)
+	}
+
+	// At 4095 recorded operations the final slot must stay
+	// reserved for the outstanding listing's completion: a new
+	// deposit (its own operation plus its future completion) is
+	// refused instead of consuming it.
+	second := mustCreateAccount(t, h, "SlotOwner", "slot-owner-phone")
+	secondPT := uuidpkg.New().String()
+	zeros := make([]byte, 32)
+	if _, err := h.db.ExecContext(ctx,
+		"INSERT INTO playthroughs (account_id, playthrough_id, trade_seq, active_trade_id) VALUES (?, ?, 0, NULL)",
+		second.AccountID, secondPT); err != nil {
+		t.Fatal(err)
+	}
+	seedStmt, err := h.db.PrepareContext(ctx,
+		`INSERT INTO gts_operations (id, account_id, playthrough_id, creation_epoch, kind, request_sha256,
+			state, decision, decision_sha256, created_at)
+		 VALUES (?, ?, ?, ?, 'abort', ?, 'aborted', X'7b7d', ?, 0)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = seedStmt.Close() }()
+	for i := 0; i < gtsMaxOperationsPerAccount-1; i++ {
+		if _, err := seedStmt.ExecContext(ctx, uuidpkg.New().String(), second.AccountID, secondPT, h.epoch, zeros, zeros); err != nil {
+			t.Fatal(err)
+		}
+	}
+	slotListing := uuidpkg.New().String()
+	slotOp := uuidpkg.New().String()
+	slotBody := gtsDepositBody(t, h, secondPT, slotListing, slotOp, "0", "SlotTrainer",
+		gtsTestMon{label: "slot-mon", species: 25, level: 5, gender: "male"}, gtsWanted(133, "any", 1, 100))
+	status, data = gtsDoOp(t, h, second.DeviceToken, "/v1/gts/listings", slotBody, slotOp)
+	if status != http.StatusConflict || errorBodyOf(t, data).Code != "quota_exceeded" {
+		t.Fatalf("deposit at the operation-slot boundary = %d (%s), want 409 quota_exceeded", status, data)
+	}
+	var listings int
+	if err := h.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM gts_listings WHERE id = ?", slotListing).Scan(&listings); err != nil {
+		t.Fatal(err)
+	}
+	if listings != 0 {
+		t.Fatal("deposit at the operation-slot boundary created a listing")
+	}
+}
+
+// Tower challenge creation replay is bound to the path
+// playthrough and to the exact request bytes.
+func TestTowerCreateReplayBindsPlaythroughAndExactBytes(t *testing.T) {
+	h := startSvc(t, t.TempDir(), nil)
+	owner := mustCreateAccount(t, h, "TowerOwner", "tower-owner-phone")
+	playthroughA := uuidpkg.New().String()
+	playthroughB := uuidpkg.New().String()
+	challengeID := uuidpkg.New().String()
+	body := towerCreateBody(t, challengeID, 1, 1, "ranked")
+	pathA := "/v1/playthroughs/" + playthroughA + "/wifi-tower/challenges"
+	status, data := towerPost(t, h, owner.DeviceToken, pathA, body, challengeID)
+	expectStatus(t, "create challenge on A", status, http.StatusCreated, data)
+
+	// Same account, same challenge and body, different path
+	// playthrough: a conflict, never A's challenge.
+	status, data = towerPost(t, h, owner.DeviceToken, "/v1/playthroughs/"+playthroughB+"/wifi-tower/challenges", body, challengeID)
+	if status != http.StatusConflict || errorBodyOf(t, data).Code != "idempotency_conflict" {
+		t.Fatalf("create replay on B = %d (%s), want 409 idempotency_conflict", status, data)
+	}
+
+	// Reordered JSON members are different request bytes.
+	reordered := []byte(`{"mode":"ranked","room":1,"rank":1,"game_id":"heartgold","challenge_id":"` + challengeID + `"}`)
+	status, data = towerPost(t, h, owner.DeviceToken, pathA, reordered, challengeID)
+	if status != http.StatusConflict || errorBodyOf(t, data).Code != "idempotency_conflict" {
+		t.Fatalf("reordered create replay = %d (%s), want 409 idempotency_conflict", status, data)
+	}
+
+	// The exact original bytes still replay.
+	status, data = towerPost(t, h, owner.DeviceToken, pathA, body, challengeID)
+	expectStatus(t, "exact create replay", status, http.StatusOK, data)
+}
+
+// After a restore, an open challenge from the lost epoch reads
+// as indeterminate on every path — create replay, read, result
+// admission, and past ordinary expiry — until explicit abandon.
+func TestTowerRestoredOpenChallengeIsIndeterminateOnEveryPath(t *testing.T) {
+	h := startSvc(t, t.TempDir(), nil)
+	base := giftEpoch.Add(3 * time.Hour)
+	clock := installGiftClock(h, base)
+	owner := mustCreateAccount(t, h, "RestoreOwner", "restore-owner-phone")
+	playthroughID := uuidpkg.New().String()
+	challengeID := uuidpkg.New().String()
+	body := towerCreateBody(t, challengeID, 1, 1, "ranked")
+	path := "/v1/playthroughs/" + playthroughID + "/wifi-tower/challenges"
+	status, data := towerPost(t, h, owner.DeviceToken, path, body, challengeID)
+	expectStatus(t, "create challenge", status, http.StatusCreated, data)
+	digest := towerDigest(towerChallengeObj(giftDecodeObject(t, data)))
+
+	snapDir := filepath.Join(t.TempDir(), "snap")
+	snapshotSvc(t, h, snapDir)
+	_, h2 := restoreSvc(t, h, snapDir)
+	h = h2
+	h.srv.setNow(clock.Now)
+	recoverBody, _ := json.Marshal(map[string]string{
+		"account_id": owner.AccountID, "recovery_key": owner.RecoveryKey, "device_name": "restored-phone",
+	})
+	status, _, data = h.do(t, http.MethodPost, "/v1/accounts/recover", recoverBody, nil)
+	expectStatus(t, "recover after restore", status, http.StatusOK, data)
+	var recovered accountResponse
+	decodeInto(t, data, &recovered)
+	token := recovered.DeviceToken
+
+	assertIndeterminate := func(what string, status int, data []byte) {
+		t.Helper()
+		if status != http.StatusConflict || errorBodyOf(t, data).Code != "tower_indeterminate" {
+			t.Fatalf("%s = %d (%s), want 409 tower_indeterminate", what, status, data)
+		}
+	}
+
+	// Create replay of the original request must not revive it.
+	status, data = towerPost(t, h, token, path, body, challengeID)
+	assertIndeterminate("create replay after restore", status, data)
+	status, data = towerGet(t, h, token, "/v1/wifi-tower/challenges/"+challengeID)
+	assertIndeterminate("read after restore", status, data)
+	status, data = towerSubmitResult(t, h, token, challengeID,
+		towerResultBody(t, digest, 7, false, "", [3]int{}), uuidpkg.New().String())
+	assertIndeterminate("result after restore", status, data)
+
+	// Past ordinary expiry it is still indeterminate, not
+	// silently expired.
+	clock.Set(base.Add(31 * 24 * time.Hour))
+	status, data = towerGet(t, h, token, "/v1/wifi-tower/challenges/"+challengeID)
+	assertIndeterminate("read past expiry", status, data)
+	status, data = towerPost(t, h, token, path, body, challengeID)
+	assertIndeterminate("create replay past expiry", status, data)
+	status, data = towerSubmitResult(t, h, token, challengeID,
+		towerResultBody(t, digest, 7, false, "", [3]int{}), uuidpkg.New().String())
+	assertIndeterminate("result past expiry", status, data)
+
+	// Explicit abandon closes it and a new challenge may begin.
+	status, data = towerAbandon(t, h, token, challengeID, uuidpkg.New().String())
+	if status != http.StatusOK && status != http.StatusCreated {
+		t.Fatalf("abandon indeterminate challenge = %d (body: %s)", status, data)
+	}
+	freshID := uuidpkg.New().String()
+	status, data = towerCreate(t, h, token, playthroughID, 1, 1, "ranked", freshID)
+	expectStatus(t, "create after abandon", status, http.StatusCreated, data)
 }

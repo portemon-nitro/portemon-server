@@ -1187,7 +1187,7 @@ func (s *Server) publishTerminalBox(w http.ResponseWriter, r *http.Request) {
 	key := r.Header.Get("Idempotency-Key")
 	budget := storageBudget(s.cfg.StorageBudgetBytes)
 	requestHash := sha256.Sum256(rawBody)
-	reply, writeErr := s.writeOnce(r.Context(), p, http.MethodPost, r.URL.Path, key, rawBody, func(tx *sql.Tx) (mutationReply, error) {
+	reply, writeErr := s.writeOnce(r.Context(), p, http.MethodPost, r.URL.Path, key, rawBody, true, func(tx *sql.Tx) (mutationReply, error) {
 		ctx := r.Context()
 		profile, profileErr := publicTrainerProfileTx(ctx, tx, p.accountID, profileInput)
 		if profileErr != nil {
@@ -1257,7 +1257,7 @@ func (s *Server) publishTerminalDressUp(w http.ResponseWriter, r *http.Request) 
 	key := r.Header.Get("Idempotency-Key")
 	budget := storageBudget(s.cfg.StorageBudgetBytes)
 	requestHash := sha256.Sum256(rawBody)
-	reply, writeErr := s.writeOnce(r.Context(), p, http.MethodPost, r.URL.Path, key, rawBody, func(tx *sql.Tx) (mutationReply, error) {
+	reply, writeErr := s.writeOnce(r.Context(), p, http.MethodPost, r.URL.Path, key, rawBody, true, func(tx *sql.Tx) (mutationReply, error) {
 		ctx := r.Context()
 		profile, profileErr := publicTrainerProfileTx(ctx, tx, p.accountID, profileInput)
 		if profileErr != nil {
@@ -1326,7 +1326,7 @@ func (s *Server) publishTerminalVideo(w http.ResponseWriter, r *http.Request) {
 	key := r.Header.Get("Idempotency-Key")
 	budget := storageBudget(s.cfg.StorageBudgetBytes)
 	requestHash := sha256.Sum256(rawBody)
-	reply, writeErr := s.writeOnce(r.Context(), p, http.MethodPost, r.URL.Path, key, rawBody, func(tx *sql.Tx) (mutationReply, error) {
+	reply, writeErr := s.writeOnce(r.Context(), p, http.MethodPost, r.URL.Path, key, rawBody, true, func(tx *sql.Tx) (mutationReply, error) {
 		ctx := r.Context()
 		profile, profileErr := publicTrainerProfileTx(ctx, tx, p.accountID, profileInput)
 		if profileErr != nil {
@@ -2044,7 +2044,7 @@ func (s *Server) deleteTerminalPublication(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	key := r.Header.Get("Idempotency-Key")
-	reply, writeErr := s.writeOnce(r.Context(), p, http.MethodDelete, r.URL.Path, key, []byte("{}"), func(tx *sql.Tx) (mutationReply, error) {
+	reply, writeErr := s.writeOnce(r.Context(), p, http.MethodDelete, r.URL.Path, key, []byte("{}"), true, func(tx *sql.Tx) (mutationReply, error) {
 		ctx := r.Context()
 		row := tx.QueryRowContext(ctx,
 			"SELECT "+terminalPublicationColumns+" FROM terminal_publications WHERE "+column+" = ? AND kind = ?",
@@ -2132,7 +2132,7 @@ func (s *Server) recordTerminalMark(w http.ResponseWriter, r *http.Request, kind
 	}
 	key := r.Header.Get("Idempotency-Key")
 	budget := storageBudget(s.cfg.StorageBudgetBytes)
-	reply, writeErr := s.writeOnce(r.Context(), p, http.MethodPost, r.URL.Path, key, rawBody, func(tx *sql.Tx) (mutationReply, error) {
+	reply, writeErr := s.writeOnce(r.Context(), p, http.MethodPost, r.URL.Path, key, rawBody, true, func(tx *sql.Tx) (mutationReply, error) {
 		ctx := r.Context()
 		row := tx.QueryRowContext(ctx,
 			"SELECT "+terminalPublicationColumns+" FROM terminal_publications WHERE "+column+" = ? AND kind = ?",

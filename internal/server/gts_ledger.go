@@ -304,21 +304,24 @@ func loadGTSOperationTx(ctx context.Context, tx *sql.Tx, operationID string) (gt
 
 // gtsChargesTx returns the durable storage charge for exchange
 // rows: a fixed charge per listing and operation row plus exact
-// stored bytes. Record payloads are charged once, at raw size,
-// where they are held on the listing or supplied by the exchange
-// caller; an operation decision additionally charges its stored
-// bytes outside the embedded payloads and an application marker
-// when acknowledged, for both the account and the aggregate
-// budget. An outstanding listing also holds its deposit-time
-// projection reserve in this charge — the worst-case incoming
-// record plus one future terminal operation while open, and the
-// future operation alone once fulfilled — so later admissions in
-// any domain see the reserved growth already committed against
-// both budgets. The reserve releases at the terminal transition
-// in favour of the actual operation charge, which is why claim
-// and withdrawal never face a new discretionary charge.
+// stored bytes. A listing charges its held record bytes at raw
+// size; an operation charges the full stored decision bytes,
+// including the base64 payloads embedded in the decision,
+// because those bytes are a second persisted representation —
+// charging only the decision bytes outside the embedded
+// payloads would discount bytes the database actually retains.
+// The fixed per-row charge already covers the application
+// acknowledgement columns, so acknowledging an operation never
+// adds a new charge. An outstanding listing also holds its
+// deposit-time projection reserve in this charge — the
+// worst-case incoming record plus one future terminal operation
+// while open, and the future operation alone once fulfilled —
+// so later admissions in any domain see the reserved growth
+// already committed against both budgets. The reserve releases
+// at the terminal transition in favour of the actual operation
+// charge, which is why claim and withdrawal never face a new
+// discretionary charge.
 func gtsChargesTx(ctx context.Context, tx *sql.Tx, accountID string) (int64, int64, error) {
-	const b64Len = "(((%s + 2) / 3) * 4)"
 	listingCharge := fmt.Sprintf(`COALESCE(SUM(%d + length(offered_blob)
 		+ COALESCE(length(incoming_blob), 0) + length(offered_preview_json)
 		+ COALESCE(length(incoming_preview_json), 0)
@@ -333,16 +336,7 @@ func gtsChargesTx(ctx context.Context, tx *sql.Tx, accountID string) (int64, int
 		"SELECT "+listingCharge+" FROM gts_listings").Scan(&globalListings); err != nil {
 		return 0, 0, err
 	}
-	opCharge := fmt.Sprintf(`COALESCE(SUM(%d + length(o.decision)
-		- CASE o.kind
-			WHEN 'deposit' THEN `+fmt.Sprintf(b64Len, "COALESCE(length(l.offered_blob), 0)")+`
-			WHEN 'withdraw' THEN `+fmt.Sprintf(b64Len, "COALESCE(length(l.offered_blob), 0)")+`
-			WHEN 'claim' THEN `+fmt.Sprintf(b64Len, "COALESCE(length(l.incoming_blob), 0)")+`
-			WHEN 'exchange' THEN `+fmt.Sprintf(b64Len, "COALESCE(length(l.offered_blob), 0)")+` + `+fmt.Sprintf(b64Len, "COALESCE(length(l.incoming_blob), 0)")+`
-			ELSE 0 END
-		+ CASE WHEN o.kind = 'exchange' THEN COALESCE(length(l.incoming_blob), 0) ELSE 0 END
-		+ CASE WHEN o.applied_at IS NOT NULL THEN %d ELSE 0 END), 0)`,
-		int64(gtsRowChargeBytes), int64(gtsRowChargeBytes))
+	opCharge := fmt.Sprintf(`COALESCE(SUM(%d + length(o.decision)), 0)`, int64(gtsRowChargeBytes))
 	var accountOps, globalOps int64
 	if err := tx.QueryRowContext(ctx,
 		`SELECT `+opCharge+` FROM gts_operations o
@@ -477,6 +471,30 @@ func advanceGTSHeadTx(ctx context.Context, tx *sql.Tx, accountID, playthroughID 
 	return nil
 }
 
+// requireSaveNotDeletedTx refuses new ownership admission for a
+// playthrough whose cloud save was deleted. A playthrough that
+// was never synced has no save head and stays admissible; the
+// tombstone, not the absence of cloud data, is the boundary.
+// Callers invoke it only for new operations, after immutable
+// outcome lookup, so committed outcomes and terminal settlement
+// of established listings remain recoverable after deletion.
+func requireSaveNotDeletedTx(ctx context.Context, tx *sql.Tx, accountID, playthroughID string) error {
+	var deleted int
+	err := tx.QueryRowContext(ctx,
+		"SELECT deleted FROM save_heads WHERE account_id = ? AND save_id = ?",
+		accountID, playthroughID).Scan(&deleted)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if deleted == 1 {
+		return conflictError("save_deleted", "save has been deleted")
+	}
+	return nil
+}
+
 // gtsHeadForMutationTx loads and guards the shared head for one
 // actor playthrough inside a mutation transaction.
 func (s *Server) gtsHeadForMutationTx(ctx context.Context, tx *sql.Tx, accountID, playthroughID string, expected int64) (tradeHead, error) {
@@ -498,6 +516,30 @@ func (s *Server) gtsOperationCountTx(ctx context.Context, tx *sql.Tx, accountID 
 	err := tx.QueryRowContext(ctx,
 		"SELECT COUNT(*) FROM gts_operations WHERE account_id = ?", accountID).Scan(&count)
 	return count, err
+}
+
+// gtsOperationSlotAvailableTx admits new operation rows only
+// when the per-account count stays within its cap after
+// reserving one future completion row (claim or withdrawal)
+// per outstanding listing. Terminal settlement of an already
+// committed listing never consults this gate, so its reserved
+// slot is always there when needed; a new deposit reserves
+// both its own row and its listing's future completion. The
+// application acknowledgement is a column update on an existing
+// row and needs no slot.
+func (s *Server) gtsOperationSlotAvailableTx(ctx context.Context, tx *sql.Tx, accountID string, newRows int64) error {
+	opCount, err := s.gtsOperationCountTx(ctx, tx, accountID)
+	if err != nil {
+		return err
+	}
+	outstanding, err := s.gtsOutstandingCountTx(ctx, tx, accountID)
+	if err != nil {
+		return err
+	}
+	if opCount+outstanding+newRows > gtsMaxOperationsPerAccount {
+		return quotaError("exchange operation limit reached")
+	}
+	return nil
 }
 
 func (s *Server) gtsOutstandingCountTx(ctx context.Context, tx *sql.Tx, accountID string) (int64, error) {

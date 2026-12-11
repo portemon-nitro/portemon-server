@@ -145,6 +145,7 @@ func TestGiftTemplateSyntheticEggAndFixedIVFixtures(t *testing.T) {
 	fixed.Variants[0].Template.PIDPolicy = &giftPIDPolicy{Mode: "fixed", Value: uint32Ptr(0x7AE975F0)}
 	fixed.Variants[0].Template.NaturePolicy = &giftFixedValuePolicy{Mode: "fixed", Value: intPtr(int(0x7AE975F0 % 25))}
 	fixed.Variants[0].Template.ShinyPolicy = &giftShinyPolicy{Mode: "never"}
+	fixed.Variants[0].Template.AbilityPolicy = &giftAbilityPolicy{Mode: "only_first", AbilityID: intPtr(46)}
 	fixed.Variants[0].Template.IVPolicy = &giftIVPolicy{
 		Mode: "fixed",
 		HP:   intPtr(31), Attack: intPtr(31), Defense: intPtr(31),
@@ -190,7 +191,7 @@ func syntheticEggGift() *giftDefinition {
 				IsEgg:                boolPtr(true),
 				FatefulEncounter:     boolPtr(true),
 				GenderPolicy:         &giftFixedValuePolicy{Mode: "fixed", Value: intPtr(2)},
-				AbilityPolicy:        &giftFixedValuePolicy{Mode: "slot", Value: intPtr(0)},
+				AbilityPolicy:        &giftAbilityPolicy{Mode: "any_12", AbilityID: intPtr(67)},
 				NaturePolicy:         &giftFixedValuePolicy{Mode: "random_anti_shiny"},
 				PIDPolicy:            &giftPIDPolicy{Mode: "random_anti_shiny"},
 				ShinyPolicy:          &giftShinyPolicy{Mode: "random"},
@@ -396,5 +397,130 @@ func TestGiftProtocolFixtures(t *testing.T) {
 	sum := sha256.Sum256(snapshot)
 	if hex.EncodeToString(sum[:]) != active.TemplateSHA256 {
 		t.Errorf("active fixture digest %q does not match catalog snapshot digest", active.TemplateSHA256)
+	}
+}
+
+// Gen IV shininess compares the full 16-bit trainer/personality
+// XOR (below 8), and ability policies publish the raw ability id
+// separately from the slot permission derived from the PID. The
+// 2009 birthday Charmander vector is the independent anchor: its
+// full XOR is 7427, so it is not shiny despite sharing the low
+// five shifted bits.
+func TestGiftCatalogShinyAndAbilitySemantics(t *testing.T) {
+	catalog := mustGiftCatalog(t)
+
+	charmander := catalogVariant(t, catalog, "bday-charmander-2009-4", "jpn").variant.Template
+	if charmander.ShinyPolicy == nil || charmander.ShinyPolicy.Mode != "never" {
+		t.Errorf("2009 Charmander shiny policy = %+v, want never (full XOR 7427)", charmander.ShinyPolicy)
+	}
+	if testPID, testTID, testSID := uint32(1665328979), 7209, 34107; (testTID ^ testSID ^ int(testPID>>16) ^ int(testPID&0xFFFF)) < 8 {
+		t.Fatalf("test vector sanity: full XOR = %d, want >= 8", testTID^testSID^int(testPID>>16)^int(testPID&0xFFFF))
+	}
+
+	abilityOf := func(snapshot []byte) map[string]any {
+		t.Helper()
+		var decoded map[string]any
+		if err := json.Unmarshal(snapshot, &decoded); err != nil {
+			t.Fatal(err)
+		}
+		policy, ok := decoded["ability_policy"].(map[string]any)
+		if !ok {
+			t.Fatalf("snapshot ability_policy = %v, want an object", decoded["ability_policy"])
+		}
+		return policy
+	}
+
+	// Mew's raw ability id is 28 (Synchronize); that is an ability
+	// id, not a slot. Its PID is generated anti-shiny, so the slot
+	// permission follows the generated PID's low bit.
+	mew := catalogVariant(t, catalog, "anniversary-mew-151", "eng")
+	if policy := abilityOf(mew.snapshot); policy["mode"] != "pid_low_bit" || policy["ability_id"] != float64(28) {
+		t.Errorf("Mew ability policy = %v, want mode pid_low_bit with ability_id 28", policy)
+	}
+
+	// Goon's Scizor has a fixed even PID and raw ability id 68:
+	// the permission is the first slot, not the number 68.
+	scizor := catalogVariant(t, catalog, "goon-s-scizor-212", "jpn")
+	if policy := abilityOf(scizor.snapshot); policy["mode"] != "only_first" || policy["ability_id"] != float64(68) {
+		t.Errorf("Scizor ability policy = %v, want mode only_first with ability_id 68", policy)
+	}
+
+	// The synthetic fixed-PID fixture with the Charmander vector
+	// must validate as never-shiny and reject always-shiny.
+	fixed := syntheticEggGift()
+	fixed.Kind = "pokemon"
+	fixed.GiftTypeDetail = "Pokemon"
+	fixed.Variants[0].Template.IsEgg = boolPtr(false)
+	fixed.Variants[0].Template.SpeciesID = intPtr(4)
+	fixed.Variants[0].Template.PIDPolicy = &giftPIDPolicy{Mode: "fixed", Value: uint32Ptr(1665328979)}
+	fixed.Variants[0].Template.NaturePolicy = &giftFixedValuePolicy{Mode: "fixed", Value: intPtr(int(1665328979 % 25))}
+	fixed.Variants[0].Template.ShinyPolicy = &giftShinyPolicy{Mode: "never"}
+	fixed.Variants[0].Template.AbilityPolicy = &giftAbilityPolicy{Mode: "only_second", AbilityID: intPtr(66)}
+	fixed.Variants[0].Template.OTPolicy = &giftOTPolicy{
+		Mode: "fixed", TrainerID: intPtr(7209), SecretID: intPtr(34107),
+		OriginalTrainer: "test", OriginalTrainerGender: intPtr(0),
+	}
+	fixed.Variants[0].Template.MetLocationEffective = intPtr(*fixed.Variants[0].Template.EggLocationSource + 3000)
+	fixed.Variants[0].Template.EggLocationEffective = nil
+	if err := validateGiftDefinition(fixed); err != nil {
+		t.Fatalf("Charmander-vector fixture must validate as never-shiny: %v", err)
+	}
+	fixed.Variants[0].Template.ShinyPolicy.Mode = "always"
+	if err := validateGiftDefinition(fixed); err == nil {
+		t.Error("Charmander-vector fixture with always-shiny policy must be rejected")
+	}
+}
+
+// The Ranger Manaphy Egg is a real scheduled distribution, not
+// only a synthetic fixture: one logical egg gift whose recipient
+// determines trainer, language, origin version, PID and IVs.
+func TestGiftCatalogIncludesRangerManaphyEgg(t *testing.T) {
+	catalog := mustGiftCatalog(t)
+	egg := catalogVariant(t, catalog, "ranger-manaphy-egg", "eng")
+	gift, ok := catalog.gifts["ranger-manaphy-egg"]
+	if !ok {
+		t.Fatal("catalog has no ranger-manaphy-egg gift")
+	}
+	if gift.Kind != "egg" || gift.GiftTypeDetail != "ManaphyEgg" {
+		t.Errorf("ranger egg kind/type = %q/%q, want egg/ManaphyEgg", gift.Kind, gift.GiftTypeDetail)
+	}
+	template := egg.variant.Template
+	if got := intPtrValue(t, template.SpeciesID); got != 490 {
+		t.Errorf("ranger egg species = %d, want Manaphy 490", got)
+	}
+	if template.IsEgg == nil || !*template.IsEgg {
+		t.Error("ranger egg template is not marked is_egg")
+	}
+	if template.OTPolicy == nil || template.OTPolicy.Mode != "recipient" {
+		t.Errorf("ranger egg trainer policy = %+v, want recipient", template.OTPolicy)
+	}
+	if template.LanguagePolicy == nil || template.LanguagePolicy.Value != "recipient" {
+		t.Errorf("ranger egg language policy = %+v, want recipient", template.LanguagePolicy)
+	}
+	if template.ShinyPolicy == nil || template.ShinyPolicy.Mode != "random" || template.IVPolicy == nil || template.IVPolicy.Mode != "random" {
+		t.Errorf("ranger egg shiny/iv = %+v/%+v, want random/random", template.ShinyPolicy, template.IVPolicy)
+	}
+	if template.PIDPolicy == nil || template.PIDPolicy.Mode != "random" || template.NaturePolicy == nil || template.NaturePolicy.Mode != "random" {
+		t.Errorf("ranger egg pid/nature = %+v/%+v, want random/random", template.PIDPolicy, template.NaturePolicy)
+	}
+	if template.EggLocationEffective == nil || *template.EggLocationEffective != 3001 {
+		t.Errorf("ranger egg location = %v, want 3001 (Ranger)", template.EggLocationEffective)
+	}
+	var snapshot map[string]any
+	if err := json.Unmarshal(egg.snapshot, &snapshot); err != nil {
+		t.Fatal(err)
+	}
+	policy, ok := snapshot["ability_policy"].(map[string]any)
+	if !ok || policy["mode"] != "any_12" || policy["ability_id"] != float64(67) {
+		t.Errorf("ranger egg ability policy = %v, want mode any_12 with ability_id 67 (Hydration)", snapshot["ability_policy"])
+	}
+	scheduled := false
+	for _, id := range catalog.revisions[len(catalog.revisions)-1].OrderedGiftIDs {
+		if id == "ranger-manaphy-egg" {
+			scheduled = true
+		}
+	}
+	if !scheduled {
+		t.Error("ranger-manaphy-egg is not in the active rotation")
 	}
 }
