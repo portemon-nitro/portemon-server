@@ -70,8 +70,8 @@ func TestFreshDatabaseHasAccountsSavesSchema(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if meta.SchemaVersion != 8 {
-		t.Fatalf("schema version = %d, want 8 with account moderation, gift receipt, exchange, and terminal migrations", meta.SchemaVersion)
+	if meta.SchemaVersion != 9 {
+		t.Fatalf("schema version = %d, want 9 with account moderation, gift receipt, exchange, terminal, and tower migrations", meta.SchemaVersion)
 	}
 }
 

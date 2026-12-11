@@ -357,38 +357,6 @@ func gtsChargesTx(ctx context.Context, tx *sql.Tx, accountID string) (int64, int
 	return accountListings + accountOps, globalListings + globalOps, nil
 }
 
-// gtsTotalChargesTx sums every charged domain for one account and
-// globally, mirroring the aggregate checkQuotasTx applies.
-func (s *Server) gtsTotalChargesTx(ctx context.Context, tx *sql.Tx, accountID string) (int64, int64, error) {
-	var accountSaves, globalSaves int64
-	if err := tx.QueryRowContext(ctx,
-		"SELECT COALESCE(SUM(length(payload)), 0) FROM save_versions WHERE account_id = ?", accountID).Scan(&accountSaves); err != nil {
-		return 0, 0, err
-	}
-	if err := tx.QueryRowContext(ctx,
-		"SELECT COALESCE(SUM(length(payload)), 0) FROM save_versions").Scan(&globalSaves); err != nil {
-		return 0, 0, err
-	}
-	tradeAccount, tradeGlobal, err := tradeChargesTx(ctx, tx, accountID)
-	if err != nil {
-		return 0, 0, err
-	}
-	giftAccount, giftGlobal, err := giftChargesTx(ctx, tx, accountID)
-	if err != nil {
-		return 0, 0, err
-	}
-	gtsAccount, gtsGlobal, err := gtsChargesTx(ctx, tx, accountID)
-	if err != nil {
-		return 0, 0, err
-	}
-	terminalAccount, terminalGlobal, err := terminalChargesTx(ctx, tx, accountID)
-	if err != nil {
-		return 0, 0, err
-	}
-	return accountSaves + tradeAccount + giftAccount + gtsAccount + terminalAccount,
-		globalSaves + tradeGlobal + giftGlobal + gtsGlobal + terminalGlobal, nil
-}
-
 // gtsStateInfo is the outstanding-listing projection shared by the
 // head guard, owner status, and the online state.
 type gtsStateInfo struct {

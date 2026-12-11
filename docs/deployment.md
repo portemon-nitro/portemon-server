@@ -122,6 +122,7 @@ refuses gracefully (`429`/`503`) instead of relying on OOM:
 | Default logical storage budget | 512 MiB | `internal/config` |
 | Terminal publications | 20 active per kind per account, 90-day retention, 256 KiB max canonical payload (512 KiB video request bodies) | `terminal_content.go` |
 | Terminal views / rankings / location | 1000 distinct viewers per item, 4096 viewer rows per account; 4 retained ranking weeks; one location row per account | `terminal_content.go`, `terminal_rankings.go` |
+| Wi-Fi tower challenges / teams | 1 open challenge per playthrough, 256 retained challenges and 20 active teams per account; 30-day challenge expiry, 90-day team visibility | `wifi_battle_tower.go` |
 | Physical free-space reserve | 32 MiB kept free (+ per-operation headroom; 4 MiB emergency floor for recovery only) | `saves.go` |
 
 Sample container ceilings (see `deploy/compose.example.yml`):

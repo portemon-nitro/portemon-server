@@ -165,13 +165,36 @@ account of the rules:
   banned-owned record is invisible before any purge runs.
   Publication rows are display data only and never carry the
   trade ledger or any ownership entitlement.
+- **Tower challenges and teams.** A rank row charges 1024
+  bytes; a challenge charges 4096 bytes plus its exact frozen
+  snapshot bytes, and while it is open it also carries the
+  reserved worst-case terminal growth (8 KiB result plus
+  16 KiB optional team), released at the terminal decision in
+  favour of the actual result bytes; a published team charges
+  4096 bytes plus its exact team and profile bytes. All of it
+  sits in the same account and aggregate budgets, summed once
+  into the shared aggregate. Creation is refused on quota or
+  physical reserve before any row lands; the terminal result
+  is pre-reserved, so it never fails on a new discretionary
+  charge, and rank update, optional publication (including
+  atomic oldest-team replacement at the twenty-team cap), and
+  the committed outcome land in one transaction. Open
+  challenges expire after thirty days with no inferred result;
+  terminal snapshots are pruned thirty days past terminal and
+  retained as digest-plus-outcome summaries for ninety days in
+  total, and expired teams stop being visible at ninety days.
+  Frozen snapshots are private entitlements: a publisher ban
+  hides the team from selection, counts, and leaders but never
+  rewrites a downloaded snapshot, and an old-epoch open
+  challenge after restore is indeterminate until explicitly
+  abandoned.
 - **Physical reserve.** The same admission predicate charges
   worst-case growth headroom against a 32 MiB free-space floor
   for *every* persistent-growth path: new accounts/devices and
   pairings, pairing claims, new friend edges, playthrough
   identities, save versions, trade reservations/offers, gift receipts,
-  and new terminal publications, views, ranking contributions,
-  and location rows.
+  new terminal publications, views, ranking contributions,
+  location rows, and tower challenges.
   Account recovery deliberately uses a smaller 4 MiB emergency
   floor; revocation and terminal trade transitions are never
   reserve-gated. The floor is a documented minimum safety

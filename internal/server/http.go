@@ -122,7 +122,7 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request) {
 				Commit:    s.build.Commit,
 				SourceURL: s.build.SourceURL,
 			},
-			Features: []string{"presence", "facilities", "recruitment", "negotiation", "events", "trades", "battles", "moderation", "mystery_gift", "gts", "global_terminal"},
+			Features: []string{"presence", "facilities", "recruitment", "negotiation", "events", "trades", "battles", "moderation", "mystery_gift", "gts", "global_terminal", "wifi_battle_tower"},
 		})
 	default:
 		s.writeError(rec, r, notFoundError())
@@ -817,6 +817,55 @@ func (s *Server) routeFeature(w http.ResponseWriter, r *http.Request) bool {
 		default:
 			s.methodNotAllowed(w, r, "GET, PUT")
 		}
+		return true
+	case len(rest) == 2 && rest[0] == "wifi-tower" && rest[1] == "rooms":
+		if r.Method != http.MethodGet {
+			s.methodNotAllowed(w, r, http.MethodGet)
+			return true
+		}
+		s.listTowerRooms(w, r)
+		return true
+	case len(rest) == 2 && rest[0] == "wifi-tower" && rest[1] == "leaders":
+		if r.Method != http.MethodGet {
+			s.methodNotAllowed(w, r, http.MethodGet)
+			return true
+		}
+		s.listTowerLeaders(w, r)
+		return true
+	case len(rest) == 3 && rest[0] == "playthroughs" && rest[2] == "wifi-tower":
+		if r.Method != http.MethodGet {
+			s.methodNotAllowed(w, r, http.MethodGet)
+			return true
+		}
+		s.getTowerState(w, r, rest[1])
+		return true
+	case len(rest) == 4 && rest[0] == "playthroughs" && rest[2] == "wifi-tower" && rest[3] == "challenges":
+		if r.Method != http.MethodPost {
+			s.methodNotAllowed(w, r, http.MethodPost)
+			return true
+		}
+		s.createTowerChallenge(w, r, rest[1])
+		return true
+	case len(rest) == 3 && rest[0] == "wifi-tower" && rest[1] == "challenges":
+		if r.Method != http.MethodGet {
+			s.methodNotAllowed(w, r, http.MethodGet)
+			return true
+		}
+		s.getTowerChallenge(w, r, rest[2])
+		return true
+	case len(rest) == 4 && rest[0] == "wifi-tower" && rest[1] == "challenges" && rest[3] == "result":
+		if r.Method != http.MethodPost {
+			s.methodNotAllowed(w, r, http.MethodPost)
+			return true
+		}
+		s.submitTowerResult(w, r, rest[2])
+		return true
+	case len(rest) == 4 && rest[0] == "wifi-tower" && rest[1] == "challenges" && rest[3] == "abandon":
+		if r.Method != http.MethodPost {
+			s.methodNotAllowed(w, r, http.MethodPost)
+			return true
+		}
+		s.abandonTowerChallenge(w, r, rest[2])
 		return true
 	case len(rest) == 3 && rest[0] == "sessions" && rest[2] == "trades":
 		if r.Method != http.MethodPost {

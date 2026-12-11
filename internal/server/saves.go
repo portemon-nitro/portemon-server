@@ -371,6 +371,41 @@ func (s *Server) checkEmergencyReserve() error {
 	return nil
 }
 
+// domainChargesTx sums the logical storage charge of every
+// charged domain for one account and globally: save payloads,
+// synchronous trades, gift receipts, exchange rows (including
+// held listing reserves), terminal publications and views, and
+// tower ranks, challenges, and teams. It is the single aggregate
+// the quota check and admission projections compare with the
+// account cap and the configured budget.
+func domainChargesTx(ctx context.Context, tx *sql.Tx, accountID string) (int64, int64, error) {
+	var accountBytes, globalBytes int64
+	if err := tx.QueryRowContext(ctx,
+		"SELECT COALESCE(SUM(length(payload)), 0) FROM save_versions WHERE account_id = ?", accountID).Scan(&accountBytes); err != nil {
+		return 0, 0, err
+	}
+	if err := tx.QueryRowContext(ctx,
+		"SELECT COALESCE(SUM(length(payload)), 0) FROM save_versions").Scan(&globalBytes); err != nil {
+		return 0, 0, err
+	}
+	charges := []func(context.Context, *sql.Tx, string) (int64, int64, error){
+		tradeChargesTx,
+		giftChargesTx,
+		gtsChargesTx,
+		terminalChargesTx,
+		towerChargesTx,
+	}
+	for _, charge := range charges {
+		account, global, err := charge(ctx, tx, accountID)
+		if err != nil {
+			return 0, 0, err
+		}
+		accountBytes += account
+		globalBytes += global
+	}
+	return accountBytes, globalBytes, nil
+}
+
 func (s *Server) checkQuotasTx(ctx context.Context, tx *sql.Tx, accountID string, budget int64) error {
 	// Physical admission: never let logical charges consume the
 	// reserve needed for WAL, terminal transactions, and
@@ -378,44 +413,14 @@ func (s *Server) checkQuotasTx(ctx context.Context, tx *sql.Tx, accountID string
 	if err := s.checkPhysicalReserve(); err != nil {
 		return err
 	}
-	var accountBytes sql.NullInt64
-	if err := tx.QueryRowContext(ctx,
-		"SELECT COALESCE(SUM(length(payload)), 0) FROM save_versions WHERE account_id = ?", accountID).Scan(&accountBytes); err != nil {
+	accountBytes, globalBytes, err := domainChargesTx(ctx, tx, accountID)
+	if err != nil {
 		return err
 	}
-	tradeAccountCharge, tradeGlobalCharge, tradeErr := tradeChargesTx(ctx, tx, accountID)
-	if tradeErr != nil {
-		return tradeErr
-	}
-	accountBytes.Int64 += tradeAccountCharge
-	giftAccountCharge, giftGlobalCharge, giftErr := giftChargesTx(ctx, tx, accountID)
-	if giftErr != nil {
-		return giftErr
-	}
-	accountBytes.Int64 += giftAccountCharge
-	gtsAccountCharge, gtsGlobalCharge, gtsErr := gtsChargesTx(ctx, tx, accountID)
-	if gtsErr != nil {
-		return gtsErr
-	}
-	accountBytes.Int64 += gtsAccountCharge
-	terminalAccountCharge, terminalGlobalCharge, terminalErr := terminalChargesTx(ctx, tx, accountID)
-	if terminalErr != nil {
-		return terminalErr
-	}
-	accountBytes.Int64 += terminalAccountCharge
-	if accountBytes.Int64 > maxAccountPayload {
+	if accountBytes > maxAccountPayload {
 		return quotaError("account save payload limit reached")
 	}
-	var totalBytes sql.NullInt64
-	if err := tx.QueryRowContext(ctx,
-		"SELECT COALESCE(SUM(length(payload)), 0) FROM save_versions").Scan(&totalBytes); err != nil {
-		return err
-	}
-	totalBytes.Int64 += tradeGlobalCharge
-	totalBytes.Int64 += giftGlobalCharge
-	totalBytes.Int64 += gtsGlobalCharge
-	totalBytes.Int64 += terminalGlobalCharge
-	if totalBytes.Int64 > budget {
+	if globalBytes > budget {
 		return quotaError("storage budget reached")
 	}
 	return nil

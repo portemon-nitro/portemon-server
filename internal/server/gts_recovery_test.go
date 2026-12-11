@@ -594,26 +594,31 @@ func TestGTSQuotaAndModeration(t *testing.T) {
 	}
 }
 
-// The deposit projection reserve must be measured against the
-// full shared aggregate, including charges from domains added
-// after the exchange ledger: a published terminal video counts
-// toward the totals the projection compares with the budget.
-func TestGTSDepositProjectionCountsTerminalCharges(t *testing.T) {
+// The shared aggregate must include charges from every domain:
+// a published terminal video and a published tower team both
+// count toward the totals the quota check compares with the
+// account cap and the configured budget.
+func TestGTSAggregateChargesIncludeTerminalAndTower(t *testing.T) {
 	h := startSvc(t, t.TempDir(), nil)
 	seller := mustCreateAccount(t, h, "ProjSeller", "proj-seller-phone")
 	replay := terminalReplay("projection", false, false)
 	body := terminalVideoBody(t, uuidpkg.New().String(), "ProjSeller", 1, 2, "colosseum", []int{25, 133}, replay)
 	status, data := terminalPost(t, h, seller.DeviceToken, "/v1/terminal/videos", body)
 	expectStatus(t, "publish projection video", status, http.StatusCreated, data)
+	towerPublish(t, h, seller, uuidpkg.New().String(), "ProjSeller", 1, 1, 7, [3]int{25, 133, 6})
 
-	var accountTotal, globalTotal, terminalAccount, terminalGlobal int64
+	var accountTotal, globalTotal, terminalAccount, terminalGlobal, towerAccount, towerGlobal int64
 	err := store.Write(context.Background(), h.db, func(tx *sql.Tx) error {
 		var err error
-		accountTotal, globalTotal, err = h.srv.gtsTotalChargesTx(context.Background(), tx, seller.AccountID)
+		accountTotal, globalTotal, err = domainChargesTx(context.Background(), tx, seller.AccountID)
 		if err != nil {
 			return err
 		}
 		terminalAccount, terminalGlobal, err = terminalChargesTx(context.Background(), tx, seller.AccountID)
+		if err != nil {
+			return err
+		}
+		towerAccount, towerGlobal, err = towerChargesTx(context.Background(), tx, seller.AccountID)
 		return err
 	})
 	if err != nil {
@@ -622,8 +627,8 @@ func TestGTSDepositProjectionCountsTerminalCharges(t *testing.T) {
 	if terminalAccount == 0 || terminalGlobal == 0 {
 		t.Fatalf("terminal charges = %d/%d, want nonzero", terminalAccount, terminalGlobal)
 	}
-	if accountTotal < terminalAccount || globalTotal < terminalGlobal {
-		t.Fatalf("deposit projection totals = %d/%d, want at least the terminal charges %d/%d",
-			accountTotal, globalTotal, terminalAccount, terminalGlobal)
+	if accountTotal < terminalAccount+towerAccount || globalTotal < terminalGlobal+towerGlobal {
+		t.Fatalf("shared aggregate totals = %d/%d, want at least terminal %d/%d plus tower %d/%d",
+			accountTotal, globalTotal, terminalAccount, terminalGlobal, towerAccount, towerGlobal)
 	}
 }

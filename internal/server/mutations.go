@@ -119,6 +119,7 @@ func (s *Server) runDurableCleanup() {
 		}
 	}
 	s.runTerminalCleanup(ctx)
+	s.runTowerCleanup(ctx)
 }
 
 // writeMutationReply commits the error mapping for a writeOnce call:

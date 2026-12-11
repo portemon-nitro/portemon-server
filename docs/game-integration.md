@@ -287,6 +287,51 @@ publishes or views terminal content must:
 Publications never affect ownership: viewing, saving, or
 ranking changes no trade sequence and grants no record.
 
+## Asynchronous Wi-Fi Battle Tower
+
+A client that plays tower rooms must:
+
+- register the playthrough identity with an explicit challenge
+  creation (the state read creates nothing); the server needs
+  no cloud save bytes for any tower operation and no tower
+  operation reads or writes save payloads;
+- resolve each `sample` entry's `sample_index` (0..6) against
+  the first seven trainers of its local sample-room data, in
+  order. There is no server-side sample content to download:
+  an empty or sparse deployment is a normal cold start, not an
+  error, and the client must be able to play all seven sample
+  entries;
+- reconstruct opponents from the typed published entries
+  alone (species, form, level, moves, held item, nature, IVs,
+  EVs, ability slot, gender, shiny, friendship, nickname, OT
+  name, PID, trainer id, and any phrase ids). Move PP and the
+  concrete ability are derived client-side from the move ids,
+  species, and ability slot; the server sends no opaque team
+  bytes to decode. Verify `team_sha256` against the canonical
+  team record before play;
+- verify the challenge `snapshot_sha256` before submitting a
+  result and submit the exact digest of the frozen snapshot
+  actually played. The server refuses any other digest and
+  never re-rolls a room on a lost response: an exact create
+  retry returns the same frozen challenge;
+- run all seven battles locally (the server simulates nothing
+  and awards no battle points), keep local streaks and rewards
+  local, and treat a submitted result as a claim: the server
+  records wins, applies this service's rank policy, and
+  optionally publishes the submitted team. Not submitting is
+  always allowed and changes no server rank;
+- publish a team only as part of a completed ranked result,
+  with the team's monsters at level 50. A published team is
+  opponent data for other clients, not a transferable record;
+- handle the lifecycle states explicitly: an expired challenge
+  (thirty days) frees the slot with no result inferred, a
+  pruned terminal snapshot (`snapshot_expired`) cannot be
+  replayed, and after a restore an old open challenge is
+  indeterminate — abandon it explicitly, then download a new
+  room. Never treat a `404`/`409` refusal as evidence a result
+  was recorded; committed results are replayable by exact
+  retry from any of the account's current devices.
+
 ## Battles
 
 The server battle relay is complete and exercised by synthetic

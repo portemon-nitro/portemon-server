@@ -901,6 +901,129 @@ totals there too.
   A publication's profile location is exactly what its
   uploader submitted. The location row charges 1024 bytes.
 
+## Wi-Fi Battle Tower rooms
+
+Players download a frozen seven-opponent room, play it locally
+against the game's own tower opponents, and may optionally
+submit the outcome. The server never runs a battle, awards
+battle points, or checks a claimed score; a submitted result is
+a claim recorded against the frozen snapshot. `/v1/info` lists
+`wifi_battle_tower` in `features`. Example payloads live under
+`testdata/protocol/wifi-tower/` (the result fixture's
+`__SNAPSHOT_SHA256__` placeholder is replaced with the digest of
+the challenge created in the same session).
+
+Ranks run 1..10 and each rank holds fifty virtual rooms
+(1..50); HeartGold and SoulSilver share one pool. A
+playthrough's rank starts at 1. The adapted rank policy is:
+seven wins promote one rank (capped at 10), two or fewer wins
+demote one rank (floored at 1), and three to six wins keep the
+rank. This is this service's documented policy, not a
+reconstruction of any earlier service's ranking algorithm.
+
+- `GET /v1/playthroughs/{id}/wifi-tower` (Bearer) returns the
+  playthrough's current `rank` and `current_challenge_id`
+  (null when none is open). An identity that has never created
+  a challenge is `404`; the read creates nothing.
+- `GET /v1/wifi-tower/rooms?rank=N` returns all fifty rooms
+  with the count of eligible published teams in each.
+  `GET /v1/wifi-tower/leaders?rank=N` returns at most thirty
+  room leaders (wins = 7 only; earliest achieved wins a room,
+  then team id), each with room, rank, wins, team id, the
+  publisher's public trainer profile (its `report_ref` is the
+  only attribution), and the team's species list. An empty
+  rank returns no leaders; none are fabricated.
+- `POST /v1/playthroughs/{id}/wifi-tower/challenges`
+  `{challenge_id, game_id, rank, room, mode}` (Bearer + epoch;
+  `challenge_id` must equal the `Idempotency-Key`) freezes a
+  challenge and returns `201`. `mode` is `ranked` or
+  `practice`. A ranked creation must name the playthrough's
+  current rank (`409 tower_rank_changed` otherwise); practice
+  may name any rank and room. Only one challenge is open per
+  playthrough (`409 tower_challenge_active`). No cloud save
+  bytes are needed or read.
+- `GET /v1/wifi-tower/challenges/{id}` (Bearer, owner only)
+  returns the exact frozen snapshot. Other accounts get
+  `404`.
+- `POST /v1/wifi-tower/challenges/{id}/result`
+  `{snapshot_sha256, wins, completed, publish, profile?, team?}`
+  (Bearer + epoch + key) records the outcome once and returns
+  `{challenge_id, wins, old_rank, new_rank, published_team_id,
+  completed_at}`. `wins` is 0..7 and `completed` must be true.
+  With `publish: false`, `profile` and `team` must be absent;
+  practice results never publish and never move rank. A
+  publishing result must be ranked and carries the shared
+  trainer profile plus a typed team (below). An exact replay
+  (same key and same request) returns the committed outcome;
+  changed bytes under the same key are `409
+  idempotency_conflict`, and any second decision is `409
+  tower_challenge_closed`.
+- `POST /v1/wifi-tower/challenges/{id}/abandon` `{}` (Bearer +
+  epoch + key) closes an open challenge with no rank change;
+  an exact retry returns the same closed challenge.
+
+Each frozen snapshot holds exactly seven ordered entries. A
+`published` entry is `{kind, team_id, profile, team,
+team_sha256}` copied from another account's eligible team in
+the requested room at download time; candidates are the newest
+teams in the room, deduplicated by publisher account (the
+requester's own teams and banned publishers' teams are
+excluded), ordered by a deterministic digest of the challenge
+and team ids, capped at seven. Remaining slots are `sample`
+entries `{kind:"sample", sample_index}` using the lowest
+unused indices in 0..6. A sample index names the sample-room
+trainer at that position in the client's local sample data, in
+order; the server stores no sample team bytes and invents no
+human records to fill a sparse room. `snapshot_sha256` is the
+SHA-256 of the canonical entries array and never changes for a
+retained challenge: later publications, replacements, and
+publisher bans do not rewrite a frozen snapshot, although
+banned teams disappear from new downloads, room counts, and
+leader lists.
+
+An open challenge expires thirty days after creation; expiry
+frees the slot with no inferred result. Terminal snapshots are
+retained for thirty days past the terminal decision, then
+pruned to the digest and outcome summary (reads then carry
+`snapshot_expired: true`) for ninety days in total. After a
+disaster restore, committed results remain readable and
+replayable, while an open challenge from the lost epoch
+reports `409 tower_indeterminate` and refuses results until
+the owner explicitly abandons it; no result is ever inferred.
+An unknown, expired, or pruned-away challenge is never proof
+of a result (`404 tower_unknown`).
+
+A published tower team is
+`{schema:"gen4-tower-team-v1", mons:[...]}` with exactly three
+monsters. Each monster carries `species` (1..493, distinct
+across the team), `form`, `level` (exactly 50), `moves`
+(exactly four ids, zero only as trailing unused slots, at
+least one nonzero), `held_item` (distinct when nonzero),
+`nature` (0..24), `ivs` and `evs` (six each; IVs 0..31, EVs
+0..255 with a total of at most 510), `ability_slot` (0 or 1),
+`gender` (`male`, `female`, or `genderless`), `shiny`,
+`friendship` (0..255), `nickname` and `ot_name` (bounded
+display names, no controls), `pid` and `trainer_id` (uint32),
+and optional structured phrase ids (`intro_phrase_id`,
+`win_phrase_id`, `loss_phrase_id`). Teams are typed data only
+— no opaque bytes. Publication happens only inside a ranked
+result: one active team per publisher, playthrough, rank, and
+room, at most twenty active teams per account (a new
+publication at the cap replaces the oldest own team in the
+same transaction), visible for ninety days. Teams are display
+and local-battle data, never collectible records; publishing
+moves no ownership and no trade sequence.
+
+Storage charges (shared account and aggregate budgets): 1024
+bytes per rank row, 4096 bytes plus exact snapshot bytes per
+challenge, 4096 bytes plus exact team and profile bytes per
+published team. Creating a challenge additionally reserves
+the maximum result (8 KiB) and optional team (16 KiB) growth
+and passes the physical free-space reserve; the terminal
+result itself is never refused a new discretionary charge, so
+rank update, optional publication, and the committed outcome
+land atomically or not at all.
+
 ## Rate limits
 
 Credential issuance, recovery, and pairing creation share 5 per minute
@@ -947,4 +1070,6 @@ after ten idle minutes.
 `gts_mismatch` (409), `gts_indeterminate` (409), `gts_unknown`
 (409), and `transfer_protocol_required` (409),
 `ranking_week_changed` (409), and `ranking_group_changed`
-(409).
+(409), `tower_challenge_active` (409),
+`tower_rank_changed` (409), `tower_challenge_closed` (409),
+`tower_indeterminate` (409), and `tower_unknown` (404).
