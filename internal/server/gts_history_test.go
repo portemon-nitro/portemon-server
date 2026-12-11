@@ -1,0 +1,184 @@
+package server
+
+import (
+	"context"
+	"encoding/json/v2"
+	"net/http"
+	"strings"
+	"testing"
+
+	uuidpkg "github.com/portemon-nitro/portemon-server/internal/uuid"
+)
+
+// Characterization tests for the unified transfer-history read:
+// byte-capped paging and fail-closed handling of corrupt merged
+// sequences. These pin the behavior the ordered-union rewrite of
+// listGTSTransfers must preserve exactly.
+
+func seedHistoryPlaythrough(t *testing.T, h *svcHandle, owner accountResponse) string {
+	t.Helper()
+	playthroughID := uuidpkg.New().String()
+	mustPutSave(t, h, owner, playthroughID, randomKey(t), saveBody(t, "0", "0", []byte("history-seed")))
+	return playthroughID
+}
+
+func seedGTSOperation(t *testing.T, h *svcHandle, accountID, playthroughID string, seq int64, decision []byte) {
+	t.Helper()
+	zeros := make([]byte, 32)
+	if _, err := h.db.ExecContext(context.Background(),
+		`INSERT INTO gts_operations (id, account_id, playthrough_id, creation_epoch, kind, listing_id,
+			request_sha256, state, expected_seq, resulting_seq, decision, decision_sha256, created_at)
+		 VALUES (?, ?, ?, ?, 'deposit', NULL, ?, 'committed', ?, ?, ?, ?, 0)`,
+		uuidpkg.New().String(), accountID, playthroughID, h.epoch, zeros, seq-1, seq, decision, zeros); err != nil {
+		t.Fatalf("seed gts operation seq %d: %v", seq, err)
+	}
+}
+
+func seedDirectParticipant(t *testing.T, h *svcHandle, owner accountResponse, playthroughID string, seq int64) {
+	t.Helper()
+	ctx := context.Background()
+	tradeID := uuidpkg.New().String()
+	zeros := make([]byte, 32)
+	if _, err := h.db.ExecContext(ctx,
+		`INSERT INTO trades (id, service_id, creation_epoch, session_id, contract_id, contract_json, revision, state, created_at, expires_at)
+		 VALUES (?, 'svc', ?, 'sess', 'contract', X'7b7d', 0, 'committed', 0, 0)`,
+		tradeID, h.epoch); err != nil {
+		t.Fatalf("seed trade: %v", err)
+	}
+	if _, err := h.db.ExecContext(ctx,
+		`INSERT INTO trade_participants (trade_id, seat, account_id, device_id, playthrough_id, participant_id,
+			party_revision, local_save_sha256, expected_trade_seq, resulting_trade_seq)
+		 VALUES (?, 0, ?, ?, ?, 'participant', 1, ?, 0, ?)`,
+		tradeID, owner.AccountID, owner.DeviceID, playthroughID, zeros, seq); err != nil {
+		t.Fatalf("seed direct participant seq %d: %v", seq, err)
+	}
+}
+
+func setHistoryHead(t *testing.T, h *svcHandle, accountID, playthroughID string, head int64) {
+	t.Helper()
+	if _, err := h.db.ExecContext(context.Background(),
+		"UPDATE playthroughs SET trade_seq = ? WHERE account_id = ? AND playthrough_id = ?",
+		head, accountID, playthroughID); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The encoded page never exceeds the outcome body cap: entries
+// that do not fit are left for the next page via next_after, and
+// paging resumes contiguously.
+func TestGTSHistoryPageRespectsResponseByteCap(t *testing.T) {
+	h := startSvc(t, t.TempDir(), nil)
+	owner := mustCreateAccount(t, h, "HistCap", "hist-cap-phone")
+	playthroughID := seedHistoryPlaythrough(t, h, owner)
+
+	bigDecision := func(label string) []byte {
+		body, err := json.Marshal(map[string]any{"label": label, "padding": strings.Repeat("x", 90_000)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return body
+	}
+	for seq := int64(1); seq <= 3; seq++ {
+		seedGTSOperation(t, h, owner.AccountID, playthroughID, seq, bigDecision("big"))
+	}
+	setHistoryHead(t, h, owner.AccountID, playthroughID, 3)
+
+	status, data, page := gtsTransfers(t, h, owner.DeviceToken, playthroughID, "?limit=50")
+	expectStatus(t, "capped first page", status, http.StatusOK, data)
+	if len(page.Entries) != 2 {
+		t.Fatalf("capped page entries = %d, want 2 fitting under the body cap (body %d bytes)", len(page.Entries), len(data))
+	}
+	if page.Entries[0].ResultingTradeSeq != "1" || page.Entries[1].ResultingTradeSeq != "2" {
+		t.Fatalf("capped page seqs = %q,%q, want 1,2", page.Entries[0].ResultingTradeSeq, page.Entries[1].ResultingTradeSeq)
+	}
+	if page.NextAfter == nil || *page.NextAfter != "2" {
+		t.Fatalf("capped page next_after = %v, want \"2\"", page.NextAfter)
+	}
+
+	status, data, page = gtsTransfers(t, h, owner.DeviceToken, playthroughID, "?after=2&limit=50")
+	expectStatus(t, "page after cap", status, http.StatusOK, data)
+	if len(page.Entries) != 1 || page.Entries[0].ResultingTradeSeq != "3" {
+		t.Fatalf("after-cap page = %+v, want only seq 3", page.Entries)
+	}
+	if page.NextAfter != nil {
+		t.Fatalf("final page next_after = %q, want null", *page.NextAfter)
+	}
+
+	status, data, page = gtsTransfers(t, h, owner.DeviceToken, playthroughID, "?after=3&limit=50")
+	expectStatus(t, "page past head", status, http.StatusOK, data)
+	if len(page.Entries) != 0 || page.CurrentTradeSeq != "3" || page.NextAfter != nil {
+		t.Fatalf("past-head page = %+v seq=%q next=%v, want empty at head 3", page.Entries, page.CurrentTradeSeq, page.NextAfter)
+	}
+}
+
+// A merged history that is not exactly 1..current_seq fails
+// closed with unavailable: a gap, an entry beyond the head, or a
+// cross-domain duplicate can never yield a silently shortened or
+// skewed history.
+func TestGTSHistoryCorruptionFailsClosed(t *testing.T) {
+	smallDecision := []byte(`{"label":"small"}`)
+	cases := []struct {
+		name   string
+		head   int64
+		seed   func(t *testing.T, h *svcHandle, owner accountResponse, playthroughID string)
+		headAt int64
+	}{
+		{
+			name: "gap",
+			seed: func(t *testing.T, h *svcHandle, owner accountResponse, pt string) {
+				seedGTSOperation(t, h, owner.AccountID, pt, 1, smallDecision)
+				seedGTSOperation(t, h, owner.AccountID, pt, 3, smallDecision)
+			},
+			headAt: 2,
+		},
+		{
+			name: "entry beyond head",
+			seed: func(t *testing.T, h *svcHandle, owner accountResponse, pt string) {
+				seedGTSOperation(t, h, owner.AccountID, pt, 1, smallDecision)
+				seedGTSOperation(t, h, owner.AccountID, pt, 2, smallDecision)
+			},
+			headAt: 1,
+		},
+		{
+			name: "missing entry",
+			seed: func(t *testing.T, h *svcHandle, owner accountResponse, pt string) {
+				seedGTSOperation(t, h, owner.AccountID, pt, 1, smallDecision)
+			},
+			headAt: 2,
+		},
+		{
+			name: "duplicate across domains compensates count",
+			seed: func(t *testing.T, h *svcHandle, owner accountResponse, pt string) {
+				seedGTSOperation(t, h, owner.AccountID, pt, 1, smallDecision)
+				seedDirectParticipant(t, h, owner, pt, 1)
+				seedDirectParticipant(t, h, owner, pt, 1)
+			},
+			headAt: 3,
+		},
+		{
+			name: "duplicate within direct branch",
+			seed: func(t *testing.T, h *svcHandle, owner accountResponse, pt string) {
+				seedDirectParticipant(t, h, owner, pt, 1)
+				seedDirectParticipant(t, h, owner, pt, 1)
+				seedGTSOperation(t, h, owner.AccountID, pt, 2, smallDecision)
+			},
+			headAt: 3,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := startSvc(t, t.TempDir(), nil)
+			owner := mustCreateAccount(t, h, "HistCorrupt", "hist-corrupt-phone")
+			playthroughID := seedHistoryPlaythrough(t, h, owner)
+			tc.seed(t, h, owner, playthroughID)
+			setHistoryHead(t, h, owner.AccountID, playthroughID, tc.headAt)
+			status, data, _ := gtsTransfers(t, h, owner.DeviceToken, playthroughID, "?limit=50")
+			if status != http.StatusServiceUnavailable {
+				t.Fatalf("corrupt history (%s) = %d (%s), want 503 fail-closed", tc.name, status, data)
+			}
+			if code := errorBodyOf(t, data).Code; code != "unavailable" {
+				t.Fatalf("corrupt history (%s) code = %q, want unavailable", tc.name, code)
+			}
+		})
+	}
+}

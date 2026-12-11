@@ -1518,179 +1518,92 @@ func (s *Server) listGTSTransfers(w http.ResponseWriter, r *http.Request, playth
 				slog.String("request_id", requestIDFrom(r)), slog.String("error", err.Error()))
 			return gtsTransfersResponse{}, unavailableError()
 		}
-		// Sequence-only scan first: verify the merged history is
-		// exactly 1..currentSeq without loading decision blobs for
-		// entries outside the requested page. A gap or duplicate is
-		// an invariant failure, never a silently shortened history.
-		// Rows are fully consumed and closed before any follow-up
-		// query on the one connection.
-		scanSeqs := func(query string) ([]int64, error) {
-			rows, err := tx.QueryContext(ctx, query, p.accountID, playthroughID)
-			if err != nil {
-				return nil, err
-			}
-			var seqs []int64
-			for rows.Next() {
-				var seq int64
-				if scanErr := rows.Scan(&seq); scanErr != nil {
-					_ = rows.Close()
-					return nil, scanErr
-				}
-				seqs = append(seqs, seq)
-			}
-			if err := rows.Err(); err != nil {
-				_ = rows.Close()
-				return nil, err
-			}
-			if err := rows.Close(); err != nil {
-				return nil, err
-			}
-			return seqs, nil
-		}
-		seqFilter := `WHERE account_id = ? AND playthrough_id = ? AND resulting_trade_seq IS NOT NULL`
-		directSeqs, seqErr := scanSeqs(`SELECT resulting_trade_seq FROM trade_participants ` + seqFilter + ` ORDER BY resulting_trade_seq ASC`)
-		if seqErr != nil {
+		// Scalar aggregate over the union proves the merged
+		// history is exactly 1..currentSeq (an empty history is
+		// valid when the head is 0): both the row count and the
+		// distinct-sequence count must equal the head, with min 1
+		// and max the head. UNION ALL (never UNION) keeps
+		// cross-domain duplicates visible to COUNT DISTINCT
+		// instead of collapsing them: a gap, a duplicate with a
+		// compensating count, or an entry beyond the head all
+		// fail this proof and close the read unavailable.
+		var entryCount, distinctCount, minSeq, maxSeq int64
+		err = tx.QueryRowContext(ctx,
+			`SELECT COUNT(*), COUNT(DISTINCT seq), COALESCE(MIN(seq), 0), COALESCE(MAX(seq), 0)
+			 FROM (
+				SELECT resulting_trade_seq AS seq FROM trade_participants
+				 WHERE account_id = ? AND playthrough_id = ? AND resulting_trade_seq IS NOT NULL
+				UNION ALL
+				SELECT resulting_seq AS seq FROM gts_operations
+				 WHERE account_id = ? AND playthrough_id = ? AND resulting_seq IS NOT NULL)`,
+			p.accountID, playthroughID, p.accountID, playthroughID).
+			Scan(&entryCount, &distinctCount, &minSeq, &maxSeq)
+		if err != nil {
 			s.log.Error("list transfer history failed",
-				slog.String("request_id", requestIDFrom(r)), slog.String("error", seqErr.Error()))
+				slog.String("request_id", requestIDFrom(r)), slog.String("error", err.Error()))
 			return gtsTransfersResponse{}, unavailableError()
 		}
-		gtsSeqs, seqErr := scanSeqs(`SELECT resulting_seq FROM gts_operations WHERE account_id = ? AND playthrough_id = ? AND resulting_seq IS NOT NULL ORDER BY resulting_seq ASC`)
-		if seqErr != nil {
-			s.log.Error("list transfer history failed",
-				slog.String("request_id", requestIDFrom(r)), slog.String("error", seqErr.Error()))
-			return gtsTransfersResponse{}, unavailableError()
-		}
-		mergedSeqs := make([]int64, 0, len(directSeqs)+len(gtsSeqs))
-		di, gi := 0, 0
-		for di < len(directSeqs) || gi < len(gtsSeqs) {
-			switch {
-			case gi >= len(gtsSeqs) || (di < len(directSeqs) && directSeqs[di] < gtsSeqs[gi]):
-				mergedSeqs = append(mergedSeqs, directSeqs[di])
-				di++
-			case di >= len(directSeqs) || gtsSeqs[gi] < directSeqs[di]:
-				mergedSeqs = append(mergedSeqs, gtsSeqs[gi])
-				gi++
-			default:
-				s.log.Error("transfer history sequence conflict",
-					slog.String("request_id", requestIDFrom(r)),
-					slog.String("error", fmt.Sprintf("duplicate resulting sequence %d", directSeqs[di])))
-				return gtsTransfersResponse{}, unavailableError()
-			}
-		}
-		if int64(len(mergedSeqs)) != currentSeq {
+		if entryCount != currentSeq || distinctCount != currentSeq ||
+			(currentSeq > 0 && (minSeq != 1 || maxSeq != currentSeq)) {
 			s.log.Error("transfer history sequence conflict",
 				slog.String("request_id", requestIDFrom(r)),
-				slog.String("error", fmt.Sprintf("history has %d entries for head %d", len(mergedSeqs), currentSeq)))
+				slog.String("error", fmt.Sprintf("history count=%d distinct=%d min=%d max=%d for head %d",
+					entryCount, distinctCount, minSeq, maxSeq, currentSeq)))
 			return gtsTransfersResponse{}, unavailableError()
 		}
-		for idx, seq := range mergedSeqs {
-			if seq != int64(idx)+1 {
-				s.log.Error("transfer history sequence conflict",
-					slog.String("request_id", requestIDFrom(r)),
-					slog.String("error", fmt.Sprintf("history sequence %d at position %d", seq, idx+1)))
-				return gtsTransfersResponse{}, unavailableError()
-			}
+		// One ordered, bounded page of identities from the same
+		// union: each branch is limited on its indexed sequence
+		// (the first `limit` candidates per domain always suffice
+		// for the first `limit` merged entries) and the outer
+		// LIMIT bounds the page. Decision payloads are fetched
+		// below only for entries this page actually emits.
+		type transferRef struct {
+			seq   int64
+			kind  string
+			refID string
 		}
-		// Load full rows only for the (after, hi] window this page
-		// can emit; decision blobs outside it stay in the database.
-		hi := currentSeq
-		if after < currentSeq && limit < currentSeq-after {
-			hi = after + limit
-		}
-		type directRef struct {
-			seq     int64
-			tradeID string
-		}
-		var directRefs []directRef
 		rows, err := tx.QueryContext(ctx,
-			`SELECT resulting_trade_seq, trade_id FROM trade_participants
-		 WHERE account_id = ? AND playthrough_id = ? AND resulting_trade_seq IS NOT NULL
-		 AND resulting_trade_seq > ? AND resulting_trade_seq <= ?
-		 ORDER BY resulting_trade_seq ASC`,
-			p.accountID, playthroughID, after, hi)
+			`SELECT seq, kind, ref_id FROM (
+				SELECT seq, kind, ref_id FROM (
+					SELECT resulting_trade_seq AS seq, 'direct_trade' AS kind, trade_id AS ref_id
+					 FROM trade_participants
+					 WHERE account_id = ? AND playthrough_id = ? AND resulting_trade_seq IS NOT NULL AND resulting_trade_seq > ?
+					 ORDER BY resulting_trade_seq ASC LIMIT ?)
+				UNION ALL
+				SELECT seq, kind, ref_id FROM (
+					SELECT resulting_seq AS seq, 'gts_' || kind AS kind, id AS ref_id
+					 FROM gts_operations
+					 WHERE account_id = ? AND playthrough_id = ? AND resulting_seq IS NOT NULL AND resulting_seq > ?
+					 ORDER BY resulting_seq ASC LIMIT ?))
+			 ORDER BY seq ASC LIMIT ?`,
+			p.accountID, playthroughID, after, limit,
+			p.accountID, playthroughID, after, limit,
+			limit)
 		if err != nil {
 			s.log.Error("list transfer history failed",
 				slog.String("request_id", requestIDFrom(r)), slog.String("error", err.Error()))
 			return gtsTransfersResponse{}, unavailableError()
 		}
+		var refs []transferRef
+		var scanErr error
 		for rows.Next() {
-			var ref directRef
-			if scanErr := rows.Scan(&ref.seq, &ref.tradeID); scanErr != nil {
-				_ = rows.Close()
-				s.log.Error("list transfer history failed",
-					slog.String("request_id", requestIDFrom(r)), slog.String("error", scanErr.Error()))
-				return gtsTransfersResponse{}, unavailableError()
+			var ref transferRef
+			if scanErr = rows.Scan(&ref.seq, &ref.kind, &ref.refID); scanErr != nil {
+				break
 			}
-			directRefs = append(directRefs, ref)
+			refs = append(refs, ref)
 		}
-		if err := rows.Err(); err != nil {
-			_ = rows.Close()
+		rowErr := rows.Err()
+		_ = rows.Close()
+		if scanErr != nil {
 			s.log.Error("list transfer history failed",
-				slog.String("request_id", requestIDFrom(r)), slog.String("error", err.Error()))
+				slog.String("request_id", requestIDFrom(r)), slog.String("error", scanErr.Error()))
 			return gtsTransfersResponse{}, unavailableError()
 		}
-		if err := rows.Close(); err != nil {
+		if rowErr != nil {
 			s.log.Error("list transfer history failed",
-				slog.String("request_id", requestIDFrom(r)), slog.String("error", err.Error()))
+				slog.String("request_id", requestIDFrom(r)), slog.String("error", rowErr.Error()))
 			return gtsTransfersResponse{}, unavailableError()
-		}
-		type gtsRef struct {
-			seq      int64
-			kind     string
-			decision []byte
-		}
-		var gtsRefs []gtsRef
-		rows, err = tx.QueryContext(ctx,
-			`SELECT resulting_seq, kind, decision FROM gts_operations
-		 WHERE account_id = ? AND playthrough_id = ? AND resulting_seq IS NOT NULL
-		 AND resulting_seq > ? AND resulting_seq <= ?
-		 ORDER BY resulting_seq ASC`,
-			p.accountID, playthroughID, after, hi)
-		if err != nil {
-			s.log.Error("list transfer history failed",
-				slog.String("request_id", requestIDFrom(r)), slog.String("error", err.Error()))
-			return gtsTransfersResponse{}, unavailableError()
-		}
-		for rows.Next() {
-			var ref gtsRef
-			if scanErr := rows.Scan(&ref.seq, &ref.kind, &ref.decision); scanErr != nil {
-				_ = rows.Close()
-				s.log.Error("list transfer history failed",
-					slog.String("request_id", requestIDFrom(r)), slog.String("error", scanErr.Error()))
-				return gtsTransfersResponse{}, unavailableError()
-			}
-			ref.decision = append([]byte(nil), ref.decision...)
-			gtsRefs = append(gtsRefs, ref)
-		}
-		if err := rows.Err(); err != nil {
-			_ = rows.Close()
-			s.log.Error("list transfer history failed",
-				slog.String("request_id", requestIDFrom(r)), slog.String("error", err.Error()))
-			return gtsTransfersResponse{}, unavailableError()
-		}
-		if err := rows.Close(); err != nil {
-			s.log.Error("list transfer history failed",
-				slog.String("request_id", requestIDFrom(r)), slog.String("error", err.Error()))
-			return gtsTransfersResponse{}, unavailableError()
-		}
-		// The window merge cannot duplicate or gap: the sequence
-		// scan above already proved the full merged history.
-		type mergedEntry struct {
-			seq      int64
-			kind     string
-			tradeID  string
-			decision []byte
-		}
-		merged := make([]mergedEntry, 0, len(directRefs)+len(gtsRefs))
-		di, gi = 0, 0
-		for di < len(directRefs) || gi < len(gtsRefs) {
-			if gi >= len(gtsRefs) || (di < len(directRefs) && directRefs[di].seq < gtsRefs[gi].seq) {
-				merged = append(merged, mergedEntry{seq: directRefs[di].seq, kind: "direct_trade", tradeID: directRefs[di].tradeID})
-				di++
-			} else {
-				merged = append(merged, mergedEntry{seq: gtsRefs[gi].seq, kind: "gts_" + gtsRefs[gi].kind, decision: gtsRefs[gi].decision})
-				gi++
-			}
 		}
 		stateInfo, stateFound, stateErr := gtsStateTx(ctx, tx, p.accountID, playthroughID, s.meta.RecoveryEpoch)
 		if stateErr != nil {
@@ -1724,17 +1637,22 @@ func (s *Server) listGTSTransfers(w http.ResponseWriter, r *http.Request, playth
 		}
 		var lastIncluded *int64
 		hasMore := false
-		for _, entry := range merged {
-			if entry.seq <= after {
-				continue
+		// The aggregate proof above establishes contiguity; the
+		// page assertion re-checks it cheaply at the point of
+		// emission so a gap or duplicate can never be emitted
+		// silently even if the proof is later changed.
+		expectedSeq := after + 1
+		for _, ref := range refs {
+			if ref.seq != expectedSeq {
+				s.log.Error("transfer history sequence conflict",
+					slog.String("request_id", requestIDFrom(r)),
+					slog.String("error", fmt.Sprintf("history page sequence %d, want %d", ref.seq, expectedSeq)))
+				return gtsTransfersResponse{}, unavailableError()
 			}
-			if int64(len(out.Entries)) >= limit {
-				hasMore = true
-				break
-			}
+			expectedSeq++
 			var decisionValue any
-			if entry.kind == "direct_trade" {
-				trade, loadErr := loadTradeWith(ctx, tx, entry.tradeID)
+			if ref.kind == "direct_trade" {
+				trade, loadErr := loadTradeWith(ctx, tx, ref.refID)
 				if loadErr != nil {
 					s.log.Error("list transfer history failed",
 						slog.String("request_id", requestIDFrom(r)), slog.String("error", loadErr.Error()))
@@ -1742,23 +1660,41 @@ func (s *Server) listGTSTransfers(w http.ResponseWriter, r *http.Request, playth
 				}
 				decisionValue = buildTradeSummary(trade, p.accountID, s.meta.RecoveryEpoch)
 			} else {
-				if err := json.Unmarshal(entry.decision, &decisionValue); err != nil {
+				// Fetch the decision only for an entry this page
+				// may emit, and verify it is the row the identity
+				// page named.
+				var kind string
+				var decision []byte
+				loadErr := tx.QueryRowContext(ctx,
+					"SELECT kind, decision FROM gts_operations WHERE id = ?", ref.refID).Scan(&kind, &decision)
+				if loadErr != nil {
+					s.log.Error("list transfer history failed",
+						slog.String("request_id", requestIDFrom(r)), slog.String("error", loadErr.Error()))
+					return gtsTransfersResponse{}, unavailableError()
+				}
+				if "gts_"+kind != ref.kind {
+					s.log.Error("transfer history kind conflict",
+						slog.String("request_id", requestIDFrom(r)),
+						slog.String("error", fmt.Sprintf("operation %s kind %s, want %s", ref.refID, kind, ref.kind)))
+					return gtsTransfersResponse{}, unavailableError()
+				}
+				if err := json.Unmarshal(decision, &decisionValue); err != nil {
 					s.log.Error("list transfer history failed",
 						slog.String("request_id", requestIDFrom(r)), slog.String("error", err.Error()))
 					return gtsTransfersResponse{}, unavailableError()
 				}
 			}
 			candidate := append(append([]gtsTransferEntryWire{}, out.Entries...), gtsTransferEntryWire{
-				Kind:              entry.kind,
-				ResultingTradeSeq: strconv.FormatInt(entry.seq, 10),
+				Kind:              ref.kind,
+				ResultingTradeSeq: strconv.FormatInt(ref.seq, 10),
 				Decision:          decisionValue,
 			})
-			if len(out.Entries) > 0 && measure(candidate, entry.seq < currentSeq) > int(maxOutcomeBodyLimit) {
+			if len(out.Entries) > 0 && measure(candidate, ref.seq < currentSeq) > int(maxOutcomeBodyLimit) {
 				hasMore = true
 				break
 			}
 			out.Entries = candidate
-			seqCopy := entry.seq
+			seqCopy := ref.seq
 			lastIncluded = &seqCopy
 		}
 		if lastIncluded != nil && *lastIncluded < currentSeq {
