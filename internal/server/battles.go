@@ -563,8 +563,57 @@ func (s *Server) publishBattleTerminal(binding sessionBinding, reservation sessi
 	sess.finishedReservation = reservationCopy
 	sess.finishedHash = hash
 	sess.finishedViaFinish = true
-	sess.state = "closing"
 	sess.reservation = nil
+	if sess.contract.Kind == "frontier" && sess.frontier != nil {
+		ch := sess.frontier
+		var terminal battleTerminalEvent
+		decodeErr := json.Unmarshal(payload, &terminal)
+		result := cloneBattleResult(terminal.Result)
+		ch.lastBattleResult = &result
+		indexText := ""
+		if ch.agreedNext != nil && ch.agreedNext.Kind == "battle" {
+			indexText = ch.agreedNext.BattleIndex
+		}
+		battleID := terminal.BattleID
+		if decodeErr == nil && result.Status == "finished" && ch.phase != frontierPhaseTerminal {
+			// A normal child releases the reservation and the
+			// challenge advances; the session stays active for
+			// the next facility barrier or child.
+			oldBarrier := ch.barrier
+			finishedPayload, encErr := encodeOnline(frontierBattleFinishedEvent{
+				ChallengeID: ch.id, SessionID: sess.id, BattleID: battleID,
+				BattleIndex: indexText, Result: cloneBattleResult(result),
+			})
+			ch.prevReports = ch.agreedReports
+			ch.prevBarrierNo = oldBarrier
+			ch.hasPrevReports = ch.agreedReports != nil
+			ch.prevBatch = nil
+			ch.agreedReports = nil
+			ch.agreedNext = nil
+			ch.awaitingChoices = false
+			ch.pendingChoices = map[int]battleChoiceSlotWire{}
+			ch.reports = make([]*frontierBoundaryReport, len(sess.bindings))
+			ch.activeBattleID = ""
+			ch.phase = frontierPhaseBarrier
+			ch.barrier++
+			ch.battleCount++
+			ch.nonbattleSinceChild = 0
+			m.resetFrontierProgressLocked(sess, ch, m.now())
+			if encErr == nil {
+				m.publishLocked(sess, "frontier_battle_finished", finishedPayload)
+			}
+			m.mu.Unlock()
+			s.dispatchCloseWorks(works)
+			return nil
+		}
+		m.markFrontierTerminalLocked(sess, frontierResultAborted)
+		sess.state = "closing"
+		m.finalizeSessionCloseLocked(sess, m.now())
+		m.mu.Unlock()
+		s.dispatchCloseWorks(works)
+		return nil
+	}
+	sess.state = "closing"
 	m.finalizeSessionCloseLocked(sess, m.now())
 	m.mu.Unlock()
 	s.dispatchCloseWorks(works)
@@ -696,7 +745,18 @@ type createBattleAckWire struct {
 }
 
 func validBattleContract(contract sessionContract) bool {
-	if contract.Kind != "battle" || contract.Engine == nil {
+	if contract.Engine == nil {
+		return false
+	}
+	if contract.Kind == "frontier" {
+		if formatCapacity(contract.Facility, "frontier", contract.Format) != 2 {
+			return false
+		}
+	} else if contract.Kind == "battle" {
+		if frontierFormats[contract.Format] || formatCapacity(contract.Facility, "battle", contract.Format) == 0 {
+			return false
+		}
+	} else {
 		return false
 	}
 	count := len(contract.Participants)
@@ -724,7 +784,7 @@ func (s *Server) startBattle(p principal, sessionID, battleID, contractID, revis
 	if err != nil {
 		return 0, err
 	}
-	if binding.Contract.Kind != "battle" {
+	if binding.Contract.Kind != "battle" && binding.Contract.Kind != "frontier" {
 		return 0, conflictError("session_kind_mismatch", "battle requires a battle session")
 	}
 	if binding.Contract.ID != contractID || binding.Contract.Revision != revision {
@@ -757,6 +817,11 @@ func (s *Server) startBattle(p principal, sessionID, battleID, contractID, revis
 		m.mu.Unlock()
 		return 0, conflictError("battle_conflict", "session already has a battle")
 	}
+	m.mu.Unlock()
+	if binding.Contract.Kind == "frontier" && !s.frontierAgreedBattle(sessionID, battleID) {
+		return 0, frontierBattleNotAgreedError()
+	}
+	m.mu.Lock()
 	if len(m.active) >= maxLiveBattles {
 		m.mu.Unlock()
 		return 0, newAPIError(http.StatusServiceUnavailable, "online_full", "battle capacity reached", true)
@@ -809,6 +874,9 @@ func (s *Server) startBattle(p principal, sessionID, battleID, contractID, revis
 	if pubErr := s.publishSessionEvent(binding, reservationCopy, "battle_created", payload); pubErr != nil {
 		s.freezeAborted(record, "session_closed")
 		return 0, pubErr
+	}
+	if binding.Contract.Kind == "frontier" {
+		s.markFrontierChildStarted(sessionID, battleID)
 	}
 	return http.StatusCreated, nil
 }
@@ -1682,6 +1750,34 @@ func (s *Server) postBattleForfeit(w http.ResponseWriter, r *http.Request, battl
 		m.mu.Unlock()
 		if winnerSide == nil {
 			return onlineOutcome{err: invalidRequest("caller seat has no battle side")}
+		}
+		m.mu.Lock()
+		isFrontier := res.battle.contract.Kind == "frontier"
+		m.mu.Unlock()
+		if isFrontier {
+			// A cooperative child forfeit aborts the whole
+			// challenge; it never names the NPC side as winner.
+			if res.terminal {
+				existing := *res.battle.result
+				if existing.Status == "aborted" && existing.Reason == "user_cancel" && existing.WinnerSide == nil {
+					view := snapshotOf(m, res.battle)
+					body, encErr := encodeOnline(view)
+					if encErr != nil {
+						return onlineOutcome{err: encErr}
+					}
+					return onlineOutcome{status: http.StatusOK, body: body}
+				}
+				return onlineOutcome{err: battleTerminalError(existing)}
+			}
+			view, termErr := s.terminateFromHandler(p, battleID, "aborted", "user_cancel", nil)
+			if termErr != nil {
+				return onlineOutcome{err: termErr}
+			}
+			body, encErr := encodeOnline(view)
+			if encErr != nil {
+				return onlineOutcome{err: encErr}
+			}
+			return onlineOutcome{status: http.StatusOK, body: body}
 		}
 		if res.terminal {
 			existing := *res.battle.result

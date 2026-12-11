@@ -48,6 +48,7 @@ type session struct {
 	id                  string
 	contract            sessionContract
 	bindings            []seatBinding
+	frontier            *frontierChallenge
 	state               string // active | closing | closed
 	reservation         *sessionReservation
 	finishedReservation *sessionReservation
@@ -591,7 +592,7 @@ func (s *Server) createGroup(w http.ResponseWriter, r *http.Request, presenceID 
 // presenceFacilityHint is only a pre-gate matrix sanity check helper;
 // the authoritative check uses the leader's facility inside the gate.
 func presenceFacilityHint(kind, format string) string {
-	for _, facility := range []string{"union_room", "wifi_club", "colosseum"} {
+	for _, facility := range []string{"union_room", "wifi_club", "colosseum", "battle_frontier"} {
 		if formatCapacity(facility, kind, format) > 0 {
 			return facility
 		}
@@ -871,10 +872,9 @@ func (s *Server) createApplication(w http.ResponseWriter, r *http.Request, group
 				m.mu.Unlock()
 				return onlineReply{}, conflictError("presence_busy", "applicant is already grouped or in a session")
 			}
-			if strconv.FormatInt(grp.revision, 10) != *req.Revision {
-				m.mu.Unlock()
-				return onlineReply{}, conflictError("group_revision_conflict", "group revision does not match")
-			}
+			// The revision is revalidated after the mutual-friend
+			// check below: a group the applicant cannot see reads
+			// as missing (404) before any revision refusal.
 			if grpMemberCount(grp) >= grp.capacity {
 				m.mu.Unlock()
 				return onlineReply{}, conflictError("group_full", "group has no open seat")

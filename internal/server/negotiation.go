@@ -128,6 +128,13 @@ func cloneEngineRef(engine *engineRef) *engineRef {
 	return &copyEngine
 }
 
+// frontierFormats are the cooperative formats: every format has
+// exactly two human controllers on the same side.
+var frontierFormats = map[string]bool{
+	"tower": true, "factory_lv50": true, "factory_open": true,
+	"hall": true, "castle": true, "arcade": true,
+}
+
 // formatCapacity is the closed facility/kind/format matrix. It
 // returns the exact controller count or 0 for an unsupported
 // combination.
@@ -145,6 +152,13 @@ func formatCapacity(facility, kind, format string) int {
 			return 2
 		}
 		if kind == "battle" && (format == "single" || format == "double") {
+			return 2
+		}
+		if kind == "frontier" && frontierFormats[format] {
+			return 2
+		}
+	case "battle_frontier":
+		if kind == "frontier" && frontierFormats[format] {
 			return 2
 		}
 	case "colosseum":
@@ -181,6 +195,11 @@ func topologyFor(format string, count int) []agreementParticipant {
 		return []agreementParticipant{
 			{Seat: 0, Side: side(0), Battlers: []int{0, 2}},
 			{Seat: 1, Side: side(1), Battlers: []int{1, 3}},
+		}
+	case "tower", "factory_lv50", "factory_open", "hall", "castle", "arcade":
+		return []agreementParticipant{
+			{Seat: 0, Side: side(0), Battlers: []int{0}},
+			{Seat: 1, Side: side(0), Battlers: []int{2}},
 		}
 	case "multi":
 		return []agreementParticipant{
@@ -220,7 +239,7 @@ func negotiateSession(facility, kind, format string, ads []advertisement) (agree
 
 	// Battle engines must agree exactly; trade carries no engine.
 	var engine *engineRef
-	if kind == "battle" {
+	if kind == "battle" || kind == "frontier" {
 		leader := ads[0].Engine
 		if leader == nil {
 			return agreement{}, negotiationIncompatible("")
@@ -312,7 +331,7 @@ func negotiateSession(facility, kind, format string, ads []advertisement) (agree
 }
 
 // validFacility reports whether the facility identifier is one of
-// the three supported facilities.
+// the supported facilities.
 func validFacility(facility string) bool {
-	return facility == "union_room" || facility == "wifi_club" || facility == "colosseum"
+	return facility == "union_room" || facility == "wifi_club" || facility == "colosseum" || facility == "battle_frontier"
 }

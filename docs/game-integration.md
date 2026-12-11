@@ -371,3 +371,28 @@ actual two- and four-controller native-engine runs across every
 advertised format, including cross-platform RNG/checksum
 agreement and native Mix/Flat behavior, before the facilities
 can advertise working battles.
+
+## Cooperative Frontier challenges
+
+A cooperative client additionally owns the deterministic
+challenge executor around the same battle relay. Two humans
+share side 0 (lanes `[0]` and `[2]`) and derive the NPC side,
+facility state, and per-battle RNG locally from the challenge
+seed and the sealed decision inputs; the server never receives
+NPC choices and never simulates facility mechanics, rewards, or
+streaks. The client must define a canonical shared challenge
+state serialization hashed into each barrier `state_sha256`,
+the agreed RNG draw count, the per-facility decision stages
+from `docs/protocol.md`, and a safe codec for the opaque sealed
+choice payloads (bounded discrete facility decisions only: no
+cursor streams, timing relay, or arbitrary messages). Both
+clients apply each released `frontier_choices` batch locally,
+then report the next boundary. A normal child battle returning
+to the barrier is not a challenge result; only the agreed
+ended descriptor completes the challenge, and any desync,
+forfeit, abort, expiry, or lost event history closes it with no
+recorded reward. Synthetic protocol tests exercise the wire
+shapes with opaque payloads; they do not prove a native shared
+facility engine, and playable cooperative play still requires
+deterministic two-client native runs in every format before a
+client can advertise it.

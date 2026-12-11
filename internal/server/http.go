@@ -122,7 +122,7 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request) {
 				Commit:    s.build.Commit,
 				SourceURL: s.build.SourceURL,
 			},
-			Features: []string{"presence", "facilities", "recruitment", "negotiation", "events", "trades", "battles", "moderation", "mystery_gift", "gts", "global_terminal", "wifi_battle_tower"},
+			Features: []string{"presence", "facilities", "recruitment", "negotiation", "events", "trades", "battles", "moderation", "mystery_gift", "gts", "global_terminal", "wifi_battle_tower", "cooperative_frontier"},
 		})
 	default:
 		s.writeError(rec, r, notFoundError())
@@ -642,6 +642,37 @@ func (s *Server) routeFeature(w http.ResponseWriter, r *http.Request) bool {
 			return true
 		}
 		s.readTradeParty(w, r, rest[1], rest[4])
+		return true
+	case len(rest) == 3 && rest[0] == "sessions" && rest[2] == "frontier":
+		switch r.Method {
+		case http.MethodPost:
+			s.startFrontierChallengeHandler(w, r, rest[1])
+		case http.MethodGet:
+			s.getFrontierChallenge(w, r, rest[1])
+		default:
+			s.methodNotAllowed(w, r, "POST, GET")
+		}
+		return true
+	case len(rest) == 4 && rest[0] == "sessions" && rest[2] == "frontier" && rest[3] == "boundaries":
+		if r.Method != http.MethodPost {
+			s.methodNotAllowed(w, r, http.MethodPost)
+			return true
+		}
+		s.postFrontierBoundary(w, r, rest[1])
+		return true
+	case len(rest) == 4 && rest[0] == "sessions" && rest[2] == "frontier" && rest[3] == "choices":
+		if r.Method != http.MethodPost {
+			s.methodNotAllowed(w, r, http.MethodPost)
+			return true
+		}
+		s.postFrontierChoice(w, r, rest[1])
+		return true
+	case len(rest) == 4 && rest[0] == "sessions" && rest[2] == "frontier" && rest[3] == "abort":
+		if r.Method != http.MethodPost {
+			s.methodNotAllowed(w, r, http.MethodPost)
+			return true
+		}
+		s.postFrontierAbort(w, r, rest[1])
 		return true
 	case len(rest) == 3 && rest[0] == "sessions" && rest[2] == "battles":
 		if r.Method != http.MethodPost {

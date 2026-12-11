@@ -600,6 +600,13 @@ func (m *onlineManager) sweepLocked(now time.Time) []closeWork {
 		}
 	}
 	for _, sess := range m.sessions {
+		if sess.state == "active" && sess.frontier != nil && sess.frontier.phase != frontierPhaseTerminal {
+			ch := sess.frontier
+			if !now.Before(ch.hardDeadline) || (ch.activeBattleID == "" && !now.Before(ch.progressDeadline)) {
+				works = append(works, m.closeSessionLocked(sess, "session_timeout"))
+				continue
+			}
+		}
 		if sess.state == "active" && sess.reservation == nil && !now.Before(sess.idleDeadline) {
 			works = append(works, m.closeSessionLocked(sess, "session_timeout"))
 		}
@@ -652,6 +659,9 @@ func (m *onlineManager) detachPresenceLocked(pres *presence, now time.Time, sess
 }
 
 func (m *onlineManager) closeSessionLocked(sess *session, reason string) closeWork {
+	if sess.frontier != nil {
+		m.markFrontierTerminalLocked(sess, frontierResultAborted)
+	}
 	sess.state = "closing"
 	reasonCopy := reason
 	sess.closeReason = &reasonCopy
@@ -709,7 +719,7 @@ func (s *Server) dispatchCloseWorks(works []closeWork) {
 			}
 			continue
 		}
-		if work.Kind == "battle" {
+		if work.Kind == "battle" || work.Kind == "frontier" {
 			if work.Reservation == nil {
 				if err := s.finalizeSessionClose(work); err != nil {
 					s.log.Debug("finalize automatic session close skipped", slog.String("error", err.Error()))
@@ -961,7 +971,7 @@ func (s *Server) publishSessionEvent(binding sessionBinding, reservation *sessio
 	// wins before any competing event is appended. (Trade
 	// publications are exempt: their durable row already won at
 	// SQL, so the event can only restate the recorded outcome.)
-	if sess.contract.Kind == "battle" && sess.state != "active" {
+	if (sess.contract.Kind == "battle" || sess.contract.Kind == "frontier") && sess.state != "active" {
 		return fail(conflictError("session_busy", "session is closing"))
 	}
 	if !contractsEqual(binding.Contract, sess.contract) || !sameSeatIdentities(binding.Members, sess.bindings) ||

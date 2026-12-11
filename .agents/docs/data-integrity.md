@@ -39,7 +39,11 @@ prepared manifest revision and digest (carried in the retained
 manifest bytes), not the mutable row revision the terminal
 transition advanced. Session state is memory-only, so losing a
 session, a connection, or a boot never erases or invents a
-decision; outcome routes read the ledger directly.
+decision; outcome routes read the ledger directly. Cooperative
+Frontier challenges and their child battles are likewise
+memory-only session state: no barrier, battle result, reward,
+or streak is written to SQLite, and losing the boot loses the
+challenge without inventing an outcome.
 
 Retry tests must resend the **original request bytes** (same
 identifiers, same body) after losing the response, and assert

@@ -116,6 +116,7 @@ refuses gracefully (`429`/`503`) instead of relying on OOM:
 | Live presences / sessions | 128 / 64 | `online.go` |
 | Closed presences retained | 128 | `online.go` |
 | Live / terminal battles | 64 / 128 | `battles.go` |
+| Cooperative challenges | 1 per frontier session; 512 barriers / 32 child battles per challenge | `frontier.go` |
 | Queued event bytes per presence | 128 KiB | `online.go` |
 | Concurrent large uploads / downloads | 4 / 2 | `server.go` |
 | Ephemeral receipts | 4096 entries, 8 MiB total | `online.go` |

@@ -1,0 +1,44 @@
+{
+  "tower": {
+    "batch_id": "tower-batch-0",
+    "stage": "tower_opponents",
+    "required_slots": [0, 1],
+    "choice_schema": "gen4-frontier-choice-v1",
+    "descriptor_sha256": "58f7ccc7c88e93c7680de22857d1bb045d356e094610d31d9ae398caf6d48731"
+  },
+  "factory": {
+    "batch_id": "factory-batch-0",
+    "stage": "factory_rentals",
+    "required_slots": [1],
+    "choice_schema": "gen4-frontier-choice-v1",
+    "descriptor_sha256": "8858f133eb040a112714bc76c3a73368c9b14baae75a5a582fbfdc6956fdb84f"
+  },
+  "hall": {
+    "batch_id": "hall-batch-0",
+    "stage": "hall_type",
+    "required_slots": [0, 1],
+    "choice_schema": "gen4-frontier-choice-v1",
+    "descriptor_sha256": "1bc09d1392df87af1b9ccd79ef6d3bc5536eda21c7fbbc1f9bfb420d30df2a13"
+  },
+  "castle": {
+    "batch_id": "castle-batch-0",
+    "stage": "castle_service",
+    "required_slots": [0],
+    "choice_schema": "gen4-frontier-choice-v1",
+    "descriptor_sha256": "a0ff276043a338e53260b7bdf5809e6f82aff2c7121425260e4392bc2f05e93c"
+  },
+  "arcade": {
+    "batch_id": "arcade-batch-0",
+    "stage": "arcade_roulette",
+    "required_slots": [1],
+    "choice_schema": "gen4-frontier-choice-v1",
+    "descriptor_sha256": "822876b788b1800696a1eafd525d03027c0861dd4b95900fda3749ba5446bec9"
+  },
+  "lobby": {
+    "batch_id": "lobby-batch-0",
+    "stage": "lobby_party",
+    "required_slots": [0, 1],
+    "choice_schema": "gen4-frontier-choice-v1",
+    "descriptor_sha256": "5f86413e1dbf6f1b46235be35add950bfbf55bcc9ba1f8449c8f692d2466b591"
+  }
+}

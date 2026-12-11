@@ -28,5 +28,29 @@
   "trade": [
     {"seat": 0, "side": null, "battlers": []},
     {"seat": 1, "side": null, "battlers": []}
+  ],
+  "tower": [
+    {"seat": 0, "side": 0, "battlers": [0]},
+    {"seat": 1, "side": 0, "battlers": [2]}
+  ],
+  "factory_lv50": [
+    {"seat": 0, "side": 0, "battlers": [0]},
+    {"seat": 1, "side": 0, "battlers": [2]}
+  ],
+  "factory_open": [
+    {"seat": 0, "side": 0, "battlers": [0]},
+    {"seat": 1, "side": 0, "battlers": [2]}
+  ],
+  "hall": [
+    {"seat": 0, "side": 0, "battlers": [0]},
+    {"seat": 1, "side": 0, "battlers": [2]}
+  ],
+  "castle": [
+    {"seat": 0, "side": 0, "battlers": [0]},
+    {"seat": 1, "side": 0, "battlers": [2]}
+  ],
+  "arcade": [
+    {"seat": 0, "side": 0, "battlers": [0]},
+    {"seat": 1, "side": 0, "battlers": [2]}
   ]
 }

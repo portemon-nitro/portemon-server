@@ -254,8 +254,8 @@ oldest non-full shard and its lowest free slot, empty shards are
 destroyed, rosters never cross shards, and slot numbers are not
 identities. The Wi-Fi Club roster lists only current mutual friend
 registrations, sorted by friend code, with a participant only while
-that friend is in the club. The Colosseum lists public presences in
-the facility. Discovery is invalidated with a bare
+that friend is in the club. The Colosseum and the Battle Frontier
+list public presences in the facility. Discovery is invalidated with a bare
 `presence_changed` event; the client refetches the current view
 under fresh authorization. Lists use lexical UUID cursors (`after`
 exclusive, `limit` 1-20, default 10); an invalid limit or cursor is
@@ -269,6 +269,8 @@ exclusive, `limit` 1-20, default 10); an invalid limit or cursor is
 | `wifi_club` | battle | `single`, `double` | 2 | mutual invite or application |
 | `colosseum` | battle | `single`, `double`, `mix`, `flat_single`, `flat_double` | 2 | public application or targeted invite |
 | `colosseum` | battle | `multi` | 4 | public application or targeted invite |
+| `battle_frontier` | frontier | `tower`, `factory_lv50`, `factory_open`, `hall`, `castle`, `arcade` | 2 | public application or targeted invite |
+| `wifi_club` | frontier | `tower`, `factory_lv50`, `factory_open`, `hall`, `castle`, `arcade` | 2 | mutual invite or application |
 
 Ruleset identifiers are opaque client-chosen labels (conventionally
 `gen4-trade-v1`, `gen4-union-single`, `gen4-wifi-<format>-<regulation>`,
@@ -325,7 +327,9 @@ seat as `{seat,participant_id,side,battlers}`: two-controller
 single/mix/flat formats map seats to sides 0/1 with lanes `[0]` and
 `[1]`; double/flat_double use `[0,2]` and `[1,3]`; multi seats
 0,2 are side 0 (lanes `[0]`, `[2]`) and seats 1,3 are side 1
-(`[1]`, `[3]`); trade has side null and empty battlers. Ending a
+(`[1]`, `[3]`); frontier formats map both human seats to side 0
+with lanes `[0]` and `[2]` (the opposing side has no network seat);
+trade has side null and empty battlers. Ending a
 session returns participants to their facility; presence outlives
 sessions, and a rematch needs a new group.
 
@@ -1024,6 +1028,89 @@ result itself is never refused a new discretionary charge, so
 rank update, optional publication, and the committed outcome
 land atomically or not at all.
 
+## Cooperative Frontier challenges
+
+A frozen `kind:"frontier"` session (Battle Frontier public
+recruitment or mutual-friend Wi-Fi Club, formats `tower`,
+`factory_lv50`, `factory_open`, `hall`, `castle`, `arcade`) owns
+one boot-scoped challenge. Both humans are side 0 in lanes `[0]`
+and `[2]`; the opposing NPC side has no network seat and sends no
+choices. The server never simulates the NPC side, facility
+mechanics, rewards, or streaks, and writes no challenge state to
+SQLite: a restart loses the challenge and its session (404), and
+no result is inferred after boot loss.
+
+| Method and path | Auth | Success |
+| --- | --- | --- |
+| `POST /v1/sessions/{id}/frontier` `{challenge_id,contract_id,revision}` | Bearer + epoch + key, `Idempotency-Key` equals `challenge_id` | 201 new challenge; 200 exact repeat by either bound member with the same seed |
+| `GET /v1/sessions/{id}/frontier` | exact bound member | 200 `{challenge_id,session_id,contract_id,format,phase,barrier,seed,agreed_next,submitted_slots,battle_count,active_battle_id,last_battle_result,result}` (`seed` is a bare uint32; counters are decimal strings; unavailable fields are null) |
+| `POST /v1/sessions/{id}/frontier/boundaries` `{challenge_id,barrier,state_sha256,rng_calls,next}` | Bearer + epoch + key, bound device | 200 safe snapshot (terminal on report mismatch) |
+| `POST /v1/sessions/{id}/frontier/choices` `{challenge_id,barrier,batch_id,choices_base64,sha256}` | Bearer + epoch + key, required seat | 200 safe snapshot |
+| `POST /v1/sessions/{id}/frontier/abort` `{challenge_id,reason}` | Bearer + epoch + key, bound device | 200 terminal snapshot; `reason` is `user_cancel` or `client_error` |
+
+Start allocates one cryptographically random uint32 seed and
+publishes `frontier_started` once. A different challenge ID for
+the same session conflicts. Child battles use the unchanged
+`POST /v1/sessions/{id}/battles` route and battle relay, but the
+battle ID and zero-based `battle_index` must be the pair both
+reports agreed; any other ID returns 409
+`frontier_battle_not_agreed`. A normal child finish publishes
+`battle_terminal`, `operation_finished`, and
+`frontier_battle_finished`, releases the reservation, advances
+`barrier` and `battle_count`, resets the progress deadline, and
+leaves the session active; it does not close the challenge. A
+child forfeit, desync, abort, or timeout instead terminates the
+challenge and closes the session with no inferred winner.
+
+At every barrier (starting at `"0"`) both humans report
+`state_sha256`, the RNG draw count, and one typed `next`
+descriptor; every field must agree or the challenge desync-closes
+with no result. Decision descriptors are
+`{kind:"decision",batch_id,stage,required_slots,
+choice_schema:"gen4-frontier-choice-v1",descriptor_sha256}` with
+`required_slots` a nonempty ascending subset of `[0,1]` and a
+digest over the canonical descriptor bytes `{"batch_id":%q,
+"choice_schema":%q,"kind":"decision","required_slots":[...],
+"stage":%q}`. Common stages are `lobby_party`, `setup`,
+`between_battles`, `retire`, and `finish_round`; `tower` adds
+`tower_opponents`, both factory formats add `factory_rentals`
+and `factory_swap`, `hall` adds `hall_type`, `castle` adds
+`castle_service`, and `arcade` adds `arcade_roulette`. Battle
+descriptors are `{kind:"battle",battle_id,battle_index,
+descriptor_sha256}` (index equal to `battle_count`) and ended
+descriptors are `{kind:"ended",result,descriptor_sha256}` with
+`result` one of `completed`, `defeated`, or `retired`; a
+`completed` end requires at least one finished child. Only
+required seats submit sealed choices (at most 8 KiB decoded
+each, canonical base64 bound to SHA-256); the completing
+submission publishes exactly one `frontier_choices` event in
+required-seat order and advances the barrier. Agreement publishes
+`frontier_boundary_agreed` with metadata only. No pending report
+hash or choice bytes appear in snapshots or events before
+release.
+
+Exact retries of the current or immediately previous barrier are
+inert 200s; changed bytes return 409 `submission_conflict`, and
+future or older barriers return 409 `boundary_out_of_order`.
+Barriers after the terminal return 409 `frontier_terminal` with
+the frozen result. A finished child ID can never be agreed again;
+its creation retry is still acknowledged from its retained
+terminal record without reopening it. Each completed transition
+(start, barrier agreement, choice release, child creation, and
+normal child finish) resets a 120-second progress deadline;
+incomplete submissions and polls do not extend it. The hard
+lifetime is two hours from start. At most 64 decision barriers
+may precede one child, at most 32 child battles and 512 barriers
+may occur per challenge. Events to bound participants:
+`frontier_started`, `frontier_boundary_agreed`,
+`frontier_choices`, `frontier_battle_finished`, and
+`frontier_terminal` (`{challenge_id,session_id,result}`).
+Terminal snapshots remain readable by the bound members while
+the closed session is retained, then return 404. The terminal
+`result` is `completed`, `defeated`, or `retired` for an agreed
+end and `aborted` otherwise; `last_battle_result` carries the
+last child battle result object when one finished or terminated.
+
 ## Rate limits
 
 Credential issuance, recovery, and pairing creation share 5 per minute
@@ -1064,7 +1151,7 @@ after ten idle minutes.
 `record_schema_incompatible` (409), `battle_unknown` (404),
 `session_kind_mismatch` (409), `submission_conflict` (409),
 `boundary_out_of_order` (409), `battle_terminal` (409),
-`setup_pending` (409), and `report_expired` (404),
+`setup_pending` (409), `report_expired` (404),
 `gift_not_active` (409),
 `gts_deposit_exists` (409), `gts_listing_changed` (409),
 `gts_mismatch` (409), `gts_indeterminate` (409), `gts_unknown`
@@ -1072,4 +1159,6 @@ after ten idle minutes.
 `ranking_week_changed` (409), and `ranking_group_changed`
 (409), `tower_challenge_active` (409),
 `tower_rank_changed` (409), `tower_challenge_closed` (409),
-`tower_indeterminate` (409), and `tower_unknown` (404).
+`tower_indeterminate` (409), `tower_unknown` (404),
+`frontier_terminal` (409), `frontier_battle_not_agreed` (409),
+and `frontier_barrier_limit` (409).

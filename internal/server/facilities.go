@@ -117,8 +117,8 @@ func (m *onlineManager) visibleToLocked(viewer, target *presence) bool {
 	case "union_room":
 		return target.facility == "union_room" && viewer.plazaID != nil && target.plazaID != nil &&
 			*viewer.plazaID == *target.plazaID
-	case "colosseum":
-		return target.facility == "colosseum"
+	case "colosseum", "battle_frontier":
+		return target.facility == viewer.facility
 	case "wifi_club":
 		return target.facility == "wifi_club"
 	}
