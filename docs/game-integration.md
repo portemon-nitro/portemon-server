@@ -189,6 +189,34 @@ their facility; durable outcomes already committed are queried
 through their own account-authorized routes, never reconstructed
 from a lost session.
 
+## Mystery gift redemption
+
+The server endpoints are complete and exercised by synthetic HTTP
+clients; that is not a finished native client integration. Before a
+player can receive a gift in game, the client must:
+
+- decode the `gen4-gift-v1` template fields exactly as sent (the
+  receipt carries them inline; the nested `template` member is the
+  schema marker) and implement the generation policies client-side:
+  fixed PIDs are used verbatim, sentinel PIDs are generated
+  anti-shiny, fixed IV sets are applied stat by stat, recipient
+  trainer policies take the local trainer's identity, and egg
+  templates stay eggs until hatched locally;
+- persist the durable receipt (gift id, variant, week, revision,
+  template digest) in client metadata independent of the three
+  card-album slots and of the original numeric card id, and treat
+  the stored receipt — not the weekly offer — as the entitlement;
+- redeem idempotently: generating or inserting the card locally may
+  be retried safely, but a second claim for the same stable gift id
+  on the same playthrough must never mint a second gift;
+- reconcile recovery epochs explicitly: a receipt issued under an
+  older epoch that a restored snapshot no longer knows about is a
+  user-visible reconciliation decision, never an automatic
+  re-grant.
+
+The server does not generate PIDs, simulate the card album, or know
+whether local redemption succeeded.
+
 ## Battles
 
 The server battle relay is complete and exercised by synthetic

@@ -108,12 +108,19 @@ account of the rules:
   participant accounts by seat. Quota refusal happens before a
   round or offer is accepted (all charged accounts checked), so
   a later confirmation never fails on a new discretionary
-  charge.
+  charge. Gift receipts charge 4096 bytes plus the exact stored
+  template bytes per receipt against the same account and
+  aggregate budgets, with a per-account receipt count cap; an
+  existing receipt replays without new growth, so a refused
+  claim leaves no partial row and a retry under an exhausted
+  budget still returns the stored entitlement. Gift receipts
+  are lifetime history for their playthrough (including after
+  the save is deleted) and are never pruned to make room.
 - **Physical reserve.** The same admission predicate charges
   worst-case growth headroom against a 32 MiB free-space floor
   for *every* persistent-growth path: new accounts/devices and
   pairings, pairing claims, new friend edges, playthrough
-  identities, save versions, and trade reservations/offers.
+  identities, save versions, trade reservations/offers, and gift receipts.
   Account recovery deliberately uses a smaller 4 MiB emergency
   floor; revocation and terminal trade transitions are never
   reserve-gated. The floor is a documented minimum safety

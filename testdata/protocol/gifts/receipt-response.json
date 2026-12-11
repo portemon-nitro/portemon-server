@@ -1,0 +1,19 @@
+{
+  "gift_id": "item-enigma-stone-536",
+  "playthrough_id": "00000000-0000-4000-8000-000000000001",
+  "receipt_id": "00000000-0000-4000-8000-000000000002",
+  "creation_epoch": "00000000-0000-4000-8000-000000000003",
+  "game_id": "heartgold",
+  "variant_id": "eng",
+  "week": "0",
+  "rotation_revision": "0",
+  "created_at": "2026-01-05T01:00:00Z",
+  "template_sha256": "46e4d89aaaa41d062930954a4845f723928228f33434d899243611fd9fbc733b",
+  "gift_schema": "gen4-gift-v1",
+  "kind": "item",
+  "item_id": 536,
+  "item_sub_id": 0,
+  "template": {
+    "gift_schema": "gen4-gift-v1"
+  }
+}

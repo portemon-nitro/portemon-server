@@ -56,6 +56,8 @@ type Server struct {
 	tradeMu      sync.Mutex
 	tradeBrowses map[string]*tradeBrowse
 
+	gifts *giftCatalog
+
 	cancel          context.CancelFunc
 	shutdownMu      sync.Mutex
 	serving         bool
@@ -119,6 +121,12 @@ func New(cfg config.Config, db *sql.DB, log *slog.Logger, build BuildInfo) (*Ser
 	}
 	s.online = newOnlineManager(s)
 	s.battles = newBattleManager(s)
+	catalog, err := loadGiftCatalog()
+	if err != nil {
+		rootCancel()
+		return nil, err
+	}
+	s.gifts = catalog
 	// Startup trade recovery runs before readiness: same-epoch
 	// pending rounds from a previous boot abort durably here,
 	// and a failure keeps the server from ever becoming ready.

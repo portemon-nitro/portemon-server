@@ -122,7 +122,7 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request) {
 				Commit:    s.build.Commit,
 				SourceURL: s.build.SourceURL,
 			},
-			Features: []string{"presence", "facilities", "recruitment", "negotiation", "events", "trades", "battles", "moderation"},
+			Features: []string{"presence", "facilities", "recruitment", "negotiation", "events", "trades", "battles", "moderation", "mystery_gift"},
 		})
 	default:
 		s.writeError(rec, r, notFoundError())
@@ -508,6 +508,30 @@ func (s *Server) routeFeature(w http.ResponseWriter, r *http.Request) bool {
 			s.deleteSession(w, r, rest[1])
 		default:
 			s.methodNotAllowed(w, r, "GET, DELETE")
+		}
+		return true
+	case len(rest) == 2 && rest[0] == "gifts" && rest[1] == "active":
+		if r.Method != http.MethodGet {
+			s.methodNotAllowed(w, r, http.MethodGet)
+			return true
+		}
+		s.getActiveGift(w, r)
+		return true
+	case len(rest) == 3 && rest[0] == "playthroughs" && rest[2] == "gifts":
+		if r.Method != http.MethodGet {
+			s.methodNotAllowed(w, r, http.MethodGet)
+			return true
+		}
+		s.listGiftReceipts(w, r, rest[1])
+		return true
+	case len(rest) == 4 && rest[0] == "playthroughs" && rest[2] == "gifts":
+		switch r.Method {
+		case http.MethodGet:
+			s.getGiftReceipt(w, r, rest[1], rest[3])
+		case http.MethodPost:
+			s.claimGift(w, r, rest[1], rest[3])
+		default:
+			s.methodNotAllowed(w, r, "GET, POST")
 		}
 		return true
 	case len(rest) == 3 && rest[0] == "playthroughs" && rest[2] == "online-state":

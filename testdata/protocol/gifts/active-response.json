@@ -1,0 +1,13 @@
+{
+  "gift_id": "item-enigma-stone-536",
+  "game_id": "heartgold",
+  "language": "eng",
+  "variant_id": "eng",
+  "kind": "item",
+  "week": "0",
+  "rotation_revision": "0",
+  "week_start": "2026-01-05T00:00:00Z",
+  "week_end": "2026-01-12T00:00:00Z",
+  "template_sha256": "46e4d89aaaa41d062930954a4845f723928228f33434d899243611fd9fbc733b",
+  "already_received": false
+}

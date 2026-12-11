@@ -314,8 +314,8 @@ func moderationDeviceCount(t *testing.T, db *sql.DB, accountID string) int {
 func TestModerationMigrationAttributionAndProjections(t *testing.T) {
 	dir := t.TempDir()
 	version, _, fixtures := buildSchemaFourFixture(t, dir, [2]string{"SameName", "SameName"})
-	if version != 5 {
-		t.Errorf("schema version after migrating the fixture = %d, want 5 with the attribution migration", version)
+	if version != 6 {
+		t.Errorf("schema version after migrating the fixture = %d, want 6 with attribution and gift receipt migrations", version)
 	}
 	h := startSvc(t, dir, nil)
 

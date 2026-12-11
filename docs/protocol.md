@@ -556,6 +556,58 @@ Events to bound participants: `battle_created`, `battle_setup`,
 `battle_boundary`, `battle_choices`, and `battle_terminal`
 (`{session_id,battle_id,result,report_available:true}`).
 
+## Mystery gifts
+
+The server distributes a static catalog of historical Generation IV
+gift templates (`gen4-gift-v1`) on a weekly rotation. Templates are
+factual generation fields only (species/form, level, ball, trainer
+policy, PID/IV/shiny policies, moves, held item, ribbons, locations,
+or item/course ids); the server never generates a Pokemon, never
+simulates redemption, and never returns raw wondercard bytes or card
+presentation text. One gift is offered per week, shared by both
+games: the week is `floor((UTC now - 2026-01-05T00:00:00Z) / 7 days)`,
+no gift is offered before that epoch Monday, and the schedule cycles
+through the active revision's ordered gift ids. `/v1/info` lists
+`mystery_gift` in `features`.
+
+- `GET /v1/gifts/active?game_id=heartgold&language=eng&playthrough_id=<uuid>`
+  (authenticated, no mutation) returns the current `gift_id`, the
+  selected `variant_id`, the `week` as a canonical decimal string,
+  `rotation_revision`, `week_start`/`week_end` (RFC 3339 UTC), the
+  template SHA-256, and `already_received` for that playthrough.
+  `game_id` is `heartgold` or `soulsilver`; `language` is one of
+  `eng`, `jpn`, `kor`, `fre`, `ger`, `ita`, `spa`. Unknown values are
+  `400 invalid_request`; before the epoch Monday the answer is
+  `404 not_found`. The variant is the archived template matching the
+  requested language when one exists, otherwise the gift's canonical
+  variant (English when available, else the original source).
+- `POST /v1/playthroughs/{id}/gifts/{gift_id}` with body
+  `{game_id, language, week, rotation_revision}` (the values from the
+  active response) plus the current recovery epoch and a UUID
+  `Idempotency-Key` claims the currently offered gift. The first
+  claim returns `201`; replaying the same gift for the same
+  playthrough under a fresh key returns the exact stored receipt
+  with `200`, even after the week ends and in another language (the
+  variant frozen at first claim wins). A new claim that is not the
+  current offer — wrong gift, stale week, or stale revision — is
+  `409 gift_not_active` and creates nothing. Claiming works for a
+  playthrough with no cloud save bytes and never changes the trade
+  checkpoint.
+- `GET /v1/playthroughs/{id}/gifts/{gift_id}` returns the caller's
+  own stored receipt (404 for another account's playthrough), and
+  `GET /v1/playthroughs/{id}/gifts?limit=20&after=<cursor>` lists
+  receipt headers in claim order (`limit` 1-20, default 20;
+  `next_after` continues the list).
+
+A receipt declares an entitlement, not delivery: the client persists
+the receipt, tracks the stable `gift_id` in its own save, and redeems
+idempotently into its local card album. Receipts are never changed
+by schedule edits and survive restart and save deletion (a deleted
+save takes no new claim). After a restore whose recovery epoch
+predates a claim, the client reconciles explicitly; the server never
+grants a duplicate silently. Example payloads live under
+`testdata/protocol/gifts/`.
+
 ## Rate limits
 
 Credential issuance, recovery, and pairing creation share 5 per minute
@@ -596,4 +648,5 @@ after ten idle minutes.
 `record_schema_incompatible` (409), `battle_unknown` (404),
 `session_kind_mismatch` (409), `submission_conflict` (409),
 `boundary_out_of_order` (409), `battle_terminal` (409),
-`setup_pending` (409), and `report_expired` (404).
+`setup_pending` (409), and `report_expired` (404),
+`gift_not_active` (409).

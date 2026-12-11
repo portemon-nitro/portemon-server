@@ -380,6 +380,11 @@ func (s *Server) checkQuotasTx(ctx context.Context, tx *sql.Tx, accountID string
 		return tradeErr
 	}
 	accountBytes.Int64 += tradeAccountCharge
+	giftAccountCharge, giftGlobalCharge, giftErr := giftChargesTx(ctx, tx, accountID)
+	if giftErr != nil {
+		return giftErr
+	}
+	accountBytes.Int64 += giftAccountCharge
 	if accountBytes.Int64 > maxAccountPayload {
 		return quotaError("account save payload limit reached")
 	}
@@ -389,6 +394,7 @@ func (s *Server) checkQuotasTx(ctx context.Context, tx *sql.Tx, accountID string
 		return err
 	}
 	totalBytes.Int64 += tradeGlobalCharge
+	totalBytes.Int64 += giftGlobalCharge
 	if totalBytes.Int64 > budget {
 		return quotaError("storage budget reached")
 	}
