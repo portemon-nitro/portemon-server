@@ -123,6 +123,25 @@ func (h *svcHandle) restartSvc(t *testing.T) *svcHandle {
 	return startSvc(t, h.dir, h.logger)
 }
 
+// fastForwardLimiter backdates every rate-limit bucket so the
+// next admission sees a full refill. Retry helpers call it on a
+// 429 instead of sleeping out the advertised Retry-After: at
+// production refill rates (e.g. one save upload per five
+// seconds) incidental pacing otherwise costs minutes of
+// wall-clock across the suite. Tests that assert limiting
+// itself issue requests through h.do/doRaw and never reach this
+// helper, so the production limiter stays covered.
+func (h *svcHandle) fastForwardLimiter() {
+	h.srv.limiter.mu.Lock()
+	defer h.srv.limiter.mu.Unlock()
+	for _, b := range h.srv.limiter.buckets {
+		b.last = b.last.Add(-time.Hour)
+	}
+	for _, b := range h.srv.limiter.failures {
+		b.resetAt = time.Now().Add(-time.Hour)
+	}
+}
+
 // doRaw issues one request without failing the test, for use from
 // goroutines and retry loops.
 func (h *svcHandle) doRaw(method, path string, body []byte, headers map[string]string) (int, http.Header, []byte, error) {

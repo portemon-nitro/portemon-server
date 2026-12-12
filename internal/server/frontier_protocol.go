@@ -75,20 +75,36 @@ func (n frontierNext) MarshalJSON() ([]byte, error) {
 			RequiredSlots    []int  `json:"required_slots"`
 			ChoiceSchema     string `json:"choice_schema"`
 			DescriptorSHA256 string `json:"descriptor_sha256"`
-		}{n.Kind, n.BatchID, n.Stage, n.RequiredSlots, n.ChoiceSchema, n.DescriptorSHA256})
+		}{
+			Kind:             n.Kind,
+			BatchID:          n.BatchID,
+			Stage:            n.Stage,
+			RequiredSlots:    n.RequiredSlots,
+			ChoiceSchema:     n.ChoiceSchema,
+			DescriptorSHA256: n.DescriptorSHA256,
+		})
 	case "battle":
 		return json.Marshal(struct {
 			Kind             string `json:"kind"`
 			BattleID         string `json:"battle_id"`
 			BattleIndex      string `json:"battle_index"`
 			DescriptorSHA256 string `json:"descriptor_sha256"`
-		}{n.Kind, n.BattleID, n.BattleIndex, n.DescriptorSHA256})
+		}{
+			Kind:             n.Kind,
+			BattleID:         n.BattleID,
+			BattleIndex:      n.BattleIndex,
+			DescriptorSHA256: n.DescriptorSHA256,
+		})
 	case "ended":
 		return json.Marshal(struct {
 			Kind             string `json:"kind"`
 			Result           string `json:"result"`
 			DescriptorSHA256 string `json:"descriptor_sha256"`
-		}{n.Kind, n.Result, n.DescriptorSHA256})
+		}{
+			Kind:             n.Kind,
+			Result:           n.Result,
+			DescriptorSHA256: n.DescriptorSHA256,
+		})
 	}
 	return json.Marshal(struct {
 		Kind string `json:"kind"`
@@ -108,6 +124,11 @@ func frontierNextEqual(a, b frontierNext) bool {
 		a.BattleID == b.BattleID && a.BattleIndex == b.BattleIndex && a.Result == b.Result
 }
 
+func commitCanonical(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
+
 // frontierDecisionCommitment commits to a decision descriptor over
 // sorted keys with no whitespace, as the battle relay does.
 func frontierDecisionCommitment(batchID, stage string, required []int) string {
@@ -117,20 +138,32 @@ func frontierDecisionCommitment(batchID, stage string, required []int) string {
 	}
 	canonical := fmt.Sprintf(`{"batch_id":%q,"choice_schema":%q,"kind":"decision","required_slots":[%s],"stage":%q}`,
 		batchID, frontierChoiceSchemaName, strings.Join(slots, ","), stage)
-	sum := sha256.Sum256([]byte(canonical))
-	return hex.EncodeToString(sum[:])
+	return commitCanonical(canonical)
 }
 
 func frontierBattleCommitment(battleID, index string) string {
 	canonical := fmt.Sprintf(`{"battle_id":%q,"battle_index":%q,"kind":"battle"}`, battleID, index)
-	sum := sha256.Sum256([]byte(canonical))
-	return hex.EncodeToString(sum[:])
+	return commitCanonical(canonical)
 }
 
 func frontierEndedCommitment(result string) string {
 	canonical := fmt.Sprintf(`{"kind":"ended","result":%q}`, result)
-	sum := sha256.Sum256([]byte(canonical))
-	return hex.EncodeToString(sum[:])
+	return commitCanonical(canonical)
+}
+
+func descriptorShaField(fields map[string]jsontext.Value) (string, *apiError) {
+	descriptor, err := rawStringField(fields, "descriptor_sha256")
+	if err != nil {
+		return "", err
+	}
+	if !validSHA256Hex(descriptor) {
+		return "", invalidRequest("next descriptor_sha256 is invalid")
+	}
+	return descriptor, nil
+}
+
+func commitmentOK(got, want string) bool {
+	return got == want
 }
 
 // parseFrontierNext validates one tagged descriptor syntactically.
@@ -186,14 +219,11 @@ func parseFrontierNext(raw []byte) (frontierNext, *apiError) {
 				return frontierNext{}, invalidRequest("next required_slots must be ascending and unique")
 			}
 		}
-		descriptor, err := rawStringField(fields, "descriptor_sha256")
+		descriptor, err := descriptorShaField(fields)
 		if err != nil {
 			return frontierNext{}, err
 		}
-		if !validSHA256Hex(descriptor) {
-			return frontierNext{}, invalidRequest("next descriptor_sha256 is invalid")
-		}
-		if descriptor != frontierDecisionCommitment(batchID, stage, slots) {
+		if !commitmentOK(descriptor, frontierDecisionCommitment(batchID, stage, slots)) {
 			return frontierNext{}, invalidRequest("next descriptor_sha256 does not commit to the descriptor")
 		}
 		return frontierNext{
@@ -218,14 +248,11 @@ func parseFrontierNext(raw []byte) (frontierNext, *apiError) {
 		if _, ok := parseDecimalString(index); !ok {
 			return frontierNext{}, invalidRequest("next battle_index must be a canonical decimal string")
 		}
-		descriptor, err := rawStringField(fields, "descriptor_sha256")
+		descriptor, err := descriptorShaField(fields)
 		if err != nil {
 			return frontierNext{}, err
 		}
-		if !validSHA256Hex(descriptor) {
-			return frontierNext{}, invalidRequest("next descriptor_sha256 is invalid")
-		}
-		if descriptor != frontierBattleCommitment(battleID, index) {
+		if !commitmentOK(descriptor, frontierBattleCommitment(battleID, index)) {
 			return frontierNext{}, invalidRequest("next descriptor_sha256 does not commit to the descriptor")
 		}
 		return frontierNext{
@@ -242,14 +269,11 @@ func parseFrontierNext(raw []byte) (frontierNext, *apiError) {
 		if result != "completed" && result != "defeated" && result != "retired" {
 			return frontierNext{}, invalidRequest("ended result is not supported")
 		}
-		descriptor, err := rawStringField(fields, "descriptor_sha256")
+		descriptor, err := descriptorShaField(fields)
 		if err != nil {
 			return frontierNext{}, err
 		}
-		if !validSHA256Hex(descriptor) {
-			return frontierNext{}, invalidRequest("next descriptor_sha256 is invalid")
-		}
-		if descriptor != frontierEndedCommitment(result) {
+		if !commitmentOK(descriptor, frontierEndedCommitment(result)) {
 			return frontierNext{}, invalidRequest("next descriptor_sha256 does not commit to the descriptor")
 		}
 		return frontierNext{Kind: kind, Result: result, DescriptorSHA256: descriptor}, nil

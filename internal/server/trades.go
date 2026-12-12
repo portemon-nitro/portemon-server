@@ -1,11 +1,13 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -92,11 +94,46 @@ func preparedRevision(t tradeRow) (int64, bool) {
 	if t.manifest == nil {
 		return 0, false
 	}
-	var wire tradeManifestWire
-	if err := json.Unmarshal(t.manifest, &wire); err != nil {
+	// Stream only to the revision member: the immutable manifest
+	// is SHA-bound by confirmReplayMatches, and the large contract
+	// and offers tail never needs unmarshalling here. Anything
+	// malformed up to and including the revision value, a missing
+	// revision, or a non-string revision fails exactly as the
+	// previous full unmarshal did.
+	dec := jsontext.NewDecoder(bytes.NewReader(t.manifest))
+	tok, err := dec.ReadToken()
+	if err != nil || tok.Kind() != jsontext.KindBeginObject {
 		return 0, false
 	}
-	return parseDecimalString(wire.Revision)
+	var seen []string
+	for {
+		tok, err := dec.ReadToken()
+		if err != nil {
+			return 0, false
+		}
+		if tok.Kind() == jsontext.KindEndObject {
+			return 0, false
+		}
+		if tok.Kind() != jsontext.KindString {
+			return 0, false
+		}
+		name := tok.String()
+		if slices.Contains(seen, name) {
+			return 0, false
+		}
+		seen = append(seen, name)
+		if name != "revision" {
+			if err := dec.SkipValue(); err != nil {
+				return 0, false
+			}
+			continue
+		}
+		tok, err = dec.ReadToken()
+		if err != nil || tok.Kind() != jsontext.KindString {
+			return 0, false
+		}
+		return parseDecimalString(tok.String())
+	}
 }
 
 func confirmReplayMatches(t tradeRow, requestRevision int64, manifestSHA string) bool {
@@ -148,16 +185,29 @@ type tradeQuerier interface {
 	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
 }
 
-func scanTradeParticipant(rows *sql.Rows) (tradeParticipantRow, error) {
+// scanTradeParticipantCols scans one participant row in the column
+// order selected by includeBlobs: with blobs it matches
+// tradeParticipantColumns, without them tradeSummaryParticipantColumns
+// (which omits mon_blob) and monBlob stays nil.
+func scanTradeParticipantCols(rows *sql.Rows, includeBlobs bool) (tradeParticipantRow, error) {
 	var p tradeParticipantRow
 	var partySlot, offerBaseRevision, resultingTradeSeq, appliedAt sql.NullInt64
 	var monSchema sql.NullString
 	var confirmed int
-	err := rows.Scan(
-		&p.seat, &p.accountID, &p.deviceID, &p.playthroughID, &p.participantID,
-		&p.partyRevision, &p.localSaveSHA, &p.expectedTradeSeq,
-		&partySlot, &monSchema, &p.monBlob, &p.monSHA, &p.offerRequestHash, &offerBaseRevision,
-		&confirmed, &resultingTradeSeq, &appliedAt, &p.appliedSaveSHA)
+	var err error
+	if includeBlobs {
+		err = rows.Scan(
+			&p.seat, &p.accountID, &p.deviceID, &p.playthroughID, &p.participantID,
+			&p.partyRevision, &p.localSaveSHA, &p.expectedTradeSeq,
+			&partySlot, &monSchema, &p.monBlob, &p.monSHA, &p.offerRequestHash, &offerBaseRevision,
+			&confirmed, &resultingTradeSeq, &appliedAt, &p.appliedSaveSHA)
+	} else {
+		err = rows.Scan(
+			&p.seat, &p.accountID, &p.deviceID, &p.playthroughID, &p.participantID,
+			&p.partyRevision, &p.localSaveSHA, &p.expectedTradeSeq,
+			&partySlot, &monSchema, &p.monSHA, &p.offerRequestHash, &offerBaseRevision,
+			&confirmed, &resultingTradeSeq, &appliedAt, &p.appliedSaveSHA)
+	}
 	if err != nil {
 		return p, err
 	}
@@ -203,7 +253,28 @@ const tradeParticipantColumns = `seat, account_id, device_id, playthrough_id, pa
 	party_slot, mon_schema, mon_blob, mon_sha256, offer_request_hash, offer_base_revision,
 	confirmed, resulting_trade_seq, applied_at, applied_save_sha256`
 
+// tradeSummaryParticipantColumns is tradeParticipantColumns without
+// the mon_blob record bytes. It serves history summaries, whose
+// retained manifest already carries the offers and whose wire
+// shape never reads the participant blobs; every other column
+// keeps its relative order so summary projection is unchanged.
+const tradeSummaryParticipantColumns = `seat, account_id, device_id, playthrough_id, participant_id,
+	party_revision, local_save_sha256, expected_trade_seq,
+	party_slot, mon_schema, mon_sha256, offer_request_hash, offer_base_revision,
+	confirmed, resulting_trade_seq, applied_at, applied_save_sha256`
+
 func loadTradeWith(ctx context.Context, q tradeQuerier, tradeID string) (tradeRow, error) {
+	return loadTradeWithCols(ctx, q, tradeID, true)
+}
+
+// loadTradeWithCols loads a trade row and both participants. With
+// includeBlobs false it selects tradeSummaryParticipantColumns
+// instead of the mon_blob bytes; that narrow path is only for
+// summary projection of retained terminal trades, so a missing
+// manifest is an internal error there rather than a summary with
+// silently empty offers (buildTradeSummary derives offers from
+// the blobs only when no manifest is present).
+func loadTradeWithCols(ctx context.Context, q tradeQuerier, tradeID string, includeBlobs bool) (tradeRow, error) {
 	var t tradeRow
 	var manifest, manifestSHA, contractJSON []byte
 	var terminalReason sql.NullString
@@ -220,6 +291,9 @@ func loadTradeWith(ctx context.Context, q tradeQuerier, tradeID string) (tradeRo
 	if manifest != nil {
 		t.manifest = append([]byte(nil), manifest...)
 	}
+	if !includeBlobs && t.manifest == nil {
+		return tradeRow{}, fmt.Errorf("trade %s summary load missing manifest", tradeID)
+	}
 	if manifestSHA != nil {
 		t.manifestSHA = append([]byte(nil), manifestSHA...)
 	}
@@ -232,8 +306,12 @@ func loadTradeWith(ctx context.Context, q tradeQuerier, tradeID string) (tradeRo
 		v := terminalAt.Int64
 		t.terminalAt = &v
 	}
+	participantColumns := tradeParticipantColumns
+	if !includeBlobs {
+		participantColumns = tradeSummaryParticipantColumns
+	}
 	rows, err := q.QueryContext(ctx,
-		`SELECT `+tradeParticipantColumns+` FROM trade_participants WHERE trade_id = ? ORDER BY seat ASC`, tradeID)
+		`SELECT `+participantColumns+` FROM trade_participants WHERE trade_id = ? ORDER BY seat ASC`, tradeID)
 	if err != nil {
 		return tradeRow{}, err
 	}
@@ -243,7 +321,7 @@ func loadTradeWith(ctx context.Context, q tradeQuerier, tradeID string) (tradeRo
 		if count >= 2 {
 			return tradeRow{}, fmt.Errorf("trade %s has more than two participants", tradeID)
 		}
-		p, scanErr := scanTradeParticipant(rows)
+		p, scanErr := scanTradeParticipantCols(rows, includeBlobs)
 		if scanErr != nil {
 			return tradeRow{}, scanErr
 		}
@@ -383,84 +461,51 @@ func (s *Server) tradeSummaryBody(t tradeRow, callerAccountID string) ([]byte, e
 // worst-case manifest reservation while offers are being accepted.
 // Account charges split the manifest by seat (seat 0 rounds up).
 func tradeChargesTx(ctx context.Context, tx *sql.Tx, accountID string) (int64, int64, error) {
-	var tradeCount, monTotal, manifestTerminal, reservationCount int64
-	if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM trades").Scan(&tradeCount); err != nil {
+	// The three per-trade global quantities (rows, terminal
+	// manifests, open reservations) share one trades scan. The
+	// participant blob total stays a separate scan: joining the
+	// tables would charge each trade once per seat.
+	tradeCharge := fmt.Sprintf(`COALESCE(SUM(%d
+		+ CASE WHEN manifest IS NOT NULL AND state IN ('committed', 'aborted') THEN length(manifest) ELSE 0 END
+		+ CASE WHEN state IN ('negotiating', 'prepared') AND EXISTS (SELECT 1 FROM trade_participants p WHERE p.trade_id = trades.id AND p.mon_blob IS NOT NULL) THEN %d ELSE 0 END), 0)`,
+		int64(tradeMetadataCharge), int64(tradeManifestReservation))
+	var global, monTotal int64
+	if err := tx.QueryRowContext(ctx, "SELECT "+tradeCharge+" FROM trades").Scan(&global); err != nil {
 		return 0, 0, err
 	}
 	if err := tx.QueryRowContext(ctx,
 		"SELECT COALESCE(SUM(length(mon_blob)), 0) FROM trade_participants").Scan(&monTotal); err != nil {
 		return 0, 0, err
 	}
-	if err := tx.QueryRowContext(ctx,
-		`SELECT COALESCE(SUM(length(manifest)), 0) FROM trades
-		 WHERE manifest IS NOT NULL AND state IN ('committed', 'aborted')`).Scan(&manifestTerminal); err != nil {
-		return 0, 0, err
-	}
-	if err := tx.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM trades t WHERE t.state IN ('negotiating', 'prepared')
-		 AND EXISTS (SELECT 1 FROM trade_participants p WHERE p.trade_id = t.id AND p.mon_blob IS NOT NULL)`).Scan(&reservationCount); err != nil {
-		return 0, 0, err
-	}
-	global := tradeMetadataCharge*tradeCount + monTotal + manifestTerminal + reservationCount*tradeManifestReservation
+	global += monTotal
 
-	var partCount, monAccount int64
+	// The un-joined participant base stays separate from the
+	// joined seat splits below, so it still counts exactly the
+	// account's participant rows.
+	participantCharge := fmt.Sprintf(`COALESCE(SUM(%d + COALESCE(length(mon_blob), 0)), 0)`, int64(tradeMetadataCharge/2))
+	var account int64
 	if err := tx.QueryRowContext(ctx,
-		"SELECT COUNT(*) FROM trade_participants WHERE account_id = ?", accountID).Scan(&partCount); err != nil {
+		"SELECT "+participantCharge+" FROM trade_participants WHERE account_id = ?", accountID).Scan(&account); err != nil {
 		return 0, 0, err
 	}
+	var manifestAccount int64
 	if err := tx.QueryRowContext(ctx,
-		"SELECT COALESCE(SUM(length(mon_blob)), 0) FROM trade_participants WHERE account_id = ?", accountID).Scan(&monAccount); err != nil {
+		`SELECT COALESCE(SUM(CASE WHEN p.seat = 0 THEN (length(t.manifest) + 1) / 2 ELSE length(t.manifest) / 2 END), 0)
+		 FROM trade_participants p JOIN trades t ON t.id = p.trade_id
+		 WHERE p.account_id = ? AND t.manifest IS NOT NULL AND t.state IN ('committed', 'aborted')`, accountID).Scan(&manifestAccount); err != nil {
 		return 0, 0, err
 	}
-	account := (tradeMetadataCharge/2)*partCount + monAccount
-	rows, err := tx.QueryContext(ctx,
-		`SELECT p.seat, length(t.manifest) FROM trade_participants p JOIN trades t ON t.id = p.trade_id
-		 WHERE p.account_id = ? AND t.manifest IS NOT NULL AND t.state IN ('committed', 'aborted')`, accountID)
-	if err != nil {
-		return 0, 0, err
-	}
-	for rows.Next() {
-		var seat int
-		var manifestLen int64
-		if scanErr := rows.Scan(&seat, &manifestLen); scanErr != nil {
-			_ = rows.Close()
-			return 0, 0, scanErr
-		}
-		if seat == 0 {
-			account += (manifestLen + 1) / 2
-		} else {
-			account += manifestLen / 2
-		}
-	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close()
-		return 0, 0, err
-	}
-	if err := rows.Close(); err != nil {
-		return 0, 0, err
-	}
-	rows2, err := tx.QueryContext(ctx,
-		`SELECT p.seat FROM trade_participants p JOIN trades t ON t.id = p.trade_id
+	account += manifestAccount
+	reservationCharge := fmt.Sprintf(`COALESCE(SUM(CASE WHEN p.seat = 0 THEN %d ELSE %d END), 0)`,
+		int64((tradeManifestReservation+1)/2), int64(tradeManifestReservation/2))
+	var reservationAccount int64
+	if err := tx.QueryRowContext(ctx,
+		`SELECT `+reservationCharge+` FROM trade_participants p JOIN trades t ON t.id = p.trade_id
 		 WHERE p.account_id = ? AND t.state IN ('negotiating', 'prepared')
-		 AND EXISTS (SELECT 1 FROM trade_participants q WHERE q.trade_id = t.id AND q.mon_blob IS NOT NULL)`, accountID)
-	if err != nil {
+		 AND EXISTS (SELECT 1 FROM trade_participants q WHERE q.trade_id = t.id AND q.mon_blob IS NOT NULL)`, accountID).Scan(&reservationAccount); err != nil {
 		return 0, 0, err
 	}
-	defer func() { _ = rows2.Close() }()
-	for rows2.Next() {
-		var seat int
-		if scanErr := rows2.Scan(&seat); scanErr != nil {
-			return 0, 0, scanErr
-		}
-		if seat == 0 {
-			account += (tradeManifestReservation + 1) / 2
-		} else {
-			account += tradeManifestReservation / 2
-		}
-	}
-	if err := rows2.Err(); err != nil {
-		return 0, 0, err
-	}
+	account += reservationAccount
 	return account, global, nil
 }
 
@@ -508,6 +553,42 @@ func (s *Server) settlementDeadlineFor(t tradeRow) time.Time {
 	return s.now().Add(tradeSettlementLifetime)
 }
 
+// tradeSubmittedMatches reports whether both submitted snapshots
+// name the same accounts, devices, playthroughs, and party
+// revisions the durable row froze, seat for seat.
+func tradeSubmittedMatches(members [2]seatBinding, submitted [2]*partySnapshot, participants [2]tradeParticipantRow) bool {
+	if submitted[0] == nil || submitted[1] == nil {
+		return false
+	}
+	for seat, participant := range participants {
+		if members[seat].AccountID != participant.accountID || members[seat].DeviceID != participant.deviceID ||
+			members[seat].PlaythroughID != participant.playthroughID ||
+			submitted[seat].revision != participant.partyRevision {
+			return false
+		}
+	}
+	return true
+}
+
+// tradeBindingMatches reports whether the reservation's frozen
+// seat binding and the live members both name the same accounts,
+// devices, and playthroughs the durable row froze, seat for seat.
+func tradeBindingMatches(members [2]seatBinding, boundMembers []seatBinding, participants [2]tradeParticipantRow) bool {
+	if len(boundMembers) != 2 {
+		return false
+	}
+	for seat, participant := range participants {
+		bound := boundMembers[seat]
+		if bound.AccountID != participant.accountID || bound.DeviceID != participant.deviceID ||
+			bound.PlaythroughID != participant.playthroughID ||
+			members[seat].AccountID != participant.accountID || members[seat].DeviceID != participant.deviceID ||
+			members[seat].PlaythroughID != participant.playthroughID {
+			return false
+		}
+	}
+	return true
+}
+
 // reconcileTradeProjection is the single idempotent transition
 // from a durable trade row to the live browse projection. It is
 // used by create, offer, confirmation, abort, expiry, retries,
@@ -546,17 +627,7 @@ func (s *Server) reconcileTradeProjection(t tradeRow) bool {
 	// No active binding yet: evaluate exact-restore candidates
 	// under the browse lock, then act on copies outside it.
 	members := browse.members
-	submittedMatches := browse.submitted[0] != nil && browse.submitted[1] != nil
-	if submittedMatches {
-		for seat, participant := range t.participants {
-			if members[seat].AccountID != participant.accountID || members[seat].DeviceID != participant.deviceID ||
-				members[seat].PlaythroughID != participant.playthroughID ||
-				browse.submitted[seat].revision != participant.partyRevision {
-				submittedMatches = false
-				break
-			}
-		}
-	}
+	submittedMatches := tradeSubmittedMatches(members, browse.submitted, t.participants)
 	reservation := cloneReservation(browse.reservation)
 	browse.mu.Unlock()
 	if reservation == nil || reservation.OperationID != t.id {
@@ -574,18 +645,7 @@ func (s *Server) reconcileTradeProjection(t tradeRow) bool {
 		if len(reservation.Binding.Members) != 2 {
 			return false
 		}
-		bindingMatches := true
-		for seat, participant := range t.participants {
-			bound := reservation.Binding.Members[seat]
-			if bound.AccountID != participant.accountID || bound.DeviceID != participant.deviceID ||
-				bound.PlaythroughID != participant.playthroughID ||
-				members[seat].AccountID != participant.accountID || members[seat].DeviceID != participant.deviceID ||
-				members[seat].PlaythroughID != participant.playthroughID {
-				bindingMatches = false
-				break
-			}
-		}
-		if !bindingMatches {
+		if !tradeBindingMatches(members, reservation.Binding.Members, t.participants) {
 			return false
 		}
 	}
@@ -671,6 +731,31 @@ func (s *Server) publishTradeCreated(browse *tradeBrowse, t tradeRow) {
 	s.publishTradeEvent(browse, nil, "trade_created", payload)
 }
 
+// manifestSHAText is the hex manifest digest as a newly allocated
+// string, or nil when the row carries no manifest digest yet.
+func manifestSHAText(t tradeRow) *string {
+	if t.manifestSHA == nil {
+		return nil
+	}
+	text := hex.EncodeToString(t.manifestSHA)
+	return &text
+}
+
+// publishTradeOnce publishes payload when guard allows it and
+// runs mark only after a successful publish. The caller holds
+// identityMu (which serializes the guard against the publish),
+// and neither guard nor mark is ever invoked under browse.mu
+// during publication: each takes browse.mu itself, and the
+// payload is published with no browse lock held.
+func (s *Server) publishTradeOnce(browse *tradeBrowse, guard func() bool, mark func(), eventType string, payload []byte) {
+	if browse == nil || guard == nil || !guard() {
+		return
+	}
+	if s.publishTradeEvent(browse, nil, eventType, payload) && mark != nil {
+		mark()
+	}
+}
+
 // publishTradeOfferChanged emits trade_offer_changed for the
 // durable revision unless this round already published it. The
 // caller holds identityMu, which serializes the check against
@@ -681,17 +766,6 @@ func (s *Server) publishTradeOfferChanged(browse *tradeBrowse, t tradeRow) {
 	if browse == nil || t.revision == 0 {
 		return
 	}
-	browse.mu.Lock()
-	if browse.activeTradeID == nil || *browse.activeTradeID != t.id || browse.offerNotifiedRevision >= t.revision {
-		browse.mu.Unlock()
-		return
-	}
-	browse.mu.Unlock()
-	var manifestSHA *string
-	if t.manifestSHA != nil {
-		text := hex.EncodeToString(t.manifestSHA)
-		manifestSHA = &text
-	}
 	payload, err := encodeOnline(struct {
 		SessionID      string  `json:"session_id"`
 		TradeID        string  `json:"trade_id"`
@@ -700,18 +774,22 @@ func (s *Server) publishTradeOfferChanged(browse *tradeBrowse, t tradeRow) {
 		ManifestSHA256 *string `json:"manifest_sha256"`
 	}{
 		SessionID: t.sessionID, TradeID: t.id,
-		Revision: strconv.FormatInt(t.revision, 10), State: t.state, ManifestSHA256: manifestSHA,
+		Revision: strconv.FormatInt(t.revision, 10), State: t.state, ManifestSHA256: manifestSHAText(t),
 	})
 	if err != nil {
 		return
 	}
-	if s.publishTradeEvent(browse, nil, "trade_offer_changed", payload) {
+	s.publishTradeOnce(browse, func() bool {
 		browse.mu.Lock()
+		defer browse.mu.Unlock()
+		return browse.activeTradeID != nil && *browse.activeTradeID == t.id && browse.offerNotifiedRevision < t.revision
+	}, func() {
+		browse.mu.Lock()
+		defer browse.mu.Unlock()
 		if browse.offerNotifiedRevision < t.revision {
 			browse.offerNotifiedRevision = t.revision
 		}
-		browse.mu.Unlock()
-	}
+	}, "trade_offer_changed", payload)
 }
 
 // publishTradeConfirmed emits trade_confirmed for the first
@@ -722,13 +800,6 @@ func (s *Server) publishTradeConfirmed(browse *tradeBrowse, t tradeRow, seat int
 	if browse == nil {
 		return
 	}
-	browse.mu.Lock()
-	if browse.activeTradeID == nil || *browse.activeTradeID != t.id ||
-		(browse.confirmNotified && browse.confirmNotifiedSeat == seat) {
-		browse.mu.Unlock()
-		return
-	}
-	browse.mu.Unlock()
 	payload, err := encodeOnline(struct {
 		SessionID string `json:"session_id"`
 		TradeID   string `json:"trade_id"`
@@ -741,12 +812,17 @@ func (s *Server) publishTradeConfirmed(browse *tradeBrowse, t tradeRow, seat int
 	if err != nil {
 		return
 	}
-	if s.publishTradeEvent(browse, nil, "trade_confirmed", payload) {
+	s.publishTradeOnce(browse, func() bool {
 		browse.mu.Lock()
+		defer browse.mu.Unlock()
+		return browse.activeTradeID != nil && *browse.activeTradeID == t.id &&
+			!(browse.confirmNotified && browse.confirmNotifiedSeat == seat)
+	}, func() {
+		browse.mu.Lock()
+		defer browse.mu.Unlock()
 		browse.confirmNotified = true
 		browse.confirmNotifiedSeat = seat
-		browse.mu.Unlock()
-	}
+	}, "trade_confirmed", payload)
 }
 
 // detachedTradeReservations copies the exact trade-operation
@@ -781,6 +857,29 @@ func (s *Server) reconcileTradeByID(tradeID string) error {
 	}
 	s.projectAndNotifyTrade(t)
 	return nil
+}
+
+// reloadAndPublishTrade reloads one committed trade under a
+// bounded cleanup context (never the possibly-canceled ctx,
+// which only supplies the request ID for an encode-failure log),
+// reconciles by ID and reports the outcome unknown when that
+// reload fails, then projects/notifies and encodes the summary.
+// The caller holds identityMu.
+func (s *Server) reloadAndPublishTrade(ctx context.Context, tradeID, accountID string) (tradeRow, []byte, *apiError) {
+	cleanupCtx, cleanupCancel := s.cleanupContext()
+	updated, loadErr := s.loadTrade(cleanupCtx, tradeID)
+	cleanupCancel()
+	if loadErr != nil {
+		_ = s.reconcileTradeByID(tradeID)
+		return tradeRow{}, nil, tradeOutcomeUnknownError(tradeID)
+	}
+	s.projectAndNotifyTrade(updated)
+	body, encErr := s.tradeSummaryBody(updated, accountID)
+	if encErr != nil {
+		s.log.Error("online request failed", slog.String("request_id", tradeRequestID(ctx)), slog.String("error", encErr.Error()))
+		return updated, nil, unavailableError()
+	}
+	return updated, body, nil
 }
 
 func (s *Server) sessionReservationFor(sessionID, operationID string) (*sessionReservation, bool) {
@@ -831,11 +930,7 @@ func (s *Server) publishTradeDecided(browse *tradeBrowse, t tradeRow) {
 	if browse == nil {
 		return
 	}
-	var manifestSHA *string
-	if t.manifestSHA != nil {
-		text := hex.EncodeToString(t.manifestSHA)
-		manifestSHA = &text
-	}
+	manifestSHA := manifestSHAText(t)
 	reason := ""
 	if t.terminalReason != nil {
 		reason = *t.terminalReason
@@ -1085,22 +1180,107 @@ func (s *Server) createTrade(w http.ResponseWriter, r *http.Request, sessionID s
 		// one project-and-publish owner: load under the bounded
 		// cleanup context, then project (binds the round and
 		// publishes trade_created exactly once).
-		cleanupCtx, cleanupCancel := s.cleanupContext()
-		created, loadErr := s.loadTrade(cleanupCtx, tradeID)
-		cleanupCancel()
-		if loadErr != nil {
-			_ = s.reconcileTradeByID(tradeID)
-			return onlineOutcome{err: tradeOutcomeUnknownError(tradeID)}
-		}
-		s.projectAndNotifyTrade(created)
-		body, encErr := s.tradeSummaryBody(created, p.accountID)
-		if encErr != nil {
-			return onlineOutcome{err: encErr}
+		_, body, reloadErr := s.reloadAndPublishTrade(ctx, tradeID, p.accountID)
+		if reloadErr != nil {
+			return onlineOutcome{err: reloadErr}
 		}
 		return onlineOutcome{status: http.StatusCreated, body: body}
 	}()
 	unlock()
 	s.finishOnline(w, r, out)
+}
+
+// --- offer/confirm prologue ---
+
+// tradeMutationPrologue is the pre-transaction state shared by
+// putTradeOffer and confirmTrade: the authenticated principal,
+// the caller's durable trade row and seat, any live binding,
+// browse, and frozen snapshot resolved for a live mutation, and
+// whether the request is an exact replay answered from durable
+// state. Replay resolution stays before the live-binding lookup:
+// when replayOK is set, binding, browse, and snapshot are unset
+// and the caller answers the recorded decision without touching
+// live session state.
+type tradeMutationPrologue struct {
+	p        principal
+	trade    tradeRow
+	own      *tradeParticipantRow
+	seat     int
+	binding  sessionBinding
+	browse   *tradeBrowse
+	snapshot *partySnapshot
+	replayOK bool
+}
+
+// tradeMutationPrologue resolves the shared prologue under the
+// caller's identity gate. replay reports the caller-specific
+// immediate-replay predicate (offer: the exact last accepted
+// offer, at any state; confirm: a terminal confirmation replay).
+// The bound-device requirement is bypassed only for a terminal
+// replay, so an offer replay from a replacement device requires
+// exactReplay && terminal while a same-device nonterminal exact
+// replay still answers from durable state; the confirm predicate
+// already implies terminal. needSnapshot selects the offer-only
+// browse/snapshot resolution. terminalConflict is the confirm
+// variant: a terminal row that is not an exact replay conflicts
+// here, before any live lookup, instead of proceeding to the
+// transaction as an offer does. All in-transaction rechecks in
+// the callers are untouched.
+func (s *Server) tradeMutationPrologue(r *http.Request, tradeID string, replay func(tradeRow, *tradeParticipantRow) bool, needSnapshot, terminalConflict bool) (tradeMutationPrologue, *apiError, int) {
+	p, gateErr, retry := s.gateCheck(r, true)
+	if gateErr != nil {
+		return tradeMutationPrologue{}, gateErr, retry
+	}
+	ctx := r.Context()
+	trade, own, seat, loadAPI := s.loadTradeForCaller(ctx, tradeID, p.accountID)
+	if loadAPI != nil {
+		return tradeMutationPrologue{}, loadAPI, 0
+	}
+	if trade.effectiveState(s.meta.RecoveryEpoch) == "indeterminate" {
+		return tradeMutationPrologue{}, tradeIndeterminateError(), 0
+	}
+	prologue := tradeMutationPrologue{p: p, trade: trade, own: own, seat: seat, replayOK: replay(trade, own)}
+	// Exact terminal replay is account-authorized (a replacement
+	// device after pairing/recovery may replay the accepted
+	// bytes); every live mutation stays bound to the original
+	// device. Indeterminate rows refuse both above.
+	if p.deviceID != own.deviceID && !(prologue.replayOK && tradeIsTerminal(trade.state)) {
+		return tradeMutationPrologue{}, wrongDeviceTradeError(), 0
+	}
+	// Replay resolution before any live-binding lookup: an exact
+	// replay is durable state, not live browse state, so the
+	// caller answers it before snapshot or session checks.
+	if prologue.replayOK {
+		return prologue, nil, 0
+	}
+	if terminalConflict && tradeIsTerminal(trade.state) {
+		return tradeMutationPrologue{}, conflictError("trade_conflict", "trade is already decided at a different revision"), 0
+	}
+	binding, liveErr := s.liveTradeBinding(p, trade.sessionID)
+	if liveErr != nil {
+		return tradeMutationPrologue{}, liveErr, 0
+	}
+	if binding.CallerSeat != seat {
+		return tradeMutationPrologue{}, wrongDeviceTradeError(), 0
+	}
+	prologue.binding = binding
+	if needSnapshot {
+		browse, ok := s.browseForSession(trade.sessionID)
+		if !ok {
+			return tradeMutationPrologue{}, conflictError("trade_conflict", "no live browse round"), 0
+		}
+		snapshot, snapErr := browse.visibleSnapshotCopy(seat)
+		if snapErr != nil {
+			var apiErr *apiError
+			if errors.As(snapErr, &apiErr) {
+				return tradeMutationPrologue{}, apiErr, 0
+			}
+			return tradeMutationPrologue{}, unavailableError(), 0
+		}
+		prologue.browse = browse
+		prologue.snapshot = snapshot
+	}
+	return prologue, nil, 0
 }
 
 // --- offer ---
@@ -1173,56 +1353,30 @@ func (s *Server) putTradeOffer(w http.ResponseWriter, r *http.Request, tradeID s
 	unlock := s.lockIdentity()
 	defer unlock()
 	out := func() onlineOutcome {
-		p, gateErr, retry := s.gateCheck(r, true)
+		prologue, gateErr, retry := s.tradeMutationPrologue(r, tradeID, func(trade tradeRow, own *tradeParticipantRow) bool {
+			return own.offerRequestHash != nil && own.offerBaseRevision != nil &&
+				slices.Equal(own.offerRequestHash, parsed.requestHash[:]) &&
+				parsed.expectedRevision == *own.offerBaseRevision
+		}, true, false)
 		if gateErr != nil {
 			return onlineOutcome{err: gateErr, retryAfter: retry}
 		}
+		p := prologue.p
 		ctx := r.Context()
-		trade, own, seat, loadAPI := s.loadTradeForCaller(ctx, tradeID, p.accountID)
-		if loadAPI != nil {
-			return onlineOutcome{err: loadAPI}
-		}
-		if trade.effectiveState(s.meta.RecoveryEpoch) == "indeterminate" {
-			return onlineOutcome{err: tradeIndeterminateError()}
-		}
-		// Exact terminal replay is account-authorized (a
-		// replacement device after pairing/recovery may replay
-		// the accepted bytes); every live mutation stays bound
-		// to the original device. Indeterminate rows refuse both.
-		exactReplay := own.offerRequestHash != nil && own.offerBaseRevision != nil &&
-			slices.Equal(own.offerRequestHash, parsed.requestHash[:]) &&
-			parsed.expectedRevision == *own.offerBaseRevision
-		if p.deviceID != own.deviceID && !(exactReplay && tradeIsTerminal(trade.state)) {
-			return onlineOutcome{err: wrongDeviceTradeError()}
-		}
+		trade, own, seat, snapshot := prologue.trade, prologue.own, prologue.seat, prologue.snapshot
 		// An exact replay of the last accepted offer is durable
 		// state, not live browse state: answer it before any
 		// snapshot or session checks so a lost response after
 		// settlement or closure still replays the summary. It
 		// also repairs discoverability and any lost offer/confirm
 		// publication through the single project-and-publish owner.
-		if exactReplay {
+		if prologue.replayOK {
 			s.projectAndNotifyTrade(trade)
 			body, encErr := s.tradeSummaryBody(trade, p.accountID)
 			if encErr != nil {
 				return onlineOutcome{err: encErr}
 			}
 			return onlineOutcome{status: http.StatusOK, body: body}
-		}
-		binding, liveErr := s.liveTradeBinding(p, trade.sessionID)
-		if liveErr != nil {
-			return onlineOutcome{err: liveErr}
-		}
-		if binding.CallerSeat != seat {
-			return onlineOutcome{err: wrongDeviceTradeError()}
-		}
-		browse, ok := s.browseForSession(trade.sessionID)
-		if !ok {
-			return onlineOutcome{err: conflictError("trade_conflict", "no live browse round")}
-		}
-		snapshot, snapErr := browse.visibleSnapshotCopy(seat)
-		if snapErr != nil {
-			return onlineOutcome{err: snapErr}
 		}
 		if parsed.partyRevision != own.partyRevision || parsed.partyRevision != snapshot.revision {
 			return onlineOutcome{err: conflictError("trade_conflict", "party revision does not match the frozen snapshot")}
@@ -1295,10 +1449,22 @@ func (s *Server) putTradeOffer(w http.ResponseWriter, r *http.Request, tradeID s
 				return execErr
 			}
 			newRevision := current.revision + 1
-			updated, reloadErr := loadTradeWith(ctx, tx, tradeID)
-			if reloadErr != nil {
-				return reloadErr
-			}
+			// Synthesize the post-update row from current plus the
+			// written offer fields: no other writer can interleave
+			// in this transaction, and the trades CAS below still
+			// guards the revision.
+			updated := current
+			updated.revision = newRevision
+			partySlot := parsed.partySlot
+			monSchema := snapshot.schema
+			offerBaseRevision := parsed.expectedRevision
+			ownUpdated := &updated.participants[seat]
+			ownUpdated.partySlot = &partySlot
+			ownUpdated.monSchema = &monSchema
+			ownUpdated.monBlob = record
+			ownUpdated.monSHA = recordSum[:]
+			ownUpdated.offerRequestHash = parsed.requestHash[:]
+			ownUpdated.offerBaseRevision = &offerBaseRevision
 			state := "negotiating"
 			var manifestBody []byte
 			var manifestHash []byte
@@ -1355,27 +1521,17 @@ func (s *Server) putTradeOffer(w http.ResponseWriter, r *http.Request, tradeID s
 			return onlineOutcome{err: tradeOutcomeUnknownError(tradeID)}
 		}
 		if expiredAbort {
-			cleanupCtx, cleanupCancel := s.cleanupContext()
-			if expired, loadErr := s.loadTrade(cleanupCtx, tradeID); loadErr == nil {
-				s.projectAndNotifyTrade(expired)
-			}
-			cleanupCancel()
+			// The expiry outcome is authoritative; the reload only
+			// publishes the abort, so its result is discarded.
+			_, _, _ = s.reloadAndPublishTrade(ctx, tradeID, p.accountID)
 			return onlineOutcome{err: conflictError("trade_expired", "trade negotiation has expired")}
 		}
 		// Postcommit reload under the bounded cleanup context:
 		// a canceled request must not lose the publication of a
 		// durable commit (an exact retry can still repair it).
-		cleanupCtx, cleanupCancel := s.cleanupContext()
-		updated, loadErr := s.loadTrade(cleanupCtx, tradeID)
-		cleanupCancel()
-		if loadErr != nil {
-			_ = s.reconcileTradeByID(tradeID)
-			return onlineOutcome{err: tradeOutcomeUnknownError(tradeID)}
-		}
-		s.projectAndNotifyTrade(updated)
-		body, encErr := s.tradeSummaryBody(updated, p.accountID)
-		if encErr != nil {
-			return onlineOutcome{err: encErr}
+		_, body, reloadErr := s.reloadAndPublishTrade(ctx, tradeID, p.accountID)
+		if reloadErr != nil {
+			return onlineOutcome{err: reloadErr}
 		}
 		return onlineOutcome{status: http.StatusOK, body: body}
 	}()
@@ -1420,46 +1576,31 @@ func (s *Server) confirmTrade(w http.ResponseWriter, r *http.Request, tradeID st
 	unlock := s.lockIdentity()
 	defer unlock()
 	out := func() onlineOutcome {
-		p, gateErr, retry := s.gateCheck(r, true)
+		// Confirm variant: a terminal row that is not an exact
+		// replay conflicts in the prologue, before any live
+		// lookup; no browse snapshot is resolved.
+		prologue, gateErr, retry := s.tradeMutationPrologue(r, tradeID, func(trade tradeRow, own *tradeParticipantRow) bool {
+			return tradeIsTerminal(trade.state) &&
+				confirmReplayMatches(trade, requestRevision, *req.ManifestSHA256)
+		}, false, true)
 		if gateErr != nil {
 			return onlineOutcome{err: gateErr, retryAfter: retry}
 		}
+		p, trade, seat := prologue.p, prologue.trade, prologue.seat
 		ctx := r.Context()
-		trade, own, seat, loadAPI := s.loadTradeForCaller(ctx, tradeID, p.accountID)
-		if loadAPI != nil {
-			return onlineOutcome{err: loadAPI}
-		}
-		if trade.effectiveState(s.meta.RecoveryEpoch) == "indeterminate" {
-			return onlineOutcome{err: tradeIndeterminateError()}
-		}
 		// Exact terminal confirm replay is account-authorized
 		// independently of the live session and bound device;
 		// nonterminal confirmation requires the bound device.
-		terminalReplay := tradeIsTerminal(trade.state) &&
-			confirmReplayMatches(trade, requestRevision, *req.ManifestSHA256)
-		if p.deviceID != own.deviceID && !terminalReplay {
-			return onlineOutcome{err: wrongDeviceTradeError()}
-		}
-		if tradeIsTerminal(trade.state) {
-			if terminalReplay {
-				// Repair a projection missed after commit (stable
-				// settlement deadline, one notification), then
-				// return the recorded decision unchanged.
-				s.projectAndNotifyTrade(trade)
-				body, encErr := s.tradeSummaryBody(trade, p.accountID)
-				if encErr != nil {
-					return onlineOutcome{err: encErr}
-				}
-				return onlineOutcome{status: http.StatusOK, body: body}
+		if prologue.replayOK {
+			// Repair a projection missed after commit (stable
+			// settlement deadline, one notification), then return
+			// the recorded decision unchanged.
+			s.projectAndNotifyTrade(trade)
+			body, encErr := s.tradeSummaryBody(trade, p.accountID)
+			if encErr != nil {
+				return onlineOutcome{err: encErr}
 			}
-			return onlineOutcome{err: conflictError("trade_conflict", "trade is already decided at a different revision")}
-		}
-		binding, liveErr := s.liveTradeBinding(p, trade.sessionID)
-		if liveErr != nil {
-			return onlineOutcome{err: liveErr}
-		}
-		if binding.CallerSeat != seat {
-			return onlineOutcome{err: wrongDeviceTradeError()}
+			return onlineOutcome{status: http.StatusOK, body: body}
 		}
 		now := s.now().Unix()
 		expiredAbort := false
@@ -1562,25 +1703,17 @@ func (s *Server) confirmTrade(w http.ResponseWriter, r *http.Request, tradeID st
 			return onlineOutcome{err: tradeOutcomeUnknownError(tradeID)}
 		}
 		if expiredAbort {
-			if expired, loadErr := s.loadTrade(ctx, tradeID); loadErr == nil && expired.state == "aborted" {
-				s.projectAndNotifyTrade(expired)
-			}
+			// The expiry outcome is authoritative; the reload only
+			// publishes the abort, so its result is discarded.
+			_, _, _ = s.reloadAndPublishTrade(ctx, tradeID, p.accountID)
 			return onlineOutcome{err: conflictError("trade_expired", "trade negotiation has expired")}
-		}
-		cleanupCtx, cleanupCancel := s.cleanupContext()
-		updated, loadErr := s.loadTrade(cleanupCtx, tradeID)
-		cleanupCancel()
-		if loadErr != nil {
-			_ = s.reconcileTradeByID(tradeID)
-			return onlineOutcome{err: tradeOutcomeUnknownError(tradeID)}
 		}
 		// The single project-and-publish owner announces a first
 		// confirmation or the terminal decision exactly once;
 		// retries neither re-notify nor move the deadline.
-		s.projectAndNotifyTrade(updated)
-		body, encErr := s.tradeSummaryBody(updated, p.accountID)
-		if encErr != nil {
-			return onlineOutcome{err: encErr}
+		_, body, reloadErr := s.reloadAndPublishTrade(ctx, tradeID, p.accountID)
+		if reloadErr != nil {
+			return onlineOutcome{err: reloadErr}
 		}
 		return onlineOutcome{status: http.StatusOK, body: body}
 	}()
@@ -1652,17 +1785,9 @@ func (s *Server) abortTradeOutcome(r *http.Request, p principal, tradeID string)
 		s.log.Error("abort trade failed", slog.String("request_id", requestIDFrom(r)), slog.String("error", writeErr.Error()))
 		return onlineOutcome{err: tradeOutcomeUnknownError(tradeID)}
 	}
-	cleanupCtx, cleanupCancel := s.cleanupContext()
-	updated, loadErr := s.loadTrade(cleanupCtx, tradeID)
-	cleanupCancel()
-	if loadErr != nil {
-		_ = s.reconcileTradeByID(tradeID)
-		return onlineOutcome{err: tradeOutcomeUnknownError(tradeID)}
-	}
-	s.projectAndNotifyTrade(updated)
-	body, encErr := s.tradeSummaryBody(updated, p.accountID)
-	if encErr != nil {
-		return onlineOutcome{err: encErr}
+	_, body, reloadErr := s.reloadAndPublishTrade(ctx, tradeID, p.accountID)
+	if reloadErr != nil {
+		return onlineOutcome{err: reloadErr}
 	}
 	return onlineOutcome{status: http.StatusOK, body: body}
 }
@@ -1939,40 +2064,33 @@ func (s *Server) listTradeHistory(w http.ResponseWriter, r *http.Request, playth
 			v := active.String
 			out.ActiveTradeID = &v
 		}
-		// measure encodes a candidate page. A cursor is reserved in
-		// the measurement whenever further entries remain beyond the
-		// candidate, so the byte cap holds for the final body
-		// including next_after.
-		measure := func(entries []tradeSummaryWire, includeCursor bool) int {
-			page := tradeHistoryWire{
-				Trades: entries, CurrentTradeSeq: out.CurrentTradeSeq, ActiveTradeID: out.ActiveTradeID,
-			}
-			if includeCursor {
-				page.NextAfter = decimalStringPtr(9223372036854775807)
-			}
-			body, encErr := encodeReply(page)
-			if encErr != nil {
-				return int(maxOutcomeBodyLimit) + 1
-			}
-			return len(body)
-		}
+		// Empty-page envelopes are measured once, with and without
+		// a reserved cursor. A cursor is reserved in the accounting
+		// whenever further entries remain beyond the candidate, so
+		// the byte cap holds for the final body including next_after.
+		// Each entry is encoded once for its size; the page itself is
+		// encoded only by the final writeJSON below.
+		withCursor := out
+		withCursor.NextAfter = decimalStringPtr(9223372036854775807)
+		accumulator := pageEntryAccumulator{envelopes: measurePageEnvelopes(out, withCursor)}
 		hasMore := len(ids) > int(limit)
 		var lastIncludedSeq *int64
 		for idx, id := range ids {
 			if int64(len(out.Trades)) >= limit {
 				break
 			}
-			trade, loadErr := loadTradeWith(ctx, tx, id)
+			trade, loadErr := loadTradeWithCols(ctx, tx, id, false)
 			if loadErr != nil {
 				return unavailable("load trade", loadErr)
 			}
 			summary := buildTradeSummary(trade, p.accountID, s.meta.RecoveryEpoch)
-			candidate := append(slices.Clone(out.Trades), summary)
-			if len(out.Trades) > 0 && measure(candidate, idx < len(ids)-1) > int(maxOutcomeBodyLimit) {
+			entrySize := encodedEntrySize(summary)
+			if !accumulator.accepts(entrySize, idx < len(ids)-1) {
 				hasMore = true
 				break
 			}
-			out.Trades = candidate
+			out.Trades = append(out.Trades, summary)
+			accumulator.add(entrySize)
 			// The cursor comes from the checkpoint already loaded for
 			// this page; do not reload the last trade to rediscover it.
 			if own, _ := trade.participantByAccount(p.accountID); own != nil && own.resultingTradeSeq != nil {
@@ -1994,4 +2112,81 @@ func (s *Server) listTradeHistory(w http.ResponseWriter, r *http.Request, playth
 		return
 	}
 	s.writeJSON(w, r, http.StatusOK, out)
+}
+
+// --- capped page accounting ---
+
+// pageEnvelopeSizes holds the encoded lengths (including the
+// trailing newline added by encodeReply) of an empty history
+// page, with and without a reserved next_after cursor. Measuring
+// the envelope once lets a page's exact encoded size be derived
+// by summing the entries already accepted into it plus the
+// separating commas, instead of re-encoding the whole candidate
+// page for every entry.
+type pageEnvelopeSizes struct {
+	withoutCursor int
+	withCursor    int
+}
+
+// measurePageEnvelopes encodes each empty-page envelope once. An
+// encoding failure leaves the over-limit sentinel, matching the
+// former per-candidate measurement failure for every entry past
+// the first.
+func measurePageEnvelopes(withoutCursor, withCursor any) pageEnvelopeSizes {
+	sizes := pageEnvelopeSizes{
+		withoutCursor: int(maxOutcomeBodyLimit) + 1,
+		withCursor:    int(maxOutcomeBodyLimit) + 1,
+	}
+	if body, err := encodeReply(withoutCursor); err == nil {
+		sizes.withoutCursor = len(body)
+	}
+	if body, err := encodeReply(withCursor); err == nil {
+		sizes.withCursor = len(body)
+	}
+	return sizes
+}
+
+// encodedEntrySize returns the encoded length of one entry as it
+// appears embedded in a page array: encodeReply's trailing newline
+// is not part of the embedded entry. An encoding failure returns
+// the over-limit sentinel, matching the former measurement.
+func encodedEntrySize(v any) int {
+	body, err := encodeReply(v)
+	if err != nil {
+		return int(maxOutcomeBodyLimit) + 1
+	}
+	return len(body) - 1
+}
+
+// pageEntryAccumulator tracks the accepted entries of one capped
+// page so the next candidate's exact encoded size is the envelope
+// plus every accepted entry plus this candidate, plus the commas
+// between entries.
+type pageEntryAccumulator struct {
+	envelopes  pageEnvelopeSizes
+	entryBytes int
+	included   int
+}
+
+func (a *pageEntryAccumulator) candidateSize(entryBytes int, includeCursor bool) int {
+	envelope := a.envelopes.withoutCursor
+	if includeCursor {
+		envelope = a.envelopes.withCursor
+	}
+	// The envelope already holds the array brackets and trailing
+	// newline; a candidate of included+1 entries adds included
+	// separating commas.
+	return envelope + a.entryBytes + entryBytes + a.included
+}
+
+// accepts reports whether the candidate fits under the body cap.
+// The first entry is always accepted, as the former measurement
+// checks only applied once a page already held an entry.
+func (a *pageEntryAccumulator) accepts(entryBytes int, includeCursor bool) bool {
+	return a.included == 0 || a.candidateSize(entryBytes, includeCursor) <= int(maxOutcomeBodyLimit)
+}
+
+func (a *pageEntryAccumulator) add(entryBytes int) {
+	a.entryBytes += entryBytes
+	a.included++
 }

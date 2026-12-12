@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/portemon-nitro/portemon-server/internal/uuid"
@@ -87,9 +88,11 @@ func parseMigrationVersion(name string) (int, error) {
 	return version, nil
 }
 
-func currentMigrations() ([]migration, error) {
+// currentMigrations loads the embedded migrations once per process;
+// callers must not mutate the returned slice.
+var currentMigrations = sync.OnceValues(func() ([]migration, error) {
 	return loadMigrations(embeddedMigrations)
-}
+})
 
 // Init initializes a freshly created, empty database: it applies the
 // first migration and inserts the generated server identity in the same
@@ -356,8 +359,7 @@ func readMeta(ctx context.Context, db *sql.DB, requireCurrent bool) (meta Meta, 
 		return Meta{}, fmt.Errorf("store: server_meta must contain exactly one row, found %d", count)
 	}
 	for _, value := range []string{serviceID, recoveryEpoch} {
-		parsed, parseErr := uuid.Parse(value)
-		if parseErr != nil || parsed.IsZero() {
+		if !isCanonicalUUID(value) {
 			return Meta{}, errors.New("store: server metadata contains a non-canonical UUID")
 		}
 	}

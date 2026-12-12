@@ -51,33 +51,36 @@ func (u UUID) IsZero() bool {
 // Parse parses a canonical lowercase hyphenated UUID. Uppercase digits,
 // missing hyphens, and surrounding text are rejected.
 func Parse(s string) (UUID, error) {
-	if len(s) != 36 || s[8] != '-' || s[13] != '-' || s[18] != '-' || s[23] != '-' {
+	if len(s) != 36 {
 		return UUID{}, fmt.Errorf("%w: %q", ErrInvalid, s)
 	}
-	for i, c := range s {
+	var u UUID
+	dst := 0
+	high := true
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if i == 8 || i == 13 || i == 18 || i == 23 {
+			if c != '-' {
+				return UUID{}, fmt.Errorf("%w: %q", ErrInvalid, s)
+			}
+			continue
+		}
+		var v byte
 		switch {
-		case i == 8 || i == 13 || i == 18 || i == 23:
 		case c >= '0' && c <= '9':
+			v = c - '0'
 		case c >= 'a' && c <= 'f':
+			v = c - 'a' + 10
 		default:
 			return UUID{}, fmt.Errorf("%w: %q", ErrInvalid, s)
 		}
-	}
-	var u UUID
-	parts := []struct {
-		dst []byte
-		src string
-	}{
-		{u[0:4], s[0:8]},
-		{u[4:6], s[9:13]},
-		{u[6:8], s[14:18]},
-		{u[8:10], s[19:23]},
-		{u[10:16], s[24:36]},
-	}
-	for _, p := range parts {
-		if _, err := hex.Decode(p.dst, []byte(p.src)); err != nil {
-			return UUID{}, fmt.Errorf("%w: %q", ErrInvalid, s)
+		if high {
+			u[dst] = v << 4
+		} else {
+			u[dst] |= v
+			dst++
 		}
+		high = !high
 	}
 	return u, nil
 }

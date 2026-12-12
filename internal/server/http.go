@@ -19,6 +19,8 @@ const requestIDKey contextKey = "request_id"
 // growing counters elsewhere are decimal strings.
 const protocolVersion = 1
 
+var infoFeatures = []string{"presence", "facilities", "recruitment", "negotiation", "events", "trades", "battles", "moderation", "mystery_gift", "gts", "global_terminal", "wifi_battle_tower", "cooperative_frontier"}
+
 type errorBody struct {
 	Code      string            `json:"code"`
 	Message   string            `json:"message"`
@@ -67,8 +69,7 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			s.log.Error("http handler panic",
-				slog.String("request_id", requestID),
+			s.logWithRequest(r, slog.LevelError, "http handler panic", nil,
 				slog.String("method", r.Method),
 				slog.String("path", logPath(r.URL.Path)),
 				slog.Any("panic", recovered))
@@ -79,8 +80,7 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 	defer func() {
-		s.log.Info("http request",
-			slog.String("request_id", requestID),
+		s.logWithRequest(r, slog.LevelInfo, "http request", nil,
 			slog.String("method", r.Method),
 			slog.String("path", logPath(r.URL.Path)),
 			slog.Int("status", rec.status),
@@ -122,7 +122,7 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request) {
 				Commit:    s.build.Commit,
 				SourceURL: s.build.SourceURL,
 			},
-			Features: []string{"presence", "facilities", "recruitment", "negotiation", "events", "trades", "battles", "moderation", "mystery_gift", "gts", "global_terminal", "wifi_battle_tower", "cooperative_frontier"},
+			Features: infoFeatures,
 		})
 	default:
 		s.writeError(rec, r, notFoundError())
@@ -154,17 +154,23 @@ func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
 	s.writeJSON(w, r, http.StatusOK, statusResponse{Status: "ok"})
 }
 
+func (s *Server) logWithRequest(r *http.Request, level slog.Level, msg string, err error, attrs ...slog.Attr) {
+	logged := make([]slog.Attr, 0, len(attrs)+2)
+	logged = append(logged, slog.String("request_id", requestIDFrom(r)))
+	if err != nil {
+		logged = append(logged, slog.String("error", err.Error()))
+	}
+	logged = append(logged, attrs...)
+	s.log.LogAttrs(context.Background(), level, msg, logged...)
+}
+
 func (s *Server) logReadinessFailure(r *http.Request, err error) {
-	s.log.Warn("readiness check failed",
-		slog.String("request_id", requestIDFrom(r)),
-		slog.String("error", err.Error()))
+	s.logWithRequest(r, slog.LevelWarn, "readiness check failed", err)
 }
 
 func (s *Server) writeJSON(w http.ResponseWriter, r *http.Request, status int, v any) {
 	if err := encodeJSON(w, status, v); err != nil {
-		s.log.Error("encode response failed",
-			slog.String("request_id", requestIDFrom(r)),
-			slog.String("error", err.Error()))
+		s.logWithRequest(r, slog.LevelError, "encode response failed", err)
 		if rec, ok := w.(*responseRecorder); ok && !rec.wroteHeader {
 			s.writeError(w, r, internalError())
 		}
@@ -184,9 +190,7 @@ func (s *Server) writeError(w http.ResponseWriter, r *http.Request, err error) {
 		body.Error.Details = map[string]string{}
 	}
 	if encErr := encodeJSON(w, apiErr.Status, body); encErr != nil {
-		s.log.Error("encode error response failed",
-			slog.String("request_id", requestIDFrom(r)),
-			slog.String("error", encErr.Error()))
+		s.logWithRequest(r, slog.LevelError, "encode error response failed", encErr)
 	}
 }
 
@@ -254,73 +258,86 @@ func (s *Server) routeFeature(w http.ResponseWriter, r *http.Request) bool {
 		return false
 	}
 	rest := segments[1:]
+	if s.routeAccounts(w, r, rest) {
+		return true
+	}
+	if s.routePresenceGroups(w, r, rest) {
+		return true
+	}
+	if s.routePlaythroughGTSGifts(w, r, rest) {
+		return true
+	}
+	if s.routeBattles(w, r, rest) {
+		return true
+	}
+	if s.routeTerminalTower(w, r, rest) {
+		return true
+	}
+	if s.routeTrades(w, r, rest) {
+		return true
+	}
+	return false
+}
+
+// routeAccounts handles accounts, devices, device-pairings, friends, and saves.
+func (s *Server) routeAccounts(w http.ResponseWriter, r *http.Request, rest []string) bool {
 	switch {
 	case len(rest) == 1 && rest[0] == "accounts":
-		if r.Method != http.MethodPost {
-			s.methodNotAllowed(w, r, http.MethodPost)
+		if !s.guardMethod(w, r, http.MethodPost) {
 			return true
 		}
 		s.createAccount(w, r)
 		return true
 	case len(rest) == 2 && rest[0] == "accounts" && rest[1] == "recover":
-		if r.Method != http.MethodPost {
-			s.methodNotAllowed(w, r, http.MethodPost)
+		if !s.guardMethod(w, r, http.MethodPost) {
 			return true
 		}
 		s.recoverAccount(w, r)
 		return true
 	case len(rest) == 1 && rest[0] == "account":
-		if r.Method != http.MethodGet {
-			s.methodNotAllowed(w, r, http.MethodGet)
+		if !s.guardMethod(w, r, http.MethodGet) {
 			return true
 		}
 		s.getAccount(w, r)
 		return true
 	case len(rest) == 1 && rest[0] == "devices":
-		if r.Method != http.MethodGet {
-			s.methodNotAllowed(w, r, http.MethodGet)
+		if !s.guardMethod(w, r, http.MethodGet) {
 			return true
 		}
 		s.listDevices(w, r)
 		return true
 	case len(rest) == 2 && rest[0] == "devices":
-		if r.Method != http.MethodDelete {
-			s.methodNotAllowed(w, r, http.MethodDelete)
+		if !s.guardMethod(w, r, http.MethodDelete) {
 			return true
 		}
 		s.revokeDevice(w, r, rest[1])
 		return true
 	case len(rest) == 1 && rest[0] == "device-pairings":
-		if r.Method != http.MethodPost {
-			s.methodNotAllowed(w, r, http.MethodPost)
+		if !s.guardMethod(w, r, http.MethodPost) {
 			return true
 		}
 		s.createPairing(w, r)
 		return true
 	case len(rest) == 2 && rest[0] == "device-pairings" && rest[1] == "approve":
-		if r.Method != http.MethodPost {
-			s.methodNotAllowed(w, r, http.MethodPost)
+		if !s.guardMethod(w, r, http.MethodPost) {
 			return true
 		}
 		s.approvePairing(w, r)
 		return true
 	case len(rest) == 2 && rest[0] == "device-pairings":
-		if r.Method != http.MethodGet {
-			s.methodNotAllowed(w, r, http.MethodGet)
+		if !s.guardMethod(w, r, http.MethodGet) {
 			return true
 		}
 		s.getPairing(w, r, rest[1])
 		return true
 	case len(rest) == 3 && rest[0] == "device-pairings" && rest[2] == "claim":
-		if r.Method != http.MethodPost {
-			s.methodNotAllowed(w, r, http.MethodPost)
+		if !s.guardMethod(w, r, http.MethodPost) {
 			return true
 		}
 		s.claimPairing(w, r, rest[1])
 		return true
 	case len(rest) == 1 && rest[0] == "friends":
-		if r.Method != http.MethodGet {
-			s.methodNotAllowed(w, r, http.MethodGet)
+		if !s.guardMethod(w, r, http.MethodGet) {
 			return true
 		}
 		s.listFriends(w, r)
@@ -336,8 +353,7 @@ func (s *Server) routeFeature(w http.ResponseWriter, r *http.Request) bool {
 		}
 		return true
 	case len(rest) == 1 && rest[0] == "saves":
-		if r.Method != http.MethodGet {
-			s.methodNotAllowed(w, r, http.MethodGet)
+		if !s.guardMethod(w, r, http.MethodGet) {
 			return true
 		}
 		s.listSaves(w, r)
@@ -355,22 +371,26 @@ func (s *Server) routeFeature(w http.ResponseWriter, r *http.Request) bool {
 		}
 		return true
 	case len(rest) == 3 && rest[0] == "saves" && rest[2] == "versions":
-		if r.Method != http.MethodGet {
-			s.methodNotAllowed(w, r, http.MethodGet)
+		if !s.guardMethod(w, r, http.MethodGet) {
 			return true
 		}
 		s.listVersions(w, r, rest[1])
 		return true
+	}
+	return false
+}
+
+// routePresenceGroups handles presences, groups, requests, and sessions.
+func (s *Server) routePresenceGroups(w http.ResponseWriter, r *http.Request, rest []string) bool {
+	switch {
 	case len(rest) == 1 && rest[0] == "presences":
-		if r.Method != http.MethodPost {
-			s.methodNotAllowed(w, r, http.MethodPost)
+		if !s.guardMethod(w, r, http.MethodPost) {
 			return true
 		}
 		s.createPresence(w, r)
 		return true
 	case len(rest) == 1 && rest[0] == "presence":
-		if r.Method != http.MethodGet {
-			s.methodNotAllowed(w, r, http.MethodGet)
+		if !s.guardMethod(w, r, http.MethodGet) {
 			return true
 		}
 		s.getOwnPresence(w, r)
@@ -386,29 +406,25 @@ func (s *Server) routeFeature(w http.ResponseWriter, r *http.Request) bool {
 		}
 		return true
 	case len(rest) == 3 && rest[0] == "presences" && rest[2] == "advertisement":
-		if r.Method != http.MethodPut {
-			s.methodNotAllowed(w, r, http.MethodPut)
+		if !s.guardMethod(w, r, http.MethodPut) {
 			return true
 		}
 		s.putAdvertisement(w, r, rest[1])
 		return true
 	case len(rest) == 3 && rest[0] == "presences" && rest[2] == "participants":
-		if r.Method != http.MethodGet {
-			s.methodNotAllowed(w, r, http.MethodGet)
+		if !s.guardMethod(w, r, http.MethodGet) {
 			return true
 		}
 		s.listParticipants(w, r, rest[1])
 		return true
 	case len(rest) == 3 && rest[0] == "presences" && rest[2] == "friends":
-		if r.Method != http.MethodGet {
-			s.methodNotAllowed(w, r, http.MethodGet)
+		if !s.guardMethod(w, r, http.MethodGet) {
 			return true
 		}
 		s.listOnlineFriends(w, r, rest[1])
 		return true
 	case len(rest) == 3 && rest[0] == "presences" && rest[2] == "friend-code-shares":
-		if r.Method != http.MethodPost {
-			s.methodNotAllowed(w, r, http.MethodPost)
+		if !s.guardMethod(w, r, http.MethodPost) {
 			return true
 		}
 		s.shareFriendCode(w, r, rest[1])
@@ -424,78 +440,67 @@ func (s *Server) routeFeature(w http.ResponseWriter, r *http.Request) bool {
 		}
 		return true
 	case len(rest) == 3 && rest[0] == "presences" && rest[2] == "requests":
-		if r.Method != http.MethodGet {
-			s.methodNotAllowed(w, r, http.MethodGet)
+		if !s.guardMethod(w, r, http.MethodGet) {
 			return true
 		}
 		s.listRequests(w, r, rest[1])
 		return true
 	case len(rest) == 3 && rest[0] == "presences" && rest[2] == "events":
-		if r.Method != http.MethodGet {
-			s.methodNotAllowed(w, r, http.MethodGet)
+		if !s.guardMethod(w, r, http.MethodGet) {
 			return true
 		}
 		s.pollEvents(w, r, rest[1])
 		return true
 	case len(rest) == 2 && rest[0] == "groups":
-		if r.Method != http.MethodGet {
-			s.methodNotAllowed(w, r, http.MethodGet)
+		if !s.guardMethod(w, r, http.MethodGet) {
 			return true
 		}
 		s.getGroup(w, r, rest[1])
 		return true
 	case len(rest) == 4 && rest[0] == "groups" && rest[2] == "members":
-		if r.Method != http.MethodDelete {
-			s.methodNotAllowed(w, r, http.MethodDelete)
+		if !s.guardMethod(w, r, http.MethodDelete) {
 			return true
 		}
 		s.deleteGroupMember(w, r, rest[1], rest[3])
 		return true
 	case len(rest) == 3 && rest[0] == "groups" && rest[2] == "invitations":
-		if r.Method != http.MethodPost {
-			s.methodNotAllowed(w, r, http.MethodPost)
+		if !s.guardMethod(w, r, http.MethodPost) {
 			return true
 		}
 		s.createInvitation(w, r, rest[1])
 		return true
 	case len(rest) == 3 && rest[0] == "groups" && rest[2] == "applications":
-		if r.Method != http.MethodPost {
-			s.methodNotAllowed(w, r, http.MethodPost)
+		if !s.guardMethod(w, r, http.MethodPost) {
 			return true
 		}
 		s.createApplication(w, r, rest[1])
 		return true
 	case len(rest) == 3 && rest[0] == "groups" && rest[2] == "renegotiate":
-		if r.Method != http.MethodPost {
-			s.methodNotAllowed(w, r, http.MethodPost)
+		if !s.guardMethod(w, r, http.MethodPost) {
 			return true
 		}
 		s.renegotiateGroup(w, r, rest[1])
 		return true
 	case len(rest) == 3 && rest[0] == "groups" && rest[2] == "ack":
-		if r.Method != http.MethodPost {
-			s.methodNotAllowed(w, r, http.MethodPost)
+		if !s.guardMethod(w, r, http.MethodPost) {
 			return true
 		}
 		s.ackGroup(w, r, rest[1])
 		return true
 	case len(rest) == 3 && rest[0] == "groups" && rest[2] == "start":
-		if r.Method != http.MethodPost {
-			s.methodNotAllowed(w, r, http.MethodPost)
+		if !s.guardMethod(w, r, http.MethodPost) {
 			return true
 		}
 		s.startGroup(w, r, rest[1])
 		return true
 	case len(rest) == 3 && rest[0] == "requests" && rest[2] == "reply":
-		if r.Method != http.MethodPost {
-			s.methodNotAllowed(w, r, http.MethodPost)
+		if !s.guardMethod(w, r, http.MethodPost) {
 			return true
 		}
 		s.replyRequest(w, r, rest[1])
 		return true
 	case len(rest) == 2 && rest[0] == "requests":
-		if r.Method != http.MethodDelete {
-			s.methodNotAllowed(w, r, http.MethodDelete)
+		if !s.guardMethod(w, r, http.MethodDelete) {
 			return true
 		}
 		s.deleteRequest(w, r, rest[1])
@@ -510,16 +515,21 @@ func (s *Server) routeFeature(w http.ResponseWriter, r *http.Request) bool {
 			s.methodNotAllowed(w, r, "GET, DELETE")
 		}
 		return true
+	}
+	return false
+}
+
+// routePlaythroughGTSGifts handles gifts, gts, and playthrough gift/gts routes.
+func (s *Server) routePlaythroughGTSGifts(w http.ResponseWriter, r *http.Request, rest []string) bool {
+	switch {
 	case len(rest) == 2 && rest[0] == "gifts" && rest[1] == "active":
-		if r.Method != http.MethodGet {
-			s.methodNotAllowed(w, r, http.MethodGet)
+		if !s.guardMethod(w, r, http.MethodGet) {
 			return true
 		}
 		s.getActiveGift(w, r)
 		return true
 	case len(rest) == 3 && rest[0] == "playthroughs" && rest[2] == "gifts":
-		if r.Method != http.MethodGet {
-			s.methodNotAllowed(w, r, http.MethodGet)
+		if !s.guardMethod(w, r, http.MethodGet) {
 			return true
 		}
 		s.listGiftReceipts(w, r, rest[1])
@@ -545,16 +555,14 @@ func (s *Server) routeFeature(w http.ResponseWriter, r *http.Request) bool {
 		}
 		return true
 	case len(rest) == 3 && rest[0] == "gts" && rest[1] == "listings":
-		if r.Method != http.MethodGet {
-			s.methodNotAllowed(w, r, http.MethodGet)
+		if !s.guardMethod(w, r, http.MethodGet) {
 			return true
 		}
 		s.readGTSListing(w, r, rest[2])
 		return true
 	case len(rest) == 4 && rest[0] == "gts" && rest[1] == "listings" &&
 		(rest[3] == "exchange" || rest[3] == "withdraw" || rest[3] == "claim"):
-		if r.Method != http.MethodPost {
-			s.methodNotAllowed(w, r, http.MethodPost)
+		if !s.guardMethod(w, r, http.MethodPost) {
 			return true
 		}
 		switch rest[3] {
@@ -567,36 +575,31 @@ func (s *Server) routeFeature(w http.ResponseWriter, r *http.Request) bool {
 		}
 		return true
 	case len(rest) == 3 && rest[0] == "gts" && rest[1] == "operations":
-		if r.Method != http.MethodGet {
-			s.methodNotAllowed(w, r, http.MethodGet)
+		if !s.guardMethod(w, r, http.MethodGet) {
 			return true
 		}
 		s.readGTSOperation(w, r, rest[2])
 		return true
 	case len(rest) == 4 && rest[0] == "gts" && rest[1] == "operations" && rest[3] == "cancel":
-		if r.Method != http.MethodPost {
-			s.methodNotAllowed(w, r, http.MethodPost)
+		if !s.guardMethod(w, r, http.MethodPost) {
 			return true
 		}
 		s.cancelGTSOperation(w, r, rest[2])
 		return true
 	case len(rest) == 4 && rest[0] == "gts" && rest[1] == "operations" && rest[3] == "applied":
-		if r.Method != http.MethodPost {
-			s.methodNotAllowed(w, r, http.MethodPost)
+		if !s.guardMethod(w, r, http.MethodPost) {
 			return true
 		}
 		s.applyGTSOperation(w, r, rest[2])
 		return true
 	case len(rest) == 3 && rest[0] == "playthroughs" && rest[2] == "gts":
-		if r.Method != http.MethodGet {
-			s.methodNotAllowed(w, r, http.MethodGet)
+		if !s.guardMethod(w, r, http.MethodGet) {
 			return true
 		}
 		s.readOwnGTSListing(w, r, rest[1])
 		return true
 	case len(rest) == 3 && rest[0] == "playthroughs" && rest[2] == "transfers":
-		if r.Method != http.MethodGet {
-			s.methodNotAllowed(w, r, http.MethodGet)
+		if !s.guardMethod(w, r, http.MethodGet) {
 			return true
 		}
 		s.listGTSTransfers(w, r, rest[1])
@@ -611,41 +614,13 @@ func (s *Server) routeFeature(w http.ResponseWriter, r *http.Request) bool {
 			s.methodNotAllowed(w, r, "GET, POST")
 		}
 		return true
-	case len(rest) == 3 && rest[0] == "playthroughs" && rest[2] == "trades":
-		if r.Method != http.MethodGet {
-			s.methodNotAllowed(w, r, http.MethodGet)
-			return true
-		}
-		s.listTradeHistory(w, r, rest[1])
-		return true
-	case len(rest) == 3 && rest[0] == "sessions" && rest[2] == "trade":
-		if r.Method != http.MethodGet {
-			s.methodNotAllowed(w, r, http.MethodGet)
-			return true
-		}
-		s.tradeBrowseState(w, r, rest[1])
-		return true
-	case len(rest) == 4 && rest[0] == "sessions" && rest[2] == "trade" && rest[3] == "party":
-		if r.Method != http.MethodPut {
-			s.methodNotAllowed(w, r, http.MethodPut)
-			return true
-		}
-		s.putTradeParty(w, r, rest[1])
-		return true
-	case len(rest) == 4 && rest[0] == "sessions" && rest[2] == "trade" && rest[3] == "cursor":
-		if r.Method != http.MethodPut {
-			s.methodNotAllowed(w, r, http.MethodPut)
-			return true
-		}
-		s.putTradeCursor(w, r, rest[1])
-		return true
-	case len(rest) == 5 && rest[0] == "sessions" && rest[2] == "trade" && rest[3] == "parties":
-		if r.Method != http.MethodGet {
-			s.methodNotAllowed(w, r, http.MethodGet)
-			return true
-		}
-		s.readTradeParty(w, r, rest[1], rest[4])
-		return true
+	}
+	return false
+}
+
+// routeBattles handles frontier battles, sessions battles, and battles.
+func (s *Server) routeBattles(w http.ResponseWriter, r *http.Request, rest []string) bool {
+	switch {
 	case len(rest) == 3 && rest[0] == "sessions" && rest[2] == "frontier":
 		switch r.Method {
 		case http.MethodPost:
@@ -657,89 +632,84 @@ func (s *Server) routeFeature(w http.ResponseWriter, r *http.Request) bool {
 		}
 		return true
 	case len(rest) == 4 && rest[0] == "sessions" && rest[2] == "frontier" && rest[3] == "boundaries":
-		if r.Method != http.MethodPost {
-			s.methodNotAllowed(w, r, http.MethodPost)
+		if !s.guardMethod(w, r, http.MethodPost) {
 			return true
 		}
 		s.postFrontierBoundary(w, r, rest[1])
 		return true
 	case len(rest) == 4 && rest[0] == "sessions" && rest[2] == "frontier" && rest[3] == "choices":
-		if r.Method != http.MethodPost {
-			s.methodNotAllowed(w, r, http.MethodPost)
+		if !s.guardMethod(w, r, http.MethodPost) {
 			return true
 		}
 		s.postFrontierChoice(w, r, rest[1])
 		return true
 	case len(rest) == 4 && rest[0] == "sessions" && rest[2] == "frontier" && rest[3] == "abort":
-		if r.Method != http.MethodPost {
-			s.methodNotAllowed(w, r, http.MethodPost)
+		if !s.guardMethod(w, r, http.MethodPost) {
 			return true
 		}
 		s.postFrontierAbort(w, r, rest[1])
 		return true
 	case len(rest) == 3 && rest[0] == "sessions" && rest[2] == "battles":
-		if r.Method != http.MethodPost {
-			s.methodNotAllowed(w, r, http.MethodPost)
+		if !s.guardMethod(w, r, http.MethodPost) {
 			return true
 		}
 		s.createBattle(w, r, rest[1])
 		return true
 	case len(rest) == 2 && rest[0] == "battles":
-		if r.Method != http.MethodGet {
-			s.methodNotAllowed(w, r, http.MethodGet)
+		if !s.guardMethod(w, r, http.MethodGet) {
 			return true
 		}
 		s.getBattleSnapshot(w, r, rest[1])
 		return true
 	case len(rest) == 3 && rest[0] == "battles" && rest[2] == "setup":
-		if r.Method != http.MethodPut {
-			s.methodNotAllowed(w, r, http.MethodPut)
+		if !s.guardMethod(w, r, http.MethodPut) {
 			return true
 		}
 		s.putBattleSetup(w, r, rest[1])
 		return true
 	case len(rest) == 3 && rest[0] == "battles" && rest[2] == "boundaries":
-		if r.Method != http.MethodPost {
-			s.methodNotAllowed(w, r, http.MethodPost)
+		if !s.guardMethod(w, r, http.MethodPost) {
 			return true
 		}
 		s.postBattleBoundary(w, r, rest[1])
 		return true
 	case len(rest) == 3 && rest[0] == "battles" && rest[2] == "choices":
-		if r.Method != http.MethodPost {
-			s.methodNotAllowed(w, r, http.MethodPost)
+		if !s.guardMethod(w, r, http.MethodPost) {
 			return true
 		}
 		s.postBattleChoices(w, r, rest[1])
 		return true
 	case len(rest) == 3 && rest[0] == "battles" && rest[2] == "forfeit":
-		if r.Method != http.MethodPost {
-			s.methodNotAllowed(w, r, http.MethodPost)
+		if !s.guardMethod(w, r, http.MethodPost) {
 			return true
 		}
 		s.postBattleForfeit(w, r, rest[1])
 		return true
 	case len(rest) == 3 && rest[0] == "battles" && rest[2] == "abort":
-		if r.Method != http.MethodPost {
-			s.methodNotAllowed(w, r, http.MethodPost)
+		if !s.guardMethod(w, r, http.MethodPost) {
 			return true
 		}
 		s.postBattleAbort(w, r, rest[1])
 		return true
 	case len(rest) == 3 && rest[0] == "battles" && rest[2] == "report":
-		if r.Method != http.MethodGet {
-			s.methodNotAllowed(w, r, http.MethodGet)
+		if !s.guardMethod(w, r, http.MethodGet) {
 			return true
 		}
 		s.getBattleReport(w, r, rest[1])
 		return true
 	case len(rest) == 4 && rest[0] == "battles" && rest[2] == "teams":
-		if r.Method != http.MethodGet {
-			s.methodNotAllowed(w, r, http.MethodGet)
+		if !s.guardMethod(w, r, http.MethodGet) {
 			return true
 		}
 		s.getBattleTeam(w, r, rest[1], rest[3])
 		return true
+	}
+	return false
+}
+
+// routeTerminalTower handles terminal publications and wifi-tower routes.
+func (s *Server) routeTerminalTower(w http.ResponseWriter, r *http.Request, rest []string) bool {
+	switch {
 	case len(rest) == 2 && rest[0] == "terminal" && rest[1] == "boxes":
 		switch r.Method {
 		case http.MethodPost:
@@ -761,8 +731,7 @@ func (s *Server) routeFeature(w http.ResponseWriter, r *http.Request) bool {
 		}
 		return true
 	case len(rest) == 4 && rest[0] == "terminal" && rest[1] == "boxes" && rest[3] == "view":
-		if r.Method != http.MethodPost {
-			s.methodNotAllowed(w, r, http.MethodPost)
+		if !s.guardMethod(w, r, http.MethodPost) {
 			return true
 		}
 		s.recordTerminalMark(w, r, terminalKindBox, "id", rest[2], "view")
@@ -788,8 +757,7 @@ func (s *Server) routeFeature(w http.ResponseWriter, r *http.Request) bool {
 		}
 		return true
 	case len(rest) == 4 && rest[0] == "terminal" && rest[1] == "dress-up" && rest[3] == "view":
-		if r.Method != http.MethodPost {
-			s.methodNotAllowed(w, r, http.MethodPost)
+		if !s.guardMethod(w, r, http.MethodPost) {
 			return true
 		}
 		s.recordTerminalMark(w, r, terminalKindDressUp, "id", rest[2], "view")
@@ -805,8 +773,7 @@ func (s *Server) routeFeature(w http.ResponseWriter, r *http.Request) bool {
 		}
 		return true
 	case len(rest) == 3 && rest[0] == "terminal" && rest[1] == "videos" && rest[2] == "top":
-		if r.Method != http.MethodGet {
-			s.methodNotAllowed(w, r, http.MethodGet)
+		if !s.guardMethod(w, r, http.MethodGet) {
 			return true
 		}
 		s.listTerminalTopVideos(w, r)
@@ -822,22 +789,19 @@ func (s *Server) routeFeature(w http.ResponseWriter, r *http.Request) bool {
 		}
 		return true
 	case len(rest) == 4 && rest[0] == "terminal" && rest[1] == "videos" && (rest[3] == "view" || rest[3] == "saved"):
-		if r.Method != http.MethodPost {
-			s.methodNotAllowed(w, r, http.MethodPost)
+		if !s.guardMethod(w, r, http.MethodPost) {
 			return true
 		}
 		s.recordTerminalMark(w, r, terminalKindVideo, "video_number", rest[2], rest[3])
 		return true
 	case len(rest) == 2 && rest[0] == "terminal" && rest[1] == "rankings":
-		if r.Method != http.MethodGet {
-			s.methodNotAllowed(w, r, http.MethodGet)
+		if !s.guardMethod(w, r, http.MethodGet) {
 			return true
 		}
 		s.getTerminalRankings(w, r)
 		return true
 	case len(rest) == 3 && rest[0] == "terminal" && rest[1] == "rankings":
-		if r.Method != http.MethodPut {
-			s.methodNotAllowed(w, r, "PUT")
+		if !s.guardMethod(w, r, http.MethodPut) {
 			return true
 		}
 		s.submitTerminalRankings(w, r, rest[2])
@@ -853,104 +817,137 @@ func (s *Server) routeFeature(w http.ResponseWriter, r *http.Request) bool {
 		}
 		return true
 	case len(rest) == 2 && rest[0] == "wifi-tower" && rest[1] == "rooms":
-		if r.Method != http.MethodGet {
-			s.methodNotAllowed(w, r, http.MethodGet)
+		if !s.guardMethod(w, r, http.MethodGet) {
 			return true
 		}
 		s.listTowerRooms(w, r)
 		return true
 	case len(rest) == 2 && rest[0] == "wifi-tower" && rest[1] == "leaders":
-		if r.Method != http.MethodGet {
-			s.methodNotAllowed(w, r, http.MethodGet)
+		if !s.guardMethod(w, r, http.MethodGet) {
 			return true
 		}
 		s.listTowerLeaders(w, r)
 		return true
 	case len(rest) == 3 && rest[0] == "playthroughs" && rest[2] == "wifi-tower":
-		if r.Method != http.MethodGet {
-			s.methodNotAllowed(w, r, http.MethodGet)
+		if !s.guardMethod(w, r, http.MethodGet) {
 			return true
 		}
 		s.getTowerState(w, r, rest[1])
 		return true
 	case len(rest) == 4 && rest[0] == "playthroughs" && rest[2] == "wifi-tower" && rest[3] == "challenges":
-		if r.Method != http.MethodPost {
-			s.methodNotAllowed(w, r, http.MethodPost)
+		if !s.guardMethod(w, r, http.MethodPost) {
 			return true
 		}
 		s.createTowerChallenge(w, r, rest[1])
 		return true
 	case len(rest) == 3 && rest[0] == "wifi-tower" && rest[1] == "challenges":
-		if r.Method != http.MethodGet {
-			s.methodNotAllowed(w, r, http.MethodGet)
+		if !s.guardMethod(w, r, http.MethodGet) {
 			return true
 		}
 		s.getTowerChallenge(w, r, rest[2])
 		return true
 	case len(rest) == 4 && rest[0] == "wifi-tower" && rest[1] == "challenges" && rest[3] == "result":
-		if r.Method != http.MethodPost {
-			s.methodNotAllowed(w, r, http.MethodPost)
+		if !s.guardMethod(w, r, http.MethodPost) {
 			return true
 		}
 		s.submitTowerResult(w, r, rest[2])
 		return true
 	case len(rest) == 4 && rest[0] == "wifi-tower" && rest[1] == "challenges" && rest[3] == "abandon":
-		if r.Method != http.MethodPost {
-			s.methodNotAllowed(w, r, http.MethodPost)
+		if !s.guardMethod(w, r, http.MethodPost) {
 			return true
 		}
 		s.abandonTowerChallenge(w, r, rest[2])
 		return true
+	}
+	return false
+}
+
+// routeTrades handles trades and session trade routes.
+func (s *Server) routeTrades(w http.ResponseWriter, r *http.Request, rest []string) bool {
+	switch {
+	case len(rest) == 3 && rest[0] == "playthroughs" && rest[2] == "trades":
+		if !s.guardMethod(w, r, http.MethodGet) {
+			return true
+		}
+		s.listTradeHistory(w, r, rest[1])
+		return true
+	case len(rest) == 3 && rest[0] == "sessions" && rest[2] == "trade":
+		if !s.guardMethod(w, r, http.MethodGet) {
+			return true
+		}
+		s.tradeBrowseState(w, r, rest[1])
+		return true
+	case len(rest) == 4 && rest[0] == "sessions" && rest[2] == "trade" && rest[3] == "party":
+		if !s.guardMethod(w, r, http.MethodPut) {
+			return true
+		}
+		s.putTradeParty(w, r, rest[1])
+		return true
+	case len(rest) == 4 && rest[0] == "sessions" && rest[2] == "trade" && rest[3] == "cursor":
+		if !s.guardMethod(w, r, http.MethodPut) {
+			return true
+		}
+		s.putTradeCursor(w, r, rest[1])
+		return true
+	case len(rest) == 5 && rest[0] == "sessions" && rest[2] == "trade" && rest[3] == "parties":
+		if !s.guardMethod(w, r, http.MethodGet) {
+			return true
+		}
+		s.readTradeParty(w, r, rest[1], rest[4])
+		return true
 	case len(rest) == 3 && rest[0] == "sessions" && rest[2] == "trades":
-		if r.Method != http.MethodPost {
-			s.methodNotAllowed(w, r, http.MethodPost)
+		if !s.guardMethod(w, r, http.MethodPost) {
 			return true
 		}
 		s.createTrade(w, r, rest[1])
 		return true
 	case len(rest) == 2 && rest[0] == "trades":
-		if r.Method != http.MethodGet {
-			s.methodNotAllowed(w, r, http.MethodGet)
+		if !s.guardMethod(w, r, http.MethodGet) {
 			return true
 		}
 		s.readTradeOutcome(w, r, rest[1])
 		return true
 	case len(rest) == 3 && rest[0] == "trades" && rest[2] == "offer":
-		if r.Method != http.MethodPut {
-			s.methodNotAllowed(w, r, http.MethodPut)
+		if !s.guardMethod(w, r, http.MethodPut) {
 			return true
 		}
 		s.putTradeOffer(w, r, rest[1])
 		return true
 	case len(rest) == 3 && rest[0] == "trades" && rest[2] == "confirm":
-		if r.Method != http.MethodPost {
-			s.methodNotAllowed(w, r, http.MethodPost)
+		if !s.guardMethod(w, r, http.MethodPost) {
 			return true
 		}
 		s.confirmTrade(w, r, rest[1])
 		return true
 	case len(rest) == 3 && rest[0] == "trades" && rest[2] == "abort":
-		if r.Method != http.MethodPost {
-			s.methodNotAllowed(w, r, http.MethodPost)
+		if !s.guardMethod(w, r, http.MethodPost) {
 			return true
 		}
 		s.abortTrade(w, r, rest[1])
 		return true
 	case len(rest) == 3 && rest[0] == "trades" && rest[2] == "outcome":
-		if r.Method != http.MethodGet {
-			s.methodNotAllowed(w, r, http.MethodGet)
+		if !s.guardMethod(w, r, http.MethodGet) {
 			return true
 		}
 		s.readTradeOutcome(w, r, rest[1])
 		return true
 	case len(rest) == 3 && rest[0] == "trades" && rest[2] == "applied":
-		if r.Method != http.MethodPost {
-			s.methodNotAllowed(w, r, http.MethodPost)
+		if !s.guardMethod(w, r, http.MethodPost) {
 			return true
 		}
 		s.acknowledgeTradeApplication(w, r, rest[1])
 		return true
 	}
+	return false
+}
+
+// guardMethod reports whether r uses method; otherwise it writes a 405
+// response via methodNotAllowed.
+func (s *Server) guardMethod(w http.ResponseWriter, r *http.Request, method string) bool {
+	if r.Method == method {
+		return true
+	}
+	s.methodNotAllowed(w, r, method)
 	return false
 }
 

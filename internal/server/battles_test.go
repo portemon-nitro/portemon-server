@@ -191,21 +191,16 @@ func battleDoKey(t *testing.T, h *svcHandle, method, path string, body []byte, t
 		headers = mutationHeaders(token, h.epoch, key)
 	}
 	for attempt := 0; attempt < 60; attempt++ {
-		status, header, data, err := h.doRaw(method, path, body, headers)
+		status, _, data, err := h.doRaw(method, path, body, headers)
 		if err != nil {
 			t.Fatalf("%s %s: %v", method, path, err)
 		}
 		if status != http.StatusTooManyRequests {
 			return status, data
 		}
-		wait := 250 * time.Millisecond
-		if secs, convErr := strconv.Atoi(header.Get("Retry-After")); convErr == nil && secs > 0 {
-			wait = time.Duration(secs) * time.Second
-		}
-		if wait > 5*time.Second {
-			wait = 5 * time.Second
-		}
-		time.Sleep(wait)
+		// Incidental pacing only: refill the buckets instead of
+		// sleeping out the advertised delay. See fastForwardLimiter.
+		h.fastForwardLimiter()
 	}
 	t.Fatalf("%s %s: still rate limited after retries", method, path)
 	return 0, nil

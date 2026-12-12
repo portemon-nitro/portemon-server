@@ -4,6 +4,8 @@ import (
 	"crypto/sha256"
 	"errors"
 	"net/http"
+	"slices"
+	"sort"
 	"strconv"
 	"time"
 )
@@ -52,25 +54,47 @@ func (m *onlineManager) purgeReceiptsLocked(now time.Time) {
 	}
 }
 
-func (m *onlineManager) receiptLookupLocked(p principal, method, path, key string, rawBody []byte) (onlineReply, bool, *apiError) {
-	m.purgeReceiptsLocked(m.now())
-	receipt, ok := m.receipts[receiptKey{
-		accountID: p.accountID,
-		deviceID:  p.deviceID,
-		method:    method,
-		path:      path,
-		key:       key,
-	}]
+// receiptReplayLocked returns the retained reply for key when
+// its digest matches hash, or a conflict when the same key was
+// used with different request bytes. The caller must hold the
+// manager mutex and must already have purged expired receipts.
+func (m *onlineManager) receiptReplayLocked(key receiptKey, hash [32]byte) (onlineReply, bool, *apiError) {
+	receipt, ok := m.receipts[key]
 	if !ok {
 		return onlineReply{}, false, nil
 	}
-	hash := receiptHash(rawBody)
 	if receipt.hash != hash {
 		return onlineReply{}, true, conflictError("idempotency_conflict", "idempotency key was used with different request bytes")
 	}
 	body := make([]byte, len(receipt.reply.body))
 	copy(body, receipt.reply.body)
 	return onlineReply{status: receipt.reply.status, body: body}, true, nil
+}
+
+// releaseReceiptReservationLocked releases one worst-case byte
+// and count reservation. The caller must hold the manager mutex.
+func (m *onlineManager) releaseReceiptReservationLocked(accountID string) {
+	m.receiptReserved -= maxReceiptBodyBytes
+	if m.receiptReservedCount > 0 {
+		m.receiptReservedCount--
+	}
+	if m.receiptReservedPerAcct[accountID] > 0 {
+		m.receiptReservedPerAcct[accountID]--
+	}
+	if m.receiptReservedPerAcct[accountID] == 0 {
+		delete(m.receiptReservedPerAcct, accountID)
+	}
+}
+
+func (m *onlineManager) receiptLookupLocked(p principal, method, path, key string, rawBody []byte) (onlineReply, bool, *apiError) {
+	m.purgeReceiptsLocked(m.now())
+	return m.receiptReplayLocked(receiptKey{
+		accountID: p.accountID,
+		deviceID:  p.deviceID,
+		method:    method,
+		path:      path,
+		key:       key,
+	}, receiptHash(rawBody))
 }
 
 // withReceipt runs fn at most once per exact request bytes and
@@ -90,23 +114,20 @@ func (m *onlineManager) withReceipt(p principal, method, path, key string, rawBo
 	}
 	m.mu.Lock()
 	m.purgeReceiptsLocked(m.now())
-	if existing, ok := m.receipts[lookupKey]; ok {
-		hash := receiptHash(rawBody)
-		if existing.hash != hash {
-			m.mu.Unlock()
-			return onlineReply{}, conflictError("idempotency_conflict", "idempotency key was used with different request bytes")
-		}
-		body := make([]byte, len(existing.reply.body))
-		copy(body, existing.reply.body)
-		reply := onlineReply{status: existing.reply.status, body: body}
+	replay, found, conflict := m.receiptReplayLocked(lookupKey, receiptHash(rawBody))
+	if conflict != nil {
 		m.mu.Unlock()
-		return reply, nil
+		return onlineReply{}, conflict
 	}
-	if m.receiptCounts[p.accountID] >= maxReceiptsPerAcct {
+	if found {
+		m.mu.Unlock()
+		return replay, nil
+	}
+	if m.receiptCounts[p.accountID]+m.receiptReservedPerAcct[p.accountID] >= maxReceiptsPerAcct {
 		m.mu.Unlock()
 		return onlineReply{}, newAPIError(http.StatusTooManyRequests, "rate_limited", "receipt limit reached", true)
 	}
-	if len(m.receipts) >= maxReceipts {
+	if len(m.receipts)+m.receiptReservedCount >= maxReceipts {
 		m.mu.Unlock()
 		return onlineReply{}, newAPIError(http.StatusServiceUnavailable, "online_full", "receipt capacity reached", true)
 	}
@@ -119,27 +140,23 @@ func (m *onlineManager) withReceipt(p principal, method, path, key string, rawBo
 		return onlineReply{}, newAPIError(http.StatusServiceUnavailable, "online_full", "receipt capacity reached", true)
 	}
 	m.receiptReserved += maxReceiptBodyBytes
+	m.receiptReservedCount++
+	m.receiptReservedPerAcct[p.accountID]++
 	m.mu.Unlock()
 	// The reservation is released on every exit path — error,
 	// success store, and panic alike: the deferred cleanup runs
 	// unless the success store below already released it.
 	reserved := true
-	defer func() {
-		if reserved {
-			m.mu.Lock()
-			m.receiptReserved -= maxReceiptBodyBytes
-			m.mu.Unlock()
-		}
-	}()
 	releaseReservation := func() {
 		if !reserved {
 			return
 		}
 		reserved = false
 		m.mu.Lock()
-		m.receiptReserved -= maxReceiptBodyBytes
+		m.releaseReceiptReservationLocked(p.accountID)
 		m.mu.Unlock()
 	}
+	defer releaseReservation()
 
 	reply, err := fn()
 	if err != nil {
@@ -150,24 +167,19 @@ func (m *onlineManager) withReceipt(p principal, method, path, key string, rawBo
 		releaseReservation()
 		return onlineReply{}, unavailableError()
 	}
+	// Byte and count capacity were reserved before fn ran, so
+	// storing the committed reply cannot fail on a concurrent fill.
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.receiptReserved -= maxReceiptBodyBytes
+	m.releaseReceiptReservationLocked(p.accountID)
 	reserved = false
 	m.purgeReceiptsLocked(m.now())
-	if existing, ok := m.receipts[lookupKey]; ok {
-		hash := receiptHash(rawBody)
-		if existing.hash != hash {
-			return onlineReply{}, conflictError("idempotency_conflict", "idempotency key was used with different request bytes")
-		}
-		body := make([]byte, len(existing.reply.body))
-		copy(body, existing.reply.body)
-		return onlineReply{status: existing.reply.status, body: body}, nil
+	replay, found, conflict = m.receiptReplayLocked(lookupKey, receiptHash(rawBody))
+	if conflict != nil {
+		return onlineReply{}, conflict
 	}
-	if m.receiptCounts[p.accountID] >= maxReceiptsPerAcct ||
-		len(m.receipts) >= maxReceipts ||
-		m.receiptBytes+len(reply.body) > maxReceiptBytes {
-		return onlineReply{}, newAPIError(http.StatusServiceUnavailable, "online_full", "receipt capacity reached", true)
+	if found {
+		return replay, nil
 	}
 	hash := receiptHash(rawBody)
 	storedBody := make([]byte, len(reply.body))
@@ -205,6 +217,9 @@ type eventsPageWire struct {
 	BootID    string      `json:"boot_id"`
 }
 
+// cursorStranded relies on events[0].seq being the oldest
+// retained sequence; eviction compaction copies the retained
+// window in order whenever it resets the slice.
 func cursorStranded(pres *presence, after int64) bool {
 	if pres.lastSeq == 0 {
 		return after != 0
@@ -218,10 +233,10 @@ func cursorStranded(pres *presence, after int64) bool {
 func (m *onlineManager) pageEventsLocked(pres *presence, after int64) eventsPageWire {
 	page := eventsPageWire{Events: []eventWire{}, NextAfter: strconv.FormatInt(after, 10), BootID: m.srv.bootID}
 	total := 0
-	for _, event := range pres.events {
-		if event.seq <= after {
-			continue
-		}
+	start := sort.Search(len(pres.events), func(i int) bool {
+		return pres.events[i].seq > after
+	})
+	for _, event := range pres.events[start:] {
 		size := len(event.payload) + len(event.typ) + 32
 		if len(page.Events) > 0 && total+size > maxPollPageBytes {
 			break
@@ -274,46 +289,39 @@ func (s *Server) pollEvents(w http.ResponseWriter, r *http.Request, presenceID s
 	}
 	m.mu.Lock()
 	works := m.sweepLocked(m.now())
-	pres, retained, closeWork, stranded, future := m.pollTargetLocked(p, presenceID, after)
-	if future {
+	tgt, miss := m.pollTargetLocked(p, presenceID, after)
+	fail := func(err *apiError) {
 		m.mu.Unlock()
-		s.dispatchCloseWorks(works)
+		s.dispatchCloseWorks(append(slices.Clone(works), tgt.works...))
 		unlock()
-		s.writeError(w, r, invalidRequest("event cursor is ahead of the stream"))
-		return
+		s.writeError(w, r, err)
 	}
-	if pres == nil {
-		m.mu.Unlock()
-		s.dispatchCloseWorks(works)
-		unlock()
-		s.writeError(w, r, notFoundError())
+	switch miss {
+	case pollFuture:
+		fail(invalidRequest("event cursor is ahead of the stream"))
 		return
-	}
-	if stranded {
-		m.mu.Unlock()
-		s.dispatchCloseWorks(append(works, closeWork...))
-		unlock()
-		s.writeError(w, r, newAPIError(http.StatusGone, "event_cursor_expired", "event cursor has expired", false))
+	case pollNotFound:
+		fail(notFoundError())
+		return
+	case pollStranded:
+		fail(newAPIError(http.StatusGone, "event_cursor_expired", "event cursor has expired", false))
 		return
 	}
 	if _, busy := m.pollByDevice[p.deviceID]; busy {
-		m.mu.Unlock()
-		s.dispatchCloseWorks(works)
-		unlock()
-		s.writeError(w, r, conflictError("poll_in_progress", "another poll is already in progress for this device"))
+		fail(conflictError("poll_in_progress", "another poll is already in progress for this device"))
 		return
 	}
 	m.pollCounter++
 	permit := m.pollCounter
 	m.pollByDevice[p.deviceID] = permit
-	if !retained && !pres.closing {
-		m.touchLocked(pres, m.now())
+	if !tgt.retained && !tgt.pres.closing {
+		m.touchLocked(tgt.pres, m.now())
 	}
-	if after > pres.deliveredThrough {
-		pres.deliveredThrough = after
+	if after > tgt.pres.deliveredThrough {
+		tgt.pres.deliveredThrough = after
 	}
-	notify := pres.notify
-	hasEvents := pres.lastSeq > after
+	notify := tgt.pres.notify
+	hasEvents := tgt.pres.lastSeq > after
 	m.mu.Unlock()
 	s.dispatchCloseWorks(works)
 	unlock()
@@ -326,7 +334,7 @@ func (s *Server) pollEvents(w http.ResponseWriter, r *http.Request, presenceID s
 		m.mu.Unlock()
 	}
 
-	if !hasEvents && !retained && waitSeconds > 0 {
+	if !hasEvents && !tgt.retained && waitSeconds > 0 {
 		timer := time.NewTimer(time.Duration(waitSeconds) * time.Second)
 		select {
 		case <-notify:
@@ -358,50 +366,34 @@ func (s *Server) pollEvents(w http.ResponseWriter, r *http.Request, presenceID s
 	}
 	m.mu.Lock()
 	works = m.sweepLocked(m.now())
-	presNow, nowRetained, closeWork, stranded, future := m.pollTargetLocked(fresh, presenceID, after)
-	if future {
+	tgt, miss = m.pollTargetLocked(fresh, presenceID, after)
+	fail = func(err *apiError) {
 		m.mu.Unlock()
-		s.dispatchCloseWorks(works)
+		s.dispatchCloseWorks(append(slices.Clone(works), tgt.works...))
 		freePermit()
 		unlockPhase2()
-		s.writeError(w, r, invalidRequest("event cursor is ahead of the stream"))
+		s.writeError(w, r, err)
+	}
+	switch miss {
+	case pollFuture:
+		fail(invalidRequest("event cursor is ahead of the stream"))
+		return
+	case pollNotFound:
+		fail(notFoundError())
+		return
+	case pollStranded:
+		fail(newAPIError(http.StatusGone, "event_cursor_expired", "event cursor has expired", false))
 		return
 	}
-	if presNow == nil {
-		m.mu.Unlock()
-		s.dispatchCloseWorks(works)
-		freePermit()
-		unlockPhase2()
-		s.writeError(w, r, notFoundError())
-		return
+	page := m.pageEventsLocked(tgt.pres, after)
+	if last, ok := parseDecimalString(page.NextAfter); ok && last > tgt.pres.deliveredThrough {
+		tgt.pres.deliveredThrough = last
 	}
-	if stranded {
-		m.mu.Unlock()
-		s.dispatchCloseWorks(append(works, closeWork...))
-		freePermit()
-		unlockPhase2()
-		s.writeError(w, r, newAPIError(http.StatusGone, "event_cursor_expired", "event cursor has expired", false))
-		return
-	}
-	if presNow.lastSeq < after {
-		m.mu.Unlock()
-		s.dispatchCloseWorks(works)
-		freePermit()
-		unlockPhase2()
-		s.writeError(w, r, invalidRequest("event cursor is ahead of the stream"))
-		return
-	}
-	page := m.pageEventsLocked(presNow, after)
-	if last, ok := parseDecimalString(page.NextAfter); ok && last > presNow.deliveredThrough {
-		presNow.deliveredThrough = last
-	}
-	if !nowRetained && !presNow.closing {
-		m.touchLocked(presNow, m.now())
-	}
-	if m.pollByDevice[fresh.deviceID] == permit {
-		delete(m.pollByDevice, fresh.deviceID)
+	if !tgt.retained && !tgt.pres.closing {
+		m.touchLocked(tgt.pres, m.now())
 	}
 	m.mu.Unlock()
+	freePermit()
 	s.dispatchCloseWorks(works)
 	unlockPhase2()
 
@@ -421,38 +413,53 @@ func maxInt(a, b int) int {
 	return b
 }
 
+type pollTarget struct {
+	pres     *presence
+	retained bool
+	works    []closeWork
+}
+
+type pollMiss int
+
+const (
+	pollOK pollMiss = iota
+	pollNotFound
+	pollFuture
+	pollStranded
+)
+
 // pollTargetLocked resolves an owned live or retained-closed
 // presence for polling. When the cursor is stranded behind the
 // retained window of a live activity, it marks that session closing
 // (history lost) and reports the stranded state.
-func (m *onlineManager) pollTargetLocked(p principal, presenceID string, after int64) (*presence, bool, []closeWork, bool, bool) {
+func (m *onlineManager) pollTargetLocked(p principal, presenceID string, after int64) (pollTarget, pollMiss) {
 	pres, live := m.byPresence[presenceID]
 	retained := false
 	if !live {
 		closedPres, wasClosed := m.closedPresences[presenceID]
 		if !wasClosed {
-			return nil, false, nil, false, false
+			return pollTarget{}, pollNotFound
 		}
 		pres = closedPres
 		retained = true
 	}
 	if pres.accountID != p.accountID || pres.deviceID != p.deviceID {
-		return nil, false, nil, false, false
+		return pollTarget{}, pollNotFound
 	}
 	if pres.closing {
 		retained = true
 	}
 	if after > pres.lastSeq {
-		return nil, false, nil, false, true
+		return pollTarget{}, pollFuture
 	}
 	if cursorStranded(pres, after) {
 		var works []closeWork
-		if !retained && pres.sessionID != nil {
-			if sess, ok := m.sessions[*pres.sessionID]; ok && sess.state == "active" {
+		if !retained && pres.sessionID != "" {
+			if sess, ok := m.sessions[pres.sessionID]; ok && sess.state == sessionActive {
 				works = append(works, m.closeSessionLocked(sess, "history_lost"))
 			}
 		}
-		return pres, retained, works, true, false
+		return pollTarget{pres: pres, retained: retained, works: works}, pollStranded
 	}
-	return pres, retained, nil, false, false
+	return pollTarget{pres: pres, retained: retained}, pollOK
 }

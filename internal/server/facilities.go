@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json/v2"
 	"net/http"
 	"sort"
@@ -66,10 +67,10 @@ func normalizedAdvertisement(ad advertisement) advertisement {
 // peers for a public group they can actually use (mutual-friend
 // leader for the club, anyone in the Colosseum).
 func (m *onlineManager) entitledGroupLocked(viewer, target *presence, viewerMutuals map[string]bool) bool {
-	if target.groupID == nil {
+	if target.groupID == "" {
 		return false
 	}
-	grp, ok := m.groups[*target.groupID]
+	grp, ok := m.groups[target.groupID]
 	if !ok {
 		return false
 	}
@@ -79,10 +80,10 @@ func (m *onlineManager) entitledGroupLocked(viewer, target *presence, viewerMutu
 	if grpSeatOf(grp, viewer.id) >= 0 {
 		return true
 	}
-	if grp.visibility != "public" || viewer.facility != grp.facility {
+	if grp.visibility != "public" || viewer.facility != string(grp.facility) {
 		return false
 	}
-	if grp.facility == "wifi_club" {
+	if grp.facility == facilityWifiClub {
 		leader := grp.seats[0]
 		return leader != nil && viewerMutuals[leader.accountID]
 	}
@@ -97,11 +98,13 @@ func (m *onlineManager) participantViewLocked(viewer, target *presence, viewerMu
 		Status:        m.statusOfLocked(target),
 		Advertisement: normalizedAdvertisement(target.advertisement),
 	}
-	if target.facility == "union_room" && target.plazaSlot != nil {
-		view.PlazaSlot = intPtr(*target.plazaSlot)
+	// plazaID is the plaza presence marker: a union_room presence
+	// always holds a plaza, and slot 0 is a real slot only then.
+	if target.facility == "union_room" && target.plazaID != "" {
+		view.PlazaSlot = intPtr(target.plazaSlot)
 	}
-	if m.entitledGroupLocked(viewer, target, viewerMutuals) && target.groupID != nil {
-		view.GroupID = strPtr(*target.groupID)
+	if m.entitledGroupLocked(viewer, target, viewerMutuals) && target.groupID != "" {
+		view.GroupID = strPtr(target.groupID)
 	}
 	return view
 }
@@ -115,8 +118,8 @@ func (m *onlineManager) visibleToLocked(viewer, target *presence) bool {
 	}
 	switch viewer.facility {
 	case "union_room":
-		return target.facility == "union_room" && viewer.plazaID != nil && target.plazaID != nil &&
-			*viewer.plazaID == *target.plazaID
+		return target.facility == "union_room" && viewer.plazaID != "" && target.plazaID != "" &&
+			viewer.plazaID == target.plazaID
 	case "colosseum", "battle_frontier":
 		return target.facility == viewer.facility
 	case "wifi_club":
@@ -149,14 +152,30 @@ func parseUUIDCursor(r *http.Request) (string, *apiError) {
 	return after, nil
 }
 
+// mutualAccountSet returns the mutual-friend rows for accountID
+// together with their account IDs as a lookup set.
+func (s *Server) mutualAccountSet(ctx context.Context, accountID string) (map[string]bool, []friendIdentity, error) {
+	rows, err := s.mutualFriends(ctx, accountID)
+	if err != nil {
+		return nil, nil, err
+	}
+	set := make(map[string]bool, len(rows))
+	for _, row := range rows {
+		set[row.accountID] = true
+	}
+	return set, rows, nil
+}
+
 // pagePresencesLocked applies exclusive-cursor paging in lexical
 // participant order, stopping before the shared response byte cap.
 func (m *onlineManager) pageParticipantsLocked(viewer *presence, candidates []*presence, after string, limit int, mutuals map[string]bool) participantListWire {
-	sort.Slice(candidates, func(i, j int) bool { return candidates[i].id < candidates[j].id })
+	sorted := make([]*presence, len(candidates))
+	copy(sorted, candidates)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].id < sorted[j].id })
 	out := participantListWire{Participants: []participantWire{}}
 	total := 0
 	remaining := false
-	for _, candidate := range candidates {
+	for _, candidate := range sorted {
 		if after != "" && candidate.id <= after {
 			continue
 		}
@@ -268,13 +287,9 @@ func (s *Server) listOnlineFriends(w http.ResponseWriter, r *http.Request, prese
 
 		// The mutual set is durable SQL state, read under the gate
 		// but outside the manager mutex; failure fails closed.
-		mutuals, err := s.mutualFriends(r.Context(), p.accountID)
+		mutualAccounts, mutuals, err := s.mutualAccountSet(r.Context(), p.accountID)
 		if err != nil {
 			return onlineOutcome{err: unavailableError()}
-		}
-		mutualAccounts := map[string]bool{}
-		for _, row := range mutuals {
-			mutualAccounts[row.accountID] = true
 		}
 
 		m.mu.Lock()
@@ -352,14 +367,11 @@ func (s *Server) listFacilityGroups(w http.ResponseWriter, r *http.Request, pres
 
 		var mutualAccounts map[string]bool
 		if viewer.facility == "wifi_club" {
-			mutuals, err := s.mutualFriends(r.Context(), p.accountID)
+			set, _, err := s.mutualAccountSet(r.Context(), p.accountID)
 			if err != nil {
 				return onlineOutcome{err: unavailableError()}
 			}
-			mutualAccounts = map[string]bool{}
-			for _, row := range mutuals {
-				mutualAccounts[row.accountID] = true
-			}
+			mutualAccounts = set
 		}
 
 		m.mu.Lock()
@@ -371,13 +383,19 @@ func (s *Server) listFacilityGroups(w http.ResponseWriter, r *http.Request, pres
 			return onlineOutcome{err: notFoundError()}
 		}
 		m.touchLocked(viewer, m.now())
-		var summaries []groupSummaryWire
+		type facilityGroupCandidate struct {
+			grp         *group
+			leader      *presence
+			memberCount int
+		}
+		var candidates []facilityGroupCandidate
 		if viewer.facility != "union_room" {
 			for _, grp := range m.groups {
-				if grp.facility != viewer.facility || grp.visibility != "public" {
+				if string(grp.facility) != viewer.facility || grp.visibility != "public" {
 					continue
 				}
-				if grpMemberCount(grp) >= grp.capacity {
+				memberCount := grpMemberCount(grp)
+				if memberCount >= grp.capacity {
 					continue
 				}
 				leader := grp.seats[0]
@@ -387,28 +405,39 @@ func (s *Server) listFacilityGroups(w http.ResponseWriter, r *http.Request, pres
 				if viewer.facility == "wifi_club" && !mutualAccounts[leader.accountID] {
 					continue
 				}
-				summaries = append(summaries, groupSummaryWire{
-					GroupID:     grp.id,
-					Leader:      m.participantViewLocked(viewer, leader, mutualAccounts),
-					Kind:        grp.kind,
-					Format:      grp.format,
-					MemberCount: grpMemberCount(grp),
-					Capacity:    grp.capacity,
-					Revision:    strconv.FormatInt(grp.revision, 10),
-				})
+				candidates = append(candidates, facilityGroupCandidate{grp: grp, leader: leader, memberCount: memberCount})
 			}
 		}
-		sort.Slice(summaries, func(i, j int) bool { return summaries[i].GroupID < summaries[j].GroupID })
-		page := groupListWire{Groups: []groupSummaryWire{}}
-		for _, summary := range summaries {
-			if after != "" && summary.GroupID <= after {
+		sort.Slice(candidates, func(i, j int) bool { return candidates[i].grp.id < candidates[j].grp.id })
+		probed := make([]facilityGroupCandidate, 0, limit+1)
+		for _, candidate := range candidates {
+			if after != "" && candidate.grp.id <= after {
 				continue
 			}
-			if len(page.Groups) >= limit {
-				page.NextAfter = strPtr(page.Groups[len(page.Groups)-1].GroupID)
+			probed = append(probed, candidate)
+			if len(probed) > limit {
 				break
 			}
-			page.Groups = append(page.Groups, summary)
+		}
+		remaining := len(probed) > limit
+		if remaining {
+			probed = probed[:limit]
+		}
+		page := groupListWire{Groups: []groupSummaryWire{}}
+		for _, candidate := range probed {
+			grp := candidate.grp
+			page.Groups = append(page.Groups, groupSummaryWire{
+				GroupID:     grp.id,
+				Leader:      m.participantViewLocked(viewer, candidate.leader, mutualAccounts),
+				Kind:        grp.kind,
+				Format:      grp.format,
+				MemberCount: candidate.memberCount,
+				Capacity:    grp.capacity,
+				Revision:    strconv.FormatInt(grp.revision, 10),
+			})
+		}
+		if remaining && len(page.Groups) > 0 {
+			page.NextAfter = strPtr(page.Groups[len(page.Groups)-1].GroupID)
 		}
 		m.mu.Unlock()
 		s.dispatchCloseWorks(works)
@@ -472,8 +501,8 @@ func (s *Server) shareFriendCode(w http.ResponseWriter, r *http.Request, presenc
 				s.dispatchCloseWorks(works)
 				return onlineReply{}, notFoundError()
 			}
-			coSession := viewer.sessionID != nil && recipient.sessionID != nil &&
-				*viewer.sessionID == *recipient.sessionID
+			coSession := viewer.sessionID != "" && recipient.sessionID != "" &&
+				viewer.sessionID == recipient.sessionID
 			eligible := coSession || m.visibleToLocked(viewer, recipient)
 			recipientAccount := recipient.accountID
 			recipientFacility := recipient.facility
@@ -483,18 +512,11 @@ func (s *Server) shareFriendCode(w http.ResponseWriter, r *http.Request, presenc
 				return onlineReply{}, notFoundError()
 			}
 			if viewer.facility == "wifi_club" && !coSession {
-				mutuals, err := s.mutualFriends(r.Context(), p.accountID)
+				mutualAccounts, _, err := s.mutualAccountSet(r.Context(), p.accountID)
 				if err != nil {
 					return onlineReply{}, unavailableError()
 				}
-				mutual := false
-				for _, row := range mutuals {
-					if row.accountID == recipientAccount {
-						mutual = true
-						break
-					}
-				}
-				if !mutual || recipientFacility != "wifi_club" {
+				if !mutualAccounts[recipientAccount] || recipientFacility != "wifi_club" {
 					return onlineReply{}, notFoundError()
 				}
 			}
@@ -556,7 +578,7 @@ func (s *Server) invalidateFriendPairLocked(accountA, accountB string, gained bo
 		// Cancel pending Wi-Fi requests between the pair.
 		for _, affected := range m.cancelRequestsWhereLocked(func(req *invitation) bool {
 			grp, ok := m.groups[req.groupID]
-			if !ok || grp.facility != "wifi_club" {
+			if !ok || grp.facility != facilityWifiClub {
 				return false
 			}
 			return pair(accountOf(m.byPresence[req.fromID]), accountOf(m.byPresence[req.toID]))
@@ -567,7 +589,7 @@ func (s *Server) invalidateFriendPairLocked(accountA, accountB string, gained bo
 		}
 		// Remove the non-leader member of a shared Wi-Fi group.
 		for _, grp := range m.groups {
-			if grp.facility != "wifi_club" {
+			if grp.facility != facilityWifiClub {
 				continue
 			}
 			accounts := map[string]bool{}
@@ -589,7 +611,7 @@ func (s *Server) invalidateFriendPairLocked(accountA, accountB string, gained bo
 		}
 		// Close shared Wi-Fi sessions through normal cleanup.
 		for _, sess := range m.sessions {
-			if sess.state != "active" || sess.contract.Facility != "wifi_club" {
+			if sess.state != sessionActive || sess.contract.Facility != "wifi_club" {
 				continue
 			}
 			accounts := map[string]bool{}

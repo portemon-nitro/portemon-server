@@ -51,12 +51,12 @@ func TestTerminalProfileValidationAndAttribution(t *testing.T) {
 		{"unknown game", func(p map[string]any) { p["game_id"] = "emerald" }},
 		{"unknown language", func(p map[string]any) { p["language"] = "xx" }},
 		{"control in trainer name", func(p map[string]any) { p["trainer_name"] = "Bad\u0001Name" }},
-		{"bidirectional control in trainer name", func(p map[string]any) { p["trainer_name"] = "Bad\u202eName" }},
+		// Bidirectional-control names, region-without-country, and
+		// caller-supplied report_ref are covered on both surfaces
+		// by TestSharedTrainerProfileValidation.
 		{"trainer name too long", func(p map[string]any) { p["trainer_name"] = strings.Repeat("a", 33) }},
 		{"avatar with space", func(p map[string]any) { p["avatar_id"] = "bad avatar" }},
 		{"country out of range", func(p map[string]any) { p["country"] = 256 }},
-		{"region without country", func(p map[string]any) { p["country"] = 0; p["region"] = 2 }},
-		{"client supplied report reference", func(p map[string]any) { p["report_ref"] = strings.Repeat("a", 32) }},
 	}
 	for _, tc := range cases {
 		body := base()
@@ -211,8 +211,8 @@ func TestTerminalModerationHidesTopVideos(t *testing.T) {
 }
 
 func TestTerminalRecordTableSourceMapping(t *testing.T) {
-	if len(terminalRankedRecords) != 87 {
-		t.Fatalf("ranked record table holds %d entries, want 87", len(terminalRankedRecords))
+	if len(terminalRankedGameStats) != 87 {
+		t.Fatalf("ranked record table holds %d entries, want 87", len(terminalRankedGameStats))
 	}
 	supported := terminalSupportedRecordIDs()
 	if len(supported) != 71 {
@@ -220,25 +220,20 @@ func TestTerminalRecordTableSourceMapping(t *testing.T) {
 	}
 	unsupported := map[int]bool{}
 	gameStats := map[int]bool{}
-	parts := make([]string, 0, len(terminalRankedRecords))
-	for index, record := range terminalRankedRecords {
-		if record.recordID != index+1 {
-			t.Fatalf("record at position %d has identifier %d, want %d", index, record.recordID, index+1)
-		}
-		parts = append(parts, strconv.Itoa(record.recordID)+":"+strconv.Itoa(record.gameStat))
-		if record.supported {
-			if record.gameStat < 0 {
-				t.Fatalf("supported record %d carries no game statistic", record.recordID)
+	parts := make([]string, 0, len(terminalRankedGameStats))
+	for index, gameStat := range terminalRankedGameStats {
+		recordID := index + 1
+		parts = append(parts, strconv.Itoa(recordID)+":"+strconv.Itoa(gameStat))
+		if gameStat >= 0 {
+			if gameStats[gameStat] {
+				t.Fatalf("game statistic %d claimed by two records", gameStat)
 			}
-			if gameStats[record.gameStat] {
-				t.Fatalf("game statistic %d claimed by two records", record.gameStat)
-			}
-			gameStats[record.gameStat] = true
+			gameStats[gameStat] = true
 		} else {
-			if record.gameStat != -1 {
-				t.Fatalf("unsupported record %d carries game statistic %d, want the none marker", record.recordID, record.gameStat)
+			if gameStat != -1 {
+				t.Fatalf("unsupported record %d carries game statistic %d, want the none marker", recordID, gameStat)
 			}
-			unsupported[record.recordID] = true
+			unsupported[recordID] = true
 		}
 	}
 	wantUnsupported := []int{5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 82, 83, 84, 85, 86, 87}
@@ -416,37 +411,6 @@ func TestTerminalViewConcurrencyAndCleanup(t *testing.T) {
 	}
 	if remaining != 0 {
 		t.Fatalf("view rows after cleanup = %d, want 0", remaining)
-	}
-}
-
-func TestTerminalRankingValueBoundsAndExpiryCleanup(t *testing.T) {
-	dir := t.TempDir()
-	h := startSvc(t, dir, nil)
-	clock := installGiftClock(h, giftEpoch.Add(24*time.Hour))
-	alice := mustCreateAccount(t, h, "BoundAlice", "bound-alice-phone")
-	rankings := terminalRankingsGet(t, h, alice.DeviceToken)
-	week := terminalRankWeek(t, rankings)
-	records := terminalSelectedRecordIDs(t, rankings)
-	for _, bad := range []string{"4294967296", "-1", "010", "1.5", ""} {
-		status, data := terminalRankSubmit(t, h, alice.DeviceToken, week, "BoundTrainer", 1, 1, 25, records, []string{bad, "1", "1"})
-		if status != http.StatusBadRequest {
-			t.Errorf("record value %q: status = %d, want 400 (body: %s)", bad, status, data)
-		}
-	}
-	status, data := terminalRankSubmit(t, h, alice.DeviceToken, week, "BoundTrainer", 1, 1, 25, records, []string{"4294967295", "1", "1"})
-	terminalExpectOK(t, "submit the largest uint32 value", status, data)
-
-	// Ranking rows past the retained weeks are purged by the
-	// bounded cleanup.
-	clock.Set(giftEpoch.Add(24*time.Hour + 5*7*24*time.Hour))
-	h.srv.runDurableCleanup()
-	var remaining int
-	if err := h.srv.db.QueryRowContext(context.Background(),
-		"SELECT COUNT(*) FROM terminal_rankings WHERE week = ?", week).Scan(&remaining); err != nil {
-		t.Fatal(err)
-	}
-	if remaining != 0 {
-		t.Fatalf("ranking rows for week %d after cleanup = %d, want 0", week, remaining)
 	}
 }
 

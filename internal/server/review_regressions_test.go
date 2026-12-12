@@ -9,7 +9,6 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -446,30 +445,6 @@ func TestReceiptCapacityReservedBeforeMutation(t *testing.T) {
 	}
 }
 
-func TestReceiptHashBindsExactBytes(t *testing.T) {
-	h := startSvc(t, t.TempDir(), nil)
-	alice := newOnlinePlayer(t, h, "HashAlice", "hash-phone", "Ally")
-	p := principalOf(t, h, alice.acct.DeviceToken)
-	m := h.srv.online
-	key := randomKey(t)
-	calls := 0
-	cb := func() (onlineReply, error) {
-		calls++
-		return onlineReply{status: http.StatusOK, body: []byte(`{}`)}, nil
-	}
-	if _, err := m.withReceipt(p, http.MethodPost, "/v1/presences", key, []byte(`{"a":1,"b":2}`), cb); err != nil {
-		t.Fatal(err)
-	}
-	// Reordered members are different exact bytes: conflict, and
-	// the callback must not run again.
-	if _, err := m.withReceipt(p, http.MethodPost, "/v1/presences", key, []byte(`{"b":2,"a":1}`), cb); err == nil {
-		t.Fatal("reordered JSON body replayed as the same request")
-	}
-	if calls != 1 {
-		t.Fatalf("callback calls = %d, want 1", calls)
-	}
-}
-
 func TestReceiptPurgeDropsEmptyAccountCounters(t *testing.T) {
 	h := startSvc(t, t.TempDir(), nil)
 	alice := newOnlinePlayer(t, h, "PurgeAlice", "purge-phone", "Ally")
@@ -523,52 +498,6 @@ func TestFriendCodeShareRetryPublishesOnce(t *testing.T) {
 	if count != 1 {
 		t.Fatalf("friend_code_shared events = %d, want exactly 1 after an exact retry", count)
 	}
-}
-
-// F03: replaying the exact confirmation bytes that won must return
-// the terminal decision, not a revision conflict.
-func TestTerminalConfirmExactReplay(t *testing.T) {
-	h := startSvc(t, t.TempDir(), nil)
-	alice, bob, frozen, aliceClient, bobClient := startTradeClients(t, h, "union_room")
-	tradeID := uuidpkg.New().String()
-	_, summary := mustCreateTrade(t, h, alice, frozen, tradeID)
-	summary = mustOfferTrade(t, h, alice.acct.DeviceToken, tradeID, "0", "1", 0, aliceClient.records()[0])
-	summary = mustOfferTrade(t, h, bob.acct.DeviceToken, tradeID, summary.Revision, "1", 0, bobClient.records()[0])
-	if summary.State != "prepared" {
-		t.Fatalf("state = %q, want prepared", summary.State)
-	}
-	preparedRevision := summary.Revision
-	preparedSHA := *summary.ManifestSHA256
-	confirmBody, _ := json.Marshal(map[string]string{"revision": preparedRevision, "manifest_sha256": preparedSHA})
-	aliceClient.escrowOutgoing(t, tradeID, preparedSHA, 0)
-	bobClient.escrowOutgoing(t, tradeID, preparedSHA, 0)
-	status, data := tradeDo(t, h, http.MethodPost, "/v1/trades/"+tradeID+"/confirm", confirmBody,
-		mutationHeaders(alice.acct.DeviceToken, h.epoch, randomKey(t)))
-	expectStatus(t, "first confirm", status, http.StatusOK, data)
-	status, data = tradeDo(t, h, http.MethodPost, "/v1/trades/"+tradeID+"/confirm", confirmBody,
-		mutationHeaders(bob.acct.DeviceToken, h.epoch, randomKey(t)))
-	expectStatus(t, "second confirm", status, http.StatusOK, data)
-	var final tradeSummaryView
-	decodeInto(t, data, &final)
-	if final.State != "committed" || final.Revision == preparedRevision {
-		t.Fatalf("final = %+v, want committed at a revision past prepared %q", final, preparedRevision)
-	}
-	// Byte-for-byte replay of the winning confirmation.
-	status, data = tradeDo(t, h, http.MethodPost, "/v1/trades/"+tradeID+"/confirm", confirmBody,
-		mutationHeaders(bob.acct.DeviceToken, h.epoch, randomKey(t)))
-	expectStatus(t, "exact confirm replay", status, http.StatusOK, data)
-	var replay tradeSummaryView
-	decodeInto(t, data, &replay)
-	if replay.State != "committed" || replay.Revision != final.Revision {
-		t.Fatalf("replay = %+v, want the committed decision at %q", replay, final.Revision)
-	}
-	assertTradeHeads(t, h, alice, bob, 1, 1, nil, nil)
-	// A wrong revision or digest still fails.
-	status, _, wrong := confirmTradeRaw(t, h, bob.acct.DeviceToken, tradeID, "999", preparedSHA)
-	if status != http.StatusConflict {
-		t.Fatalf("wrong-revision replay status = %d, want 409", status)
-	}
-	_ = wrong
 }
 
 // F05: the settlement-crossing party PUT and a prior offer replay
@@ -681,79 +610,6 @@ func TestTradeCreateChargesBothSeatsQuota(t *testing.T) {
 		t.Fatal("quota-refused round left a durable trade row")
 	}
 	assertTradeHeads(t, h, alice, bob, 0, 0, nil, nil)
-}
-
-// F04: a create retry reconciles the live projection, and the
-// maintenance pass repairs a terminal projection missed after
-// commit.
-func TestTradeProjectionReconciledOnRetryAndMaintenance(t *testing.T) {
-	h := startSvc(t, t.TempDir(), nil)
-	alice, bob, frozen, aliceClient, bobClient := startTradeClients(t, h, "union_room")
-	tradeID := uuidpkg.New().String()
-	_, summary := mustCreateTrade(t, h, alice, frozen, tradeID)
-	// Simulate the lost projection: the durable row exists but
-	// the browse never acquired the active round.
-	browse, ok := h.srv.browseForSession(frozen.sessionID)
-	if !ok {
-		t.Fatal("no browse for session")
-	}
-	browse.mu.Lock()
-	browse.activeTradeID = nil
-	browse.reservation = nil
-	browse.mu.Unlock()
-	state := mustTradeState(t, h, alice, frozen.sessionID)
-	if state.TradeID != nil {
-		t.Fatalf("state before retry = %+v, want the lost projection", state)
-	}
-	// Exact create retry rebuilds the binding.
-	_, _ = mustCreateTrade(t, h, alice, frozen, tradeID)
-	state = mustTradeState(t, h, alice, frozen.sessionID)
-	if state.TradeID == nil || *state.TradeID != tradeID {
-		t.Fatalf("state after create retry = %+v, want active trade %s", state, tradeID)
-	}
-	// Drive the round to commit, then simulate the missed
-	// postcommit projection (terminal flag never set).
-	summary = mustOfferTrade(t, h, alice.acct.DeviceToken, tradeID, "0", "1", 0, aliceClient.records()[0])
-	summary = mustOfferTrade(t, h, bob.acct.DeviceToken, tradeID, summary.Revision, "1", 0, bobClient.records()[0])
-	preparedSHA := *summary.ManifestSHA256
-	aliceClient.escrowOutgoing(t, tradeID, preparedSHA, 0)
-	bobClient.escrowOutgoing(t, tradeID, preparedSHA, 0)
-	status, data, summary := confirmTradeRaw(t, h, alice.acct.DeviceToken, tradeID, summary.Revision, preparedSHA)
-	expectStatus(t, "first confirm", status, http.StatusOK, data)
-	status, data, summary = confirmTradeRaw(t, h, bob.acct.DeviceToken, tradeID, summary.Revision, preparedSHA)
-	expectStatus(t, "second confirm", status, http.StatusOK, data)
-	if summary.State != "committed" {
-		t.Fatalf("state = %q, want committed", summary.State)
-	}
-	browse.mu.Lock()
-	browse.roundTerminal = false
-	browse.terminalState = ""
-	browse.settleDeadline = time.Time{}
-	browse.mu.Unlock()
-	h.srv.identityMu.Lock()
-	h.srv.runTradeExpiryPass()
-	h.srv.identityMu.Unlock()
-	state = mustTradeState(t, h, alice, frozen.sessionID)
-	if state.Phase != "settling" {
-		t.Fatalf("phase after maintenance reconcile = %q, want settling", state.Phase)
-	}
-	// Settlement refresh now proceeds instead of wedging.
-	aliceClient.applyCommitted(t, "bob-incoming", "1")
-	bobClient.applyCommitted(t, "alice-incoming", "1")
-	aliceClient.localSaveSHA = aliceClient.resultingSaveSHA()
-	bobClient.localSaveSHA = bobClient.resultingSaveSHA()
-	for _, tc := range []struct {
-		token string
-		c     *coopClient
-	}{
-		{alice.acct.DeviceToken, aliceClient},
-		{bob.acct.DeviceToken, bobClient},
-	} {
-		st, d, _ := applyTradeRaw(t, h, tc.token, tradeID, preparedSHA, "1", tc.c.resultingSaveSHA())
-		expectStatus(t, "applied receipt", st, http.StatusOK, d)
-	}
-	mustRefreshBoth(t, h, alice, bob, frozen, aliceClient, bobClient, "1", "1", tradeID)
-	assertTradeHeads(t, h, alice, bob, 1, 1, nil, nil)
 }
 
 // F08: when presence expiry closes the session at the terminal
@@ -1275,71 +1131,4 @@ func TestTowerCreateReplayBindsPlaythroughAndExactBytes(t *testing.T) {
 	// The exact original bytes still replay.
 	status, data = towerPost(t, h, owner.DeviceToken, pathA, body, challengeID)
 	expectStatus(t, "exact create replay", status, http.StatusOK, data)
-}
-
-// After a restore, an open challenge from the lost epoch reads
-// as indeterminate on every path — create replay, read, result
-// admission, and past ordinary expiry — until explicit abandon.
-func TestTowerRestoredOpenChallengeIsIndeterminateOnEveryPath(t *testing.T) {
-	h := startSvc(t, t.TempDir(), nil)
-	base := giftEpoch.Add(3 * time.Hour)
-	clock := installGiftClock(h, base)
-	owner := mustCreateAccount(t, h, "RestoreOwner", "restore-owner-phone")
-	playthroughID := uuidpkg.New().String()
-	challengeID := uuidpkg.New().String()
-	body := towerCreateBody(t, challengeID, 1, 1, "ranked")
-	path := "/v1/playthroughs/" + playthroughID + "/wifi-tower/challenges"
-	status, data := towerPost(t, h, owner.DeviceToken, path, body, challengeID)
-	expectStatus(t, "create challenge", status, http.StatusCreated, data)
-	digest := towerDigest(towerChallengeObj(giftDecodeObject(t, data)))
-
-	snapDir := filepath.Join(t.TempDir(), "snap")
-	snapshotSvc(t, h, snapDir)
-	_, h2 := restoreSvc(t, h, snapDir)
-	h = h2
-	h.srv.setNow(clock.Now)
-	recoverBody, _ := json.Marshal(map[string]string{
-		"account_id": owner.AccountID, "recovery_key": owner.RecoveryKey, "device_name": "restored-phone",
-	})
-	status, _, data = h.do(t, http.MethodPost, "/v1/accounts/recover", recoverBody, nil)
-	expectStatus(t, "recover after restore", status, http.StatusOK, data)
-	var recovered accountResponse
-	decodeInto(t, data, &recovered)
-	token := recovered.DeviceToken
-
-	assertIndeterminate := func(what string, status int, data []byte) {
-		t.Helper()
-		if status != http.StatusConflict || errorBodyOf(t, data).Code != "tower_indeterminate" {
-			t.Fatalf("%s = %d (%s), want 409 tower_indeterminate", what, status, data)
-		}
-	}
-
-	// Create replay of the original request must not revive it.
-	status, data = towerPost(t, h, token, path, body, challengeID)
-	assertIndeterminate("create replay after restore", status, data)
-	status, data = towerGet(t, h, token, "/v1/wifi-tower/challenges/"+challengeID)
-	assertIndeterminate("read after restore", status, data)
-	status, data = towerSubmitResult(t, h, token, challengeID,
-		towerResultBody(t, digest, 7, false, "", [3]int{}), uuidpkg.New().String())
-	assertIndeterminate("result after restore", status, data)
-
-	// Past ordinary expiry it is still indeterminate, not
-	// silently expired.
-	clock.Set(base.Add(31 * 24 * time.Hour))
-	status, data = towerGet(t, h, token, "/v1/wifi-tower/challenges/"+challengeID)
-	assertIndeterminate("read past expiry", status, data)
-	status, data = towerPost(t, h, token, path, body, challengeID)
-	assertIndeterminate("create replay past expiry", status, data)
-	status, data = towerSubmitResult(t, h, token, challengeID,
-		towerResultBody(t, digest, 7, false, "", [3]int{}), uuidpkg.New().String())
-	assertIndeterminate("result past expiry", status, data)
-
-	// Explicit abandon closes it and a new challenge may begin.
-	status, data = towerAbandon(t, h, token, challengeID, uuidpkg.New().String())
-	if status != http.StatusOK && status != http.StatusCreated {
-		t.Fatalf("abandon indeterminate challenge = %d (body: %s)", status, data)
-	}
-	freshID := uuidpkg.New().String()
-	status, data = towerCreate(t, h, token, playthroughID, 1, 1, "ranked", freshID)
-	expectStatus(t, "create after abandon", status, http.StatusCreated, data)
 }

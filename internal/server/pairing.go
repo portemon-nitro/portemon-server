@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -10,7 +11,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/portemon-nitro/portemon-server/internal/store"
@@ -81,6 +81,53 @@ func pairingCodeValid(code string) bool {
 	return true
 }
 
+// createPairingTx inserts a pending pairing inside the caller's
+// transaction, retrying with a fresh pairing ID and claim secret
+// on a code or claim collision. It returns the pairing ID, code,
+// and claim token of the successful attempt for the response.
+func (s *Server) createPairingTx(ctx context.Context, tx *sql.Tx, deviceName, attemptPairingID, attemptClaimToken string, claimHash []byte, epoch string, now, expiresAt int64) (string, string, string, error) {
+	if err := s.checkPhysicalReserveFor(metadataGrowthHeadroom); err != nil {
+		return "", "", "", err
+	}
+	attemptClaimHash := claimHash
+	var live int
+	if err := tx.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM pairings WHERE state IN ('pending', 'approved') AND expires_at > ? AND issued_epoch = ?",
+		now, epoch).Scan(&live); err != nil {
+		return "", "", "", err
+	}
+	if live >= maxLivePairings {
+		return "", "", "", newAPIError(http.StatusServiceUnavailable, "pairing_pool_full", "no pairing slots are available", true)
+	}
+	for attempt := 0; attempt < 5; attempt++ {
+		candidate, codeErr := newPairingCode()
+		if codeErr != nil {
+			return "", "", "", codeErr
+		}
+		codeHash := sha256.Sum256([]byte(pairingCodeDomain + "\x00" + candidate))
+		_, insertErr := tx.ExecContext(ctx,
+			`INSERT INTO pairings (id, code_hash, claim_hash, device_name, state, issued_epoch, expires_at, approved_account_id)
+			 VALUES (?, ?, ?, ?, 'pending', ?, ?, NULL)`,
+			attemptPairingID, codeHash[:], attemptClaimHash, deviceName, epoch, expiresAt)
+		if insertErr != nil {
+			if isUniqueViolationOn(insertErr, "pairings.code_hash") ||
+				isUniqueViolationOn(insertErr, "pairings.claim_hash") {
+				// Fresh code and claim secret on the next attempt.
+				var mintErr error
+				attemptClaimToken, attemptClaimHash, mintErr = mintSecret(tokenPrefixPairing, pairingClaimDomain)
+				if mintErr != nil {
+					return "", "", "", mintErr
+				}
+				attemptPairingID = uuid.New().String()
+				continue
+			}
+			return "", "", "", insertErr
+		}
+		return attemptPairingID, candidate, attemptClaimToken, nil
+	}
+	return "", "", "", unavailableError()
+}
+
 func (s *Server) createPairing(w http.ResponseWriter, r *http.Request) {
 	var req createPairingRequest
 	if err := decodeRequest(w, r, 0, &req); err != nil {
@@ -94,7 +141,7 @@ func (s *Server) createPairing(w http.ResponseWriter, r *http.Request) {
 	if !s.issuanceAllowed(w, r) {
 		return
 	}
-	claimToken, claimHash, err := mintSecret(tokenPrefixPairing, pairingClaimDomain)
+	attemptClaimToken, claimHash, err := mintSecret(tokenPrefixPairing, pairingClaimDomain)
 	if err != nil {
 		s.log.Error("mint pairing claim failed", slog.String("request_id", requestIDFrom(r)), slog.String("error", err.Error()))
 		s.writeError(w, r, unavailableError())
@@ -102,70 +149,21 @@ func (s *Server) createPairing(w http.ResponseWriter, r *http.Request) {
 	}
 	now := time.Now().Unix()
 	expiresAt := now + int64(pairingLifetime/time.Second)
-	pairingID := uuid.New().String()
-	var code string
-	var resultErr error
+	attemptPairingID := uuid.New().String()
+	var attemptCode string
 	writeErr := store.Write(r.Context(), s.db, func(tx *sql.Tx) error {
-		if err := s.checkPhysicalReserveFor(metadataGrowthHeadroom); err != nil {
-			if typed, raw := deviceValidityErr(err); raw != nil {
-				return raw
-			} else {
-				resultErr = typed
-				return resultErr
-			}
-		}
-		var live int
-		if err := tx.QueryRowContext(r.Context(),
-			"SELECT COUNT(*) FROM pairings WHERE state IN ('pending', 'approved') AND expires_at > ? AND issued_epoch = ?",
-			now, s.meta.RecoveryEpoch).Scan(&live); err != nil {
-			return err
-		}
-		if live >= maxLivePairings {
-			resultErr = newAPIError(http.StatusServiceUnavailable, "pairing_pool_full", "no pairing slots are available", true)
-			return resultErr
-		}
-		for attempt := 0; attempt < 5; attempt++ {
-			candidate, codeErr := newPairingCode()
-			if codeErr != nil {
-				return codeErr
-			}
-			codeHash := sha256.Sum256([]byte(pairingCodeDomain + "\x00" + candidate))
-			_, insertErr := tx.ExecContext(r.Context(),
-				`INSERT INTO pairings (id, code_hash, claim_hash, device_name, state, issued_epoch, expires_at, approved_account_id)
-				 VALUES (?, ?, ?, ?, 'pending', ?, ?, NULL)`,
-				pairingID, codeHash[:], claimHash, *req.DeviceName, s.meta.RecoveryEpoch, expiresAt)
-			if insertErr != nil {
-				if strings.Contains(insertErr.Error(), "pairings.code_hash") ||
-					strings.Contains(insertErr.Error(), "pairings.claim_hash") {
-					// Fresh code and claim secret on the next attempt.
-					claimToken, claimHash, err = mintSecret(tokenPrefixPairing, pairingClaimDomain)
-					if err != nil {
-						return err
-					}
-					pairingID = uuid.New().String()
-					continue
-				}
-				return insertErr
-			}
-			code = candidate
-			return nil
-		}
-		resultErr = unavailableError()
-		return resultErr
+		var txErr error
+		attemptPairingID, attemptCode, attemptClaimToken, txErr = s.createPairingTx(r.Context(), tx, *req.DeviceName, attemptPairingID, attemptClaimToken, claimHash, s.meta.RecoveryEpoch, now, expiresAt)
+		return txErr
 	})
 	if writeErr != nil {
-		if resultErr != nil {
-			s.writeError(w, r, resultErr)
-		} else {
-			s.log.Error("create pairing failed", slog.String("request_id", requestIDFrom(r)), slog.String("error", writeErr.Error()))
-			s.writeError(w, r, unavailableError())
-		}
+		s.writeTxError(w, r, "create pairing", writeErr)
 		return
 	}
 	s.writeJSON(w, r, http.StatusCreated, pairingCreatedResponse{
-		PairingID:  pairingID,
-		Code:       code,
-		ClaimToken: claimToken,
+		PairingID:  attemptPairingID,
+		Code:       attemptCode,
+		ClaimToken: attemptClaimToken,
 		ExpiresAt:  formatUnix(expiresAt),
 	})
 }
@@ -180,6 +178,28 @@ type pairingRow struct {
 	approvedAccount sql.NullString
 }
 
+func scanPairingRow(ctx context.Context, q rowQuerier, id string) (pairingRow, error) {
+	var row pairingRow
+	err := q.QueryRowContext(ctx,
+		`SELECT id, claim_hash, device_name, state, issued_epoch, expires_at, approved_account_id
+		 FROM pairings WHERE id = ?`, id).Scan(
+		&row.id, &row.claimHash, &row.deviceName, &row.state, &row.issuedEpoch, &row.expiresAt, &row.approvedAccount)
+	if err != nil {
+		return pairingRow{}, err
+	}
+	return row, nil
+}
+
+func verifyPairingClaim(row pairingRow, candidateHash []byte, epoch string) error {
+	if len(row.claimHash) != len(candidateHash) || subtle.ConstantTimeCompare(row.claimHash, candidateHash) != 1 {
+		return invalidCredentialsError()
+	}
+	if row.issuedEpoch != epoch {
+		return invalidCredentialsError()
+	}
+	return nil
+}
+
 func (s *Server) pairingByID(w http.ResponseWriter, r *http.Request, pairingID string) (*pairingRow, bool) {
 	if !canonicalUUID(pairingID) {
 		s.writeError(w, r, invalidRequest("pairing_id must be a canonical UUID"))
@@ -190,11 +210,7 @@ func (s *Server) pairingByID(w http.ResponseWriter, r *http.Request, pairingID s
 		s.writeError(w, r, invalidCredentialsError())
 		return nil, false
 	}
-	var row pairingRow
-	err := s.db.QueryRowContext(r.Context(),
-		`SELECT id, claim_hash, device_name, state, issued_epoch, expires_at, approved_account_id
-		 FROM pairings WHERE id = ?`, pairingID).Scan(
-		&row.id, &row.claimHash, &row.deviceName, &row.state, &row.issuedEpoch, &row.expiresAt, &row.approvedAccount)
+	row, err := scanPairingRow(r.Context(), s.db, pairingID)
 	if errors.Is(err, sql.ErrNoRows) {
 		s.writeError(w, r, notFoundError())
 		return nil, false
@@ -204,13 +220,9 @@ func (s *Server) pairingByID(w http.ResponseWriter, r *http.Request, pairingID s
 		s.writeError(w, r, unavailableError())
 		return nil, false
 	}
-	candidate := secretDigest(pairingClaimDomain, claimToken)
-	if len(row.claimHash) != len(candidate) || subtle.ConstantTimeCompare(row.claimHash, candidate) != 1 {
-		s.writeError(w, r, invalidCredentialsError())
-		return nil, false
-	}
-	if row.issuedEpoch != s.meta.RecoveryEpoch {
-		s.writeError(w, r, invalidCredentialsError())
+	candidateHash := secretDigest(pairingClaimDomain, claimToken)
+	if err := verifyPairingClaim(row, candidateHash, s.meta.RecoveryEpoch); err != nil {
+		s.writeError(w, r, err)
 		return nil, false
 	}
 	return &row, true
@@ -226,6 +238,49 @@ func (s *Server) getPairing(w http.ResponseWriter, r *http.Request, pairingID st
 		DeviceName: row.deviceName,
 		ExpiresAt:  formatUnix(row.expiresAt),
 	})
+}
+
+// approvePairingTx revalidates the approving device and marks the
+// pending pairing for codeHash approved inside the caller's
+// transaction, returning the pairing ID and device name.
+func (s *Server) approvePairingTx(ctx context.Context, tx *sql.Tx, p principal, codeHash []byte, epoch string, now int64) (pairingID, deviceName string, err error) {
+	// A credential revoked or recovered after request-start
+	// authentication cannot approve: validity is rechecked
+	// inside this transaction, before any state changes.
+	if err := requireDeviceValidTx(ctx, tx, p, epoch); err != nil {
+		return "", "", err
+	}
+	var state string
+	var expiresAt int64
+	var issuedEpoch string
+	var foundID, foundName string
+	err = tx.QueryRowContext(ctx,
+		"SELECT id, device_name, state, expires_at, issued_epoch FROM pairings WHERE code_hash = ?",
+		codeHash).Scan(&foundID, &foundName, &state, &expiresAt, &issuedEpoch)
+	if errors.Is(err, sql.ErrNoRows) || issuedEpoch != epoch {
+		return "", "", invalidCredentialsError()
+	}
+	if err != nil {
+		return "", "", err
+	}
+	if state != "pending" || expiresAt <= now {
+		return "", "", conflictError("pairing_not_approvable", "pairing cannot be approved")
+	}
+	res, execErr := tx.ExecContext(ctx,
+		`UPDATE pairings SET state = 'approved', approved_account_id = ?
+		 WHERE id = ? AND state = 'pending' AND expires_at > ? AND issued_epoch = ?`,
+		p.accountID, foundID, now, epoch)
+	if execErr != nil {
+		return "", "", execErr
+	}
+	affected, countErr := res.RowsAffected()
+	if countErr != nil {
+		return "", "", countErr
+	}
+	if affected != 1 {
+		return "", "", conflictError("pairing_not_approvable", "pairing cannot be approved")
+	}
+	return foundID, foundName, nil
 }
 
 func (s *Server) approvePairing(w http.ResponseWriter, r *http.Request) {
@@ -246,65 +301,20 @@ func (s *Server) approvePairing(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	failureKeys := []string{"approve:device:" + p.deviceID, "approve:ip:" + s.clientKey(r)}
-	if allowed, retry := s.limiter.reserveApproveAttempt(failureKeys); !allowed {
+	now := time.Now()
+	if allowed, retry := s.limiter.reserveApproveAttempt(failureKeys, now); !allowed {
 		s.writeRateLimited(w, r, retry)
 		return
 	}
 	codeHash := sha256.Sum256([]byte(pairingCodeDomain + "\x00" + *req.Code))
-	now := time.Now().Unix()
 	var pairingID, deviceName string
-	var resultErr error
 	writeErr := store.Write(r.Context(), s.db, func(tx *sql.Tx) error {
-		// A credential revoked or recovered after request-start
-		// authentication cannot approve: validity is rechecked
-		// inside this transaction, before any state changes.
-		if typed, raw := deviceValidityErr(requireDeviceValidTx(r.Context(), tx, p, s.meta.RecoveryEpoch)); raw != nil {
-			return raw
-		} else if typed != nil {
-			resultErr = typed
-			return resultErr
-		}
-		var state string
-		var expiresAt int64
-		var issuedEpoch string
-		var foundID, foundName string
-		err := tx.QueryRowContext(r.Context(),
-			"SELECT id, device_name, state, expires_at, issued_epoch FROM pairings WHERE code_hash = ?",
-			codeHash[:]).Scan(&foundID, &foundName, &state, &expiresAt, &issuedEpoch)
-		if errors.Is(err, sql.ErrNoRows) || issuedEpoch != s.meta.RecoveryEpoch {
-			resultErr = invalidCredentialsError()
-			return resultErr
-		}
-		if err != nil {
-			return err
-		}
-		if state != "pending" || expiresAt <= now {
-			resultErr = conflictError("pairing_not_approvable", "pairing cannot be approved")
-			return resultErr
-		}
-		res, execErr := tx.ExecContext(r.Context(),
-			`UPDATE pairings SET state = 'approved', approved_account_id = ?
-			 WHERE id = ? AND state = 'pending' AND expires_at > ? AND issued_epoch = ?`,
-			p.accountID, foundID, now, s.meta.RecoveryEpoch)
-		if execErr != nil {
-			return execErr
-		}
-		affected, _ := res.RowsAffected()
-		if affected != 1 {
-			resultErr = conflictError("pairing_not_approvable", "pairing cannot be approved")
-			return resultErr
-		}
-		pairingID = foundID
-		deviceName = foundName
-		return nil
+		var txErr error
+		pairingID, deviceName, txErr = s.approvePairingTx(r.Context(), tx, p, codeHash[:], s.meta.RecoveryEpoch, now.Unix())
+		return txErr
 	})
 	if writeErr != nil {
-		if resultErr != nil {
-			s.writeError(w, r, resultErr)
-		} else {
-			s.log.Error("approve pairing failed", slog.String("request_id", requestIDFrom(r)), slog.String("error", writeErr.Error()))
-			s.writeError(w, r, unavailableError())
-		}
+		s.writeTxError(w, r, "approve pairing", writeErr)
 		return
 	}
 	s.writeJSON(w, r, http.StatusOK, approvePairingResponse{
@@ -312,6 +322,56 @@ func (s *Server) approvePairing(w http.ResponseWriter, r *http.Request) {
 		DeviceName: deviceName,
 		State:      "approved",
 	})
+}
+
+// claimPairingTx verifies the claim secret and marks the approved
+// pairing consumed, inserting the new device inside the caller's
+// transaction. It returns the approved account ID and its friend
+// code; a banned account is refused before any state changes and
+// the pairing is left unconsumed.
+func (s *Server) claimPairingTx(ctx context.Context, tx *sql.Tx, pairingID string, candidateHash []byte, deviceID string, deviceHash []byte, epoch string, now int64) (accountID, friendCode string, err error) {
+	row, err := scanPairingRow(ctx, tx, pairingID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", "", notFoundError()
+	}
+	if err != nil {
+		return "", "", err
+	}
+	if err := verifyPairingClaim(row, candidateHash, epoch); err != nil {
+		return "", "", err
+	}
+	if row.state == "consumed" {
+		return "", "", conflictError("pairing_consumed", "pairing has already been claimed")
+	}
+	if row.state != "approved" {
+		return "", "", conflictError("pairing_not_approved", "pairing has not been approved")
+	}
+	if row.expiresAt <= now {
+		return "", "", conflictError("pairing_expired", "pairing has expired")
+	}
+	if !row.approvedAccount.Valid || row.approvedAccount.String == "" {
+		return "", "", conflictError("pairing_not_approved", "pairing has not been approved")
+	}
+	accountID = row.approvedAccount.String
+	deviceName := row.deviceName
+	// A banned account cannot mint a device through pairing;
+	// the refusal leaves the pairing unconsumed.
+	if eligibleErr := requireModerationEligibleTx(ctx, tx, accountID); eligibleErr != nil {
+		return "", "", eligibleErr
+	}
+	if err := s.checkPhysicalReserveFor(metadataGrowthHeadroom); err != nil {
+		return "", "", err
+	}
+	if _, execErr := tx.ExecContext(ctx,
+		"UPDATE pairings SET state = 'consumed' WHERE id = ? AND state = 'approved'", pairingID); execErr != nil {
+		return "", "", execErr
+	}
+	if execErr := insertDeviceTx(ctx, tx, deviceID, accountID, deviceName, deviceHash, epoch, now); execErr != nil {
+		return "", "", execErr
+	}
+	err = tx.QueryRowContext(ctx,
+		"SELECT friend_code FROM accounts WHERE id = ?", accountID).Scan(&friendCode)
+	return accountID, friendCode, err
 }
 
 func (s *Server) claimPairing(w http.ResponseWriter, r *http.Request, pairingID string) {
@@ -339,91 +399,15 @@ func (s *Server) claimPairing(w http.ResponseWriter, r *http.Request, pairingID 
 	deviceID := uuid.New().String()
 	now := time.Now().Unix()
 	var accountID, friendCode string
-	var resultErr error
 	writeErr := store.Write(r.Context(), s.db, func(tx *sql.Tx) error {
-		var row pairingRow
-		err := tx.QueryRowContext(r.Context(),
-			`SELECT id, claim_hash, device_name, state, issued_epoch, expires_at, approved_account_id
-			 FROM pairings WHERE id = ?`, pairingID).Scan(
-			&row.id, &row.claimHash, &row.deviceName, &row.state, &row.issuedEpoch, &row.expiresAt, &row.approvedAccount)
-		if errors.Is(err, sql.ErrNoRows) {
-			resultErr = notFoundError()
-			return resultErr
-		}
-		if err != nil {
-			return err
-		}
-		if len(row.claimHash) != len(candidateHash) || subtle.ConstantTimeCompare(row.claimHash, candidateHash) != 1 {
-			resultErr = invalidCredentialsError()
-			return resultErr
-		}
-		if row.issuedEpoch != s.meta.RecoveryEpoch {
-			resultErr = invalidCredentialsError()
-			return resultErr
-		}
-		if row.state == "consumed" {
-			resultErr = conflictError("pairing_consumed", "pairing has already been claimed")
-			return resultErr
-		}
-		if row.state != "approved" {
-			resultErr = conflictError("pairing_not_approved", "pairing has not been approved")
-			return resultErr
-		}
-		if row.expiresAt <= now {
-			resultErr = conflictError("pairing_expired", "pairing has expired")
-			return resultErr
-		}
-		if !row.approvedAccount.Valid || row.approvedAccount.String == "" {
-			resultErr = conflictError("pairing_not_approved", "pairing has not been approved")
-			return resultErr
-		}
-		accountID = row.approvedAccount.String
-		deviceName := row.deviceName
-		// A banned account cannot mint a device through pairing;
-		// the refusal leaves the pairing unconsumed.
-		if eligibleErr := requireModerationEligibleTx(r.Context(), tx, accountID); eligibleErr != nil {
-			if typed, raw := deviceValidityErr(eligibleErr); raw != nil {
-				return raw
-			} else if typed != nil {
-				resultErr = typed
-				return resultErr
-			}
-		}
-		if err := s.checkPhysicalReserveFor(metadataGrowthHeadroom); err != nil {
-			if typed, raw := deviceValidityErr(err); raw != nil {
-				return raw
-			} else {
-				resultErr = typed
-				return resultErr
-			}
-		}
-		if _, execErr := tx.ExecContext(r.Context(),
-			"UPDATE pairings SET state = 'consumed' WHERE id = ? AND state = 'approved'", pairingID); execErr != nil {
-			return execErr
-		}
-		if _, execErr := tx.ExecContext(r.Context(),
-			"INSERT INTO devices (id, account_id, name, token_hash, issued_epoch, created_at, revoked_at) VALUES (?, ?, ?, ?, ?, ?, NULL)",
-			deviceID, accountID, deviceName, deviceHash, s.meta.RecoveryEpoch, now); execErr != nil {
-			return execErr
-		}
-		err = tx.QueryRowContext(r.Context(),
-			"SELECT friend_code FROM accounts WHERE id = ?", accountID).Scan(&friendCode)
-		return err
+		var txErr error
+		accountID, friendCode, txErr = s.claimPairingTx(r.Context(), tx, pairingID, candidateHash, deviceID, deviceHash, s.meta.RecoveryEpoch, now)
+		return txErr
 	})
 	if writeErr != nil {
-		if resultErr != nil {
-			s.writeError(w, r, resultErr)
-		} else {
-			s.log.Error("claim pairing failed", slog.String("request_id", requestIDFrom(r)), slog.String("error", writeErr.Error()))
-			s.writeError(w, r, unavailableError())
-		}
+		s.writeTxError(w, r, "claim pairing", writeErr)
 		return
 	}
-	s.writeJSON(w, r, http.StatusCreated, credentialResponse{
-		AccountID:     accountID,
-		DeviceID:      deviceID,
-		DeviceToken:   deviceToken,
-		RecoveryEpoch: s.meta.RecoveryEpoch,
-		FriendCode:    friendCode,
-	})
+	s.writeJSON(w, r, http.StatusCreated, credentialResponseFor(
+		accountID, deviceID, deviceToken, s.meta.RecoveryEpoch, friendCode))
 }

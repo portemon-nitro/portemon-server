@@ -3,9 +3,6 @@ package server
 import (
 	"context"
 	"database/sql"
-	"errors"
-	"unicode"
-	"unicode/utf8"
 )
 
 // The shared public trainer profile: one wire shape, one
@@ -31,23 +28,31 @@ var supportedGames = map[string]bool{
 // are preserved verbatim after validation and are never case
 // normalized; clients must escape them when rendering.
 func validTerminalName(value string, minimum, maximum int) bool {
-	if !utf8.ValidString(value) {
-		return false
+	return validTextRunes(value, minimum, maximum, true)
+}
+
+const (
+	terminalSpeciesMin = 1
+	terminalSpeciesMax = 493
+)
+
+// reqIntRange returns the dereferenced value when the pointer is
+// present and within [lo, hi], otherwise an invalid-request error
+// carrying msg verbatim.
+func reqIntRange(p *int, lo, hi int, msg string) (int, error) {
+	if p == nil || *p < lo || *p > hi {
+		return 0, invalidRequest(msg)
 	}
-	count := utf8.RuneCountInString(value)
-	if count < minimum || count > maximum {
-		return false
+	return *p, nil
+}
+
+// reqString returns the dereferenced value when the pointer is
+// present, otherwise an invalid-request error carrying msg verbatim.
+func reqString(p *string, msg string) (string, error) {
+	if p == nil {
+		return "", invalidRequest(msg)
 	}
-	for _, ch := range value {
-		if unicode.IsControl(ch) {
-			return false
-		}
-		switch ch {
-		case '؜', '‭', '‮', '‫', '‬', '⁦', '⁧', '⁨', '⁩', '‎', '‏':
-			return false
-		}
-	}
-	return true
+	return *p, nil
 }
 
 // publicTrainerProfile is the public trainer projection copied
@@ -120,20 +125,13 @@ func publicTrainerProfileTx(ctx context.Context, tx *sql.Tx, accountID string, i
 	if err != nil {
 		return publicTrainerProfile{}, err
 	}
-	var reportRef string
-	var bannedAt sql.NullInt64
-	err = tx.QueryRowContext(ctx,
-		"SELECT report_ref, banned_at FROM account_moderation WHERE account_id = ?", accountID).
-		Scan(&reportRef, &bannedAt)
-	if errors.Is(err, sql.ErrNoRows) {
-		return publicTrainerProfile{}, invalidCredentialsError()
-	}
+	state, err := loadModerationTx(ctx, tx, accountID)
 	if err != nil {
 		return publicTrainerProfile{}, err
 	}
-	if bannedAt.Valid {
+	if state.banned() {
 		return publicTrainerProfile{}, invalidCredentialsError()
 	}
-	profile.ReportRef = reportRef
+	profile.ReportRef = state.reportRef
 	return profile, nil
 }

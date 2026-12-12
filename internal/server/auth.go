@@ -106,6 +106,26 @@ func (s *Server) authenticate(ctx context.Context, bearer string) (principal, er
 	return p, nil
 }
 
+// requireDeviceValidTx revalidates the principal inside the same
+// transaction that authorizes a durable write, before any receipt
+// lookup or mutation. Absence is invalid credentials; a database
+// failure is returned raw so callers can distinguish the two.
+func requireDeviceValidTx(ctx context.Context, tx *sql.Tx, p principal, epoch string) error {
+	var one int
+	err := tx.QueryRowContext(ctx,
+		`SELECT 1 FROM devices d
+		 JOIN account_moderation m ON m.account_id = d.account_id
+		 WHERE d.id = ? AND d.account_id = ? AND d.revoked_at IS NULL AND d.issued_epoch = ? AND m.banned_at IS NULL`,
+		p.deviceID, p.accountID, epoch).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return invalidCredentialsError()
+	}
+	if err != nil {
+		return err
+	}
+	return nil
+}
+
 func bearerToken(r *http.Request, scheme string) (string, bool) {
 	header := r.Header.Get("Authorization")
 	name, token, found := strings.Cut(header, " ")
@@ -152,10 +172,18 @@ func (s *Server) requireEpoch(w http.ResponseWriter, r *http.Request) bool {
 	return false
 }
 
-func (s *Server) writeRateLimited(w http.ResponseWriter, r *http.Request, retryAfterSeconds int) {
-	if retryAfterSeconds < 1 {
-		retryAfterSeconds = 1
+// retryCeil converts a wait in seconds to a whole-second Retry-After
+// value, rounded up and clamped to at least one second.
+func retryCeil(seconds float64) int {
+	wait := int(math.Ceil(seconds))
+	if wait < 1 {
+		return 1
 	}
+	return wait
+}
+
+func (s *Server) writeRateLimited(w http.ResponseWriter, r *http.Request, retryAfterSeconds int) {
+	retryAfterSeconds = retryCeil(float64(retryAfterSeconds))
 	w.Header().Set("Retry-After", fmt.Sprintf("%d", retryAfterSeconds))
 	s.writeError(w, r, rateLimitedError())
 }
@@ -172,20 +200,30 @@ func canonicalUUID(value string) bool {
 	return err == nil && !parsed.IsZero()
 }
 
-func validateDisplayName(value string, minimum int) bool {
+func validTextRunes(value string, min, max int, rejectBidi bool) bool {
 	if !utf8.ValidString(value) {
 		return false
 	}
 	count := utf8.RuneCountInString(value)
-	if count < minimum || count > 32 {
+	if count < min || count > max {
 		return false
 	}
 	for _, ch := range value {
 		if unicode.IsControl(ch) {
 			return false
 		}
+		if rejectBidi {
+			switch ch {
+			case '\u061c', '\u202d', '\u202e', '\u202b', '\u202c', '\u2066', '\u2067', '\u2068', '\u2069', '\u200e', '\u200f':
+				return false
+			}
+		}
 	}
 	return true
+}
+
+func validateDisplayName(value string, minimum int) bool {
+	return validTextRunes(value, minimum, 32, false)
 }
 
 func formatUnix(sec int64) string {
@@ -245,7 +283,7 @@ func (l *rateLimiter) allowKeysAt(keys []rateKey, now time.Time) (bool, int) {
 			newKeys++
 		}
 	}
-	if len(l.buckets)+newKeys > l.maxEntries {
+	if !l.roomLocked(len(l.buckets), newKeys) {
 		return false, 60
 	}
 	for _, k := range keys {
@@ -268,10 +306,7 @@ func (l *rateLimiter) allowKeysAt(keys []rateKey, now time.Time) (bool, int) {
 		b := l.buckets[k.key]
 		if b.tokens < 1 {
 			need := (1 - b.tokens) * 60 / k.perMinute
-			wait := int(math.Ceil(need))
-			if wait < 1 {
-				wait = 1
-			}
+			wait := retryCeil(need)
 			if wait > retry {
 				retry = wait
 			}
@@ -286,13 +321,17 @@ func (l *rateLimiter) allowKeysAt(keys []rateKey, now time.Time) (bool, int) {
 	return true, 0
 }
 
+// roomLocked reports whether current entries plus newKeys distinct
+// new keys fit within maxEntries. The caller must hold mu.
+func (l *rateLimiter) roomLocked(current, newKeys int) bool {
+	return current+newKeys <= l.maxEntries
+}
+
 func (l *rateLimiter) sweepLocked(now time.Time) {
-	if len(l.buckets) < l.maxEntries {
-		// Still expire stale entries opportunistically when the map
-		// is large; small maps simply reuse the idle reset above.
-		if len(l.buckets) < 512 {
-			return
-		}
+	// Expire stale entries opportunistically only when the map is
+	// large; small maps simply reuse the idle reset above.
+	if len(l.buckets) < 512 {
+		return
 	}
 	for key, b := range l.buckets {
 		if now.Sub(b.last) > l.idleExpiry {
@@ -310,10 +349,9 @@ const (
 	approveFailureWindow = 5 * time.Minute
 )
 
-func (l *rateLimiter) reserveApproveAttempt(keys []string) (bool, int) {
+func (l *rateLimiter) reserveApproveAttempt(keys []string, now time.Time) (bool, int) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	now := time.Now()
 	for key, b := range l.failures {
 		if now.After(b.resetAt) {
 			delete(l.failures, key)
@@ -327,16 +365,13 @@ func (l *rateLimiter) reserveApproveAttempt(keys []string) (bool, int) {
 			newKeys++
 		}
 	}
-	if len(l.failures)+newKeys > l.maxEntries {
+	if !l.roomLocked(len(l.failures), newKeys) {
 		return false, 60
 	}
 	retry := 0
 	for _, key := range keys {
 		if b, exists := l.failures[key]; exists && b.count >= approveFailureLimit {
-			wait := int(math.Ceil(time.Until(b.resetAt).Seconds()))
-			if wait < 1 {
-				wait = 1
-			}
+			wait := retryCeil(b.resetAt.Sub(now).Seconds())
 			if wait > retry {
 				retry = wait
 			}

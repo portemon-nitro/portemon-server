@@ -51,6 +51,19 @@ func TestTerminalReplayWithReplacementDevice(t *testing.T) {
 		t.Fatalf("state = %q, want committed", summary.State)
 	}
 
+	// Byte-for-byte replay of the winning confirmation from the
+	// original device returns the committed decision, not a
+	// revision conflict; a wrong revision still fails.
+	status, data, origReplay := confirmTradeRaw(t, h, bob.acct.DeviceToken, tradeID, preparedRevision, preparedSHA)
+	expectStatus(t, "exact confirm replay by original device", status, http.StatusOK, data)
+	if origReplay.State != "committed" || origReplay.Revision != summary.Revision {
+		t.Fatalf("original-device replay = %+v, want committed at revision %q", origReplay, summary.Revision)
+	}
+	status, _, _ = confirmTradeRaw(t, h, bob.acct.DeviceToken, tradeID, "999", preparedSHA)
+	if status != http.StatusConflict {
+		t.Fatalf("wrong-revision replay status = %d, want 409", status)
+	}
+
 	// Exact terminal replay from the replacement device: same
 	// recorded decision, no effects.
 	status, data, replayed := confirmTradeRaw(t, h, replacement.DeviceToken, tradeID, preparedRevision, preparedSHA)

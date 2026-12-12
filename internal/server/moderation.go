@@ -9,8 +9,6 @@ import (
 	"fmt"
 	"strings"
 	"time"
-	"unicode"
-	"unicode/utf8"
 
 	"github.com/portemon-nitro/portemon-server/internal/store"
 )
@@ -59,19 +57,7 @@ func validReportRef(ref string) bool {
 }
 
 func validModerationReason(reason string) bool {
-	if !utf8.ValidString(reason) {
-		return false
-	}
-	count := utf8.RuneCountInString(reason)
-	if count < 1 || count > 256 {
-		return false
-	}
-	for _, ch := range reason {
-		if unicode.IsControl(ch) {
-			return false
-		}
-	}
-	return true
+	return validTextRunes(reason, 1, 256, false)
 }
 
 func newReportRef() (string, error) {
@@ -82,8 +68,36 @@ func newReportRef() (string, error) {
 	return hex.EncodeToString(raw[:]), nil
 }
 
+func isUniqueViolationOn(err error, substr string) bool {
+	return err != nil && strings.Contains(err.Error(), substr)
+}
+
 func isReportRefCollision(err error) bool {
-	return err != nil && strings.Contains(err.Error(), "account_moderation.report_ref")
+	return isUniqueViolationOn(err, "account_moderation.report_ref")
+}
+
+// insertModerationRowTx inserts the moderation row for a new
+// account inside the caller's transaction, retrying with a fresh
+// report ref on collision and returning the assigned ref.
+func insertModerationRowTx(ctx context.Context, tx *sql.Tx, accountID string) (ref string, err error) {
+	for refAttempt := 0; refAttempt < 5; refAttempt++ {
+		var refErr error
+		ref, refErr = newReportRef()
+		if refErr != nil {
+			return "", refErr
+		}
+		_, err = tx.ExecContext(ctx,
+			"INSERT INTO account_moderation (account_id, report_ref) VALUES (?, ?)",
+			accountID, ref)
+		if err == nil {
+			return ref, nil
+		}
+		if isReportRefCollision(err) {
+			continue
+		}
+		return "", err
+	}
+	return "", unavailableError()
 }
 
 // loadModerationState reads the eligibility row for one account. A

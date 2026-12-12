@@ -647,6 +647,7 @@ func TestGTSAggregateChargesIncludeTerminalAndTower(t *testing.T) {
 	towerPublish(t, h, seller, uuidpkg.New().String(), "ProjSeller", 1, 1, 7, [3]int{25, 133, 6})
 
 	var accountTotal, globalTotal, terminalAccount, terminalGlobal, towerAccount, towerGlobal int64
+	var savesAccount, savesGlobal int64
 	err := store.Write(context.Background(), h.db, func(tx *sql.Tx) error {
 		var err error
 		accountTotal, globalTotal, err = domainChargesTx(context.Background(), tx, seller.AccountID)
@@ -658,7 +659,15 @@ func TestGTSAggregateChargesIncludeTerminalAndTower(t *testing.T) {
 			return err
 		}
 		towerAccount, towerGlobal, err = towerChargesTx(context.Background(), tx, seller.AccountID)
-		return err
+		if err != nil {
+			return err
+		}
+		if err := tx.QueryRowContext(context.Background(),
+			"SELECT COALESCE(SUM(length(payload)), 0) FROM save_versions WHERE account_id = ?", seller.AccountID).Scan(&savesAccount); err != nil {
+			return err
+		}
+		return tx.QueryRowContext(context.Background(),
+			"SELECT COALESCE(SUM(length(payload)), 0) FROM save_versions").Scan(&savesGlobal)
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -666,9 +675,20 @@ func TestGTSAggregateChargesIncludeTerminalAndTower(t *testing.T) {
 	if terminalAccount == 0 || terminalGlobal == 0 {
 		t.Fatalf("terminal charges = %d/%d, want nonzero", terminalAccount, terminalGlobal)
 	}
-	if accountTotal < terminalAccount+towerAccount || globalTotal < terminalGlobal+towerGlobal {
-		t.Fatalf("shared aggregate totals = %d/%d, want at least terminal %d/%d plus tower %d/%d",
-			accountTotal, globalTotal, terminalAccount, terminalGlobal, towerAccount, towerGlobal)
+	if towerAccount == 0 || towerGlobal == 0 {
+		t.Fatalf("tower charges = %d/%d, want nonzero", towerAccount, towerGlobal)
+	}
+	// Exact, not a lower bound: with no saves, trades, gifts, or
+	// GTS rows present, the aggregate is exactly saves plus the
+	// terminal and tower charges. A double-count or a dropped
+	// domain fails here instead of passing a >= check.
+	if want := savesAccount + terminalAccount + towerAccount; accountTotal != want {
+		t.Fatalf("account aggregate = %d, want saves %d + terminal %d + tower %d = %d",
+			accountTotal, savesAccount, terminalAccount, towerAccount, want)
+	}
+	if want := savesGlobal + terminalGlobal + towerGlobal; globalTotal != want {
+		t.Fatalf("global aggregate = %d, want saves %d + terminal %d + tower %d = %d",
+			globalTotal, savesGlobal, terminalGlobal, towerGlobal, want)
 	}
 }
 

@@ -295,7 +295,15 @@ echo "ok: maintain refuses below the configured safe threshold"
 LOCK_FILE="$TMP_DIR/state/.backup-workflow.lock"
 flock "$LOCK_FILE" -c 'sleep 5' &
 LOCK_HOLDER=$!
-sleep 1
+# Poll until the holder actually owns the lock (a probe that
+# cannot acquire it) instead of assuming a fixed sleep wins
+# the race under load.
+for _ in $(seq 1 50); do
+  if ! flock -n "$LOCK_FILE" -c true 2>/dev/null; then
+    break
+  fi
+  sleep 0.1
+done
 if PORTEMON_BACKUP_RESERVE_BYTES=2305843009213693951 run_backup run >"$TMP_DIR/lock.out" 2>&1; then
   kill "$LOCK_HOLDER" 2>/dev/null || true
   fail "backup run succeeded while the workflow lock was held"

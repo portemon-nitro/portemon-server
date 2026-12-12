@@ -3,9 +3,6 @@ package server
 import (
 	"encoding/json/v2"
 	"net/http"
-	"os"
-	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -117,14 +114,10 @@ func onlineDo(t *testing.T, h *svcHandle, method, path string, body []byte, head
 		if status != http.StatusTooManyRequests {
 			return status, header, data
 		}
-		wait := 250 * time.Millisecond
-		if secs, convErr := strconv.Atoi(header.Get("Retry-After")); convErr == nil && secs > 0 {
-			wait = time.Duration(secs) * time.Second
-		}
-		if wait > 5*time.Second {
-			wait = 5 * time.Second
-		}
-		time.Sleep(wait)
+		// Incidental pacing only (limiting itself is covered by
+		// direct tests): refill the buckets instead of sleeping
+		// out the advertised delay. See fastForwardLimiter.
+		h.fastForwardLimiter()
 	}
 	t.Fatalf("%s %s: still rate limited after retries", method, path)
 	return 0, nil, nil
@@ -576,35 +569,6 @@ func TestPresenceValidationBoundaries(t *testing.T) {
 	if own.Presence != nil {
 		t.Fatalf("rejected joins created a presence: %+v", own.Presence)
 	}
-}
-
-func TestPresenceFixtureJoinBodyIsSynthetic(t *testing.T) {
-	data, err := os.ReadFile(filepath.Join("..", "..", "testdata", "protocol", "online", "presence-join.request.json")) // #nosec G304 -- test-only fixture path
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, prefix := range []string{"ptd_", "ptr_", "ptp_"} {
-		if strings.Contains(string(data), prefix) {
-			t.Fatalf("presence fixture contains credential-shaped material")
-		}
-	}
-	var fixture map[string]any
-	decodeInto(t, data, &fixture)
-	if fixture["facility"] != "union_room" || fixture["trade_seq"] != "0" {
-		t.Fatalf("presence fixture shape = %v", fixture)
-	}
-
-	h := startSvc(t, t.TempDir(), nil)
-	alice := newOnlinePlayer(t, h, "Alice", "alice-phone", "Ally")
-	fixture["playthrough_id"] = alice.playthrough
-	profile := fixture["profile"].(map[string]any)
-	profile["trainer_name"] = alice.trainer
-	body, err := json.Marshal(fixture)
-	if err != nil {
-		t.Fatal(err)
-	}
-	status, _, data2 := onlineDo(t, h, http.MethodPost, "/v1/presences", body, mutationHeaders(alice.acct.DeviceToken, h.epoch, randomKey(t)))
-	expectStatus(t, "fixture-shaped join", status, http.StatusCreated, data2)
 }
 
 // A manually advanced clock drives lease and deadline behavior

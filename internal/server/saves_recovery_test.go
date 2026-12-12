@@ -63,18 +63,6 @@ func setTradeHead(t *testing.T, h *svcHandle, accountID, playthroughID string, s
 	}
 }
 
-func TestFreshDatabaseHasAccountsSavesSchema(t *testing.T) {
-	db := initDBAt(t, t.TempDir())
-	defer mustClose(t, db)
-	meta, err := store.ReadMeta(context.Background(), db, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if meta.SchemaVersion != 10 {
-		t.Fatalf("schema version = %d, want 10 with account moderation, gift receipt, exchange, terminal, tower, and attempt-generation migrations", meta.SchemaVersion)
-	}
-}
-
 func TestRestoreEpochInvalidatesTokensAndGuardsTrades(t *testing.T) {
 	h := startSvc(t, t.TempDir(), nil)
 	alice := mustCreateAccount(t, h, "Alice", "alice-phone")

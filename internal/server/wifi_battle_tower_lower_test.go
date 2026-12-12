@@ -418,29 +418,36 @@ func TestWifiTowerConcurrentCreationAndTerminalRace(t *testing.T) {
 }
 
 func TestWifiTowerLeaderCapAndNoFabrication(t *testing.T) {
-	dir := t.TempDir()
-	h := startSvc(t, dir, nil)
+	// Seeding is direct-SQL (the pattern used by the
+	// release-before-write leaders test): the HTTP publish path
+	// is proven by the canonical tower tests, and thirty-one
+	// full publish flows only re-drive it.
+	h := startSvc(t, t.TempDir(), nil)
 	installGiftClock(h, giftEpoch.Add(7*time.Hour))
-
-	pairs := make([][2]string, 0, 31)
-	for i := 0; i < 31; i++ {
-		pairs = append(pairs, [2]string{fmt.Sprintf("Leader%02d", i), fmt.Sprintf("leader-%02d-phone", i)})
+	owner := mustCreateAccount(t, h, "LeaderOwner", "leader-owner-phone")
+	ownerRef := moderationOwnViewOf(t, h, owner.DeviceToken).ReportRef
+	ctx := context.Background()
+	profileJSON := fmt.Sprintf(`{"game_id":"heartgold","trainer_name":"Leader","avatar_id":"avatar-01","language":"eng","country":1,"region":2,"report_ref":%q}`, ownerRef)
+	teamJSON := `{"schema":"gen4-tower-team-v1","mons":[]}`
+	for room := 1; room <= 31; room++ {
+		pt := uuidpkg.New().String()
+		if _, err := h.db.ExecContext(ctx,
+			"INSERT INTO playthroughs (account_id, playthrough_id, trade_seq, active_trade_id) VALUES (?, ?, 0, NULL)",
+			owner.AccountID, pt); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := h.db.ExecContext(ctx,
+			`INSERT INTO tower_teams (id, owner_account_id, playthrough_id, rank, room, profile_json, team_json, team_sha256, wins, created_at, expires_at)
+			 VALUES (?, ?, ?, 1, ?, ?, ?, ?, 7, ?, ?)`,
+			uuidpkg.New().String(), owner.AccountID, pt, room,
+			profileJSON, teamJSON, strings.Repeat("0", 64), int64(room), time.Now().Unix()+86400); err != nil {
+			t.Fatal(err)
+		}
 	}
-	var accounts []accountResponse
-	h, accounts = createAccountsBatched(t, h, pairs)
-	installGiftClock(h, giftEpoch.Add(7*time.Hour))
 
-	// Thirty-one distinct publishers each lead their own room of
-	// rank 1; the public leader list never exceeds thirty, and
-	// an unpopulated rank fabricates nothing.
-	clockBase := giftEpoch.Add(7 * time.Hour)
-	for i, acct := range accounts {
-		installGiftClock(h, clockBase.Add(time.Duration(i)*time.Minute))
-		towerPublish(t, h, acct, uuidpkg.New().String(), fmt.Sprintf("Leader%02d", i), 1, i+1, 7, [3]int{25, 133, 150})
-	}
-	installGiftClock(h, clockBase.Add(time.Hour))
-
-	status, data := towerGet(t, h, accounts[0].DeviceToken, "/v1/wifi-tower/leaders?rank=1")
+	// Thirty-one populated rooms; the public leader list never
+	// exceeds thirty, and an unpopulated rank fabricates nothing.
+	status, data := towerGet(t, h, owner.DeviceToken, "/v1/wifi-tower/leaders?rank=1")
 	expectStatus(t, "leaders over thirty-one rooms", status, http.StatusOK, data)
 	leaders := towerEntries(t, "leaders over thirty-one rooms", data)
 	if len(leaders) != 30 {
@@ -463,12 +470,12 @@ func TestWifiTowerLeaderCapAndNoFabrication(t *testing.T) {
 			t.Fatalf("room %d leader carries no report_ref", room)
 		}
 	}
-	status, data = towerGet(t, h, accounts[0].DeviceToken, "/v1/wifi-tower/leaders?rank=10")
+	status, data = towerGet(t, h, owner.DeviceToken, "/v1/wifi-tower/leaders?rank=10")
 	expectStatus(t, "leaders of an empty rank", status, http.StatusOK, data)
 	if leaders := towerEntries(t, "leaders of an empty rank", data); len(leaders) != 0 {
 		t.Fatalf("empty rank leaders = %d entries, want none fabricated", len(leaders))
 	}
-	status, data = towerGet(t, h, accounts[0].DeviceToken, "/v1/wifi-tower/rooms?rank=1")
+	status, data = towerGet(t, h, owner.DeviceToken, "/v1/wifi-tower/rooms?rank=1")
 	expectStatus(t, "rooms over thirty-one populated rooms", status, http.StatusOK, data)
 	total := int64(0)
 	for room := int64(1); room <= 50; room++ {

@@ -127,37 +127,66 @@ func (s *Server) friendRegistrationAllowed(w http.ResponseWriter, r *http.Reques
 	return true
 }
 
-// requireDeviceValidTx revalidates the principal inside the same
-// transaction that authorizes a durable write, before any receipt
-// lookup or mutation. Absence is invalid credentials; a database
-// failure is returned raw so callers can distinguish the two.
-func requireDeviceValidTx(ctx context.Context, tx *sql.Tx, p principal, epoch string) error {
-	var one int
-	err := tx.QueryRowContext(ctx,
-		`SELECT 1 FROM devices d
-		 JOIN account_moderation m ON m.account_id = d.account_id
-		 WHERE d.id = ? AND d.account_id = ? AND d.revoked_at IS NULL AND d.issued_epoch = ? AND m.banned_at IS NULL`,
-		p.deviceID, p.accountID, epoch).Scan(&one)
+// putFriendTx registers the friend identified by code for p
+// inside the caller's transaction, returning the entry to send
+// and the target account ID so the caller can invalidate pair
+// views after commit.
+func (s *Server) putFriendTx(ctx context.Context, tx *sql.Tx, p principal, code string, now int64, epoch string) (entry friendEntryResponse, targetID string, err error) {
+	if err := requireDeviceValidTx(ctx, tx, p, epoch); err != nil {
+		return entry, "", err
+	}
+	err = tx.QueryRowContext(ctx,
+		"SELECT id FROM accounts WHERE friend_code = ?", code).Scan(&targetID)
 	if errors.Is(err, sql.ErrNoRows) {
-		return invalidCredentialsError()
+		return entry, "", newAPIError(http.StatusNotFound, "friend_unknown", "friend code is not recognized", false)
 	}
 	if err != nil {
-		return err
+		return entry, "", err
 	}
-	return nil
-}
-
-// deviceValidityErr splits a transaction-local validity failure
-// into the typed result error or a raw database error.
-func deviceValidityErr(err error) (typed *apiError, raw error) {
-	if err == nil {
-		return nil, nil
+	if targetID == p.accountID {
+		return entry, targetID, conflictError("self_friend", "an account cannot register itself")
 	}
-	var apiErr *apiError
-	if errors.As(err, &apiErr) {
-		return apiErr, nil
+	var existing, reverse, roster int
+	if err := tx.QueryRowContext(ctx,
+		`SELECT
+			EXISTS (SELECT 1 FROM friend_registrations WHERE account_id = ? AND friend_account_id = ?),
+			EXISTS (SELECT 1 FROM friend_registrations WHERE account_id = ? AND friend_account_id = ?),
+			(SELECT COUNT(*) FROM friend_registrations WHERE account_id = ?)`,
+		p.accountID, targetID, targetID, p.accountID, p.accountID).Scan(&existing, &reverse, &roster); err != nil {
+		return entry, targetID, err
 	}
-	return nil, err
+	if existing == 0 {
+		if roster >= maxFriendRegistrations {
+			return entry, targetID, conflictError("friend_limit", "friend registration limit reached")
+		}
+		if err := s.checkPhysicalReserveFor(metadataGrowthHeadroom); err != nil {
+			return entry, targetID, err
+		}
+		if _, execErr := tx.ExecContext(ctx,
+			"INSERT INTO friend_registrations (account_id, friend_account_id, created_at) VALUES (?, ?, ?)",
+			p.accountID, targetID, now); execErr != nil {
+			return entry, targetID, execErr
+		}
+	}
+	entry.FriendCode = code
+	entry.Mutual = reverse > 0
+	if entry.Mutual {
+		var name string
+		var ref string
+		var bannedAt sql.NullInt64
+		if err := tx.QueryRowContext(ctx,
+			`SELECT a.display_name, m.report_ref, m.banned_at
+				 FROM accounts a
+				 JOIN account_moderation m ON m.account_id = a.id
+				 WHERE a.id = ?`, targetID).Scan(&name, &ref, &bannedAt); err != nil {
+			return entry, targetID, err
+		}
+		if !bannedAt.Valid {
+			entry.DisplayName = &name
+			entry.ReportRef = &ref
+		}
+	}
+	return entry, targetID, nil
 }
 
 func (s *Server) putFriend(w http.ResponseWriter, r *http.Request, rawCode string) {
@@ -183,87 +212,13 @@ func (s *Server) putFriend(w http.ResponseWriter, r *http.Request, rawCode strin
 	}
 	now := time.Now().Unix()
 	var entry friendEntryResponse
-	var resultErr error
 	var targetAccountID string
 	unlock := s.lockIdentity()
 	defer unlock()
 	writeErr := store.Write(r.Context(), s.db, func(tx *sql.Tx) error {
-		if typed, raw := deviceValidityErr(requireDeviceValidTx(r.Context(), tx, p, s.meta.RecoveryEpoch)); raw != nil {
-			return raw
-		} else if typed != nil {
-			resultErr = typed
-			return resultErr
-		}
-		var targetID string
-		err := tx.QueryRowContext(r.Context(),
-			"SELECT id FROM accounts WHERE friend_code = ?", code).Scan(&targetID)
-		if errors.Is(err, sql.ErrNoRows) {
-			resultErr = newAPIError(http.StatusNotFound, "friend_unknown", "friend code is not recognized", false)
-			return resultErr
-		}
-		if err != nil {
-			return err
-		}
-		targetAccountID = targetID
-		if targetID == p.accountID {
-			resultErr = conflictError("self_friend", "an account cannot register itself")
-			return resultErr
-		}
-		var existing int
-		if err := tx.QueryRowContext(r.Context(),
-			"SELECT COUNT(*) FROM friend_registrations WHERE account_id = ? AND friend_account_id = ?",
-			p.accountID, targetID).Scan(&existing); err != nil {
-			return err
-		}
-		if existing == 0 {
-			var count int
-			if err := tx.QueryRowContext(r.Context(),
-				"SELECT COUNT(*) FROM friend_registrations WHERE account_id = ?", p.accountID).Scan(&count); err != nil {
-				return err
-			}
-			if count >= maxFriendRegistrations {
-				resultErr = conflictError("friend_limit", "friend registration limit reached")
-				return resultErr
-			}
-			if err := s.checkPhysicalReserveFor(metadataGrowthHeadroom); err != nil {
-				if typed, raw := deviceValidityErr(err); raw != nil {
-					return raw
-				} else {
-					resultErr = typed
-					return resultErr
-				}
-			}
-			if _, execErr := tx.ExecContext(r.Context(),
-				"INSERT INTO friend_registrations (account_id, friend_account_id, created_at) VALUES (?, ?, ?)",
-				p.accountID, targetID, now); execErr != nil {
-				return execErr
-			}
-		}
-		var reverse int
-		if err := tx.QueryRowContext(r.Context(),
-			"SELECT COUNT(*) FROM friend_registrations WHERE account_id = ? AND friend_account_id = ?",
-			targetID, p.accountID).Scan(&reverse); err != nil {
-			return err
-		}
-		entry.FriendCode = code
-		entry.Mutual = reverse > 0
-		if entry.Mutual {
-			var name string
-			var ref string
-			var bannedAt sql.NullInt64
-			if err := tx.QueryRowContext(r.Context(),
-				`SELECT a.display_name, m.report_ref, m.banned_at
-				 FROM accounts a
-				 JOIN account_moderation m ON m.account_id = a.id
-				 WHERE a.id = ?`, targetID).Scan(&name, &ref, &bannedAt); err != nil {
-				return err
-			}
-			if !bannedAt.Valid {
-				entry.DisplayName = &name
-				entry.ReportRef = &ref
-			}
-		}
-		return nil
+		var err error
+		entry, targetAccountID, err = s.putFriendTx(r.Context(), tx, p, code, now, s.meta.RecoveryEpoch)
+		return err
 	})
 	// Wake club views of both accounts under the same gate.
 	if writeErr == nil && targetAccountID != "" {
@@ -271,12 +226,7 @@ func (s *Server) putFriend(w http.ResponseWriter, r *http.Request, rawCode strin
 	}
 	unlock()
 	if writeErr != nil {
-		if resultErr != nil {
-			s.writeError(w, r, resultErr)
-		} else {
-			s.log.Error("register friend failed", slog.String("request_id", requestIDFrom(r)), slog.String("error", writeErr.Error()))
-			s.writeError(w, r, unavailableError())
-		}
+		s.writeTxError(w, r, "register friend", writeErr)
 		return
 	}
 	s.writeJSON(w, r, http.StatusOK, entry)
@@ -298,16 +248,12 @@ func (s *Server) deleteFriend(w http.ResponseWriter, r *http.Request, rawCode st
 		s.writeError(w, r, invalidRequest("friend_code is malformed"))
 		return
 	}
-	var resultErr error
 	var targetAccountID string
 	unlock := s.lockIdentity()
 	defer unlock()
 	writeErr := store.Write(r.Context(), s.db, func(tx *sql.Tx) error {
-		if typed, raw := deviceValidityErr(requireDeviceValidTx(r.Context(), tx, p, s.meta.RecoveryEpoch)); raw != nil {
-			return raw
-		} else if typed != nil {
-			resultErr = typed
-			return resultErr
+		if err := requireDeviceValidTx(r.Context(), tx, p, s.meta.RecoveryEpoch); err != nil {
+			return err
 		}
 		var targetID string
 		err := tx.QueryRowContext(r.Context(),
@@ -315,10 +261,10 @@ func (s *Server) deleteFriend(w http.ResponseWriter, r *http.Request, rawCode st
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
-		targetAccountID = targetID
 		if err != nil {
 			return err
 		}
+		targetAccountID = targetID
 		_, execErr := tx.ExecContext(r.Context(),
 			"DELETE FROM friend_registrations WHERE account_id = ? AND friend_account_id = ?",
 			p.accountID, targetID)
@@ -331,12 +277,7 @@ func (s *Server) deleteFriend(w http.ResponseWriter, r *http.Request, rawCode st
 	}
 	unlock()
 	if writeErr != nil {
-		if resultErr != nil {
-			s.writeError(w, r, resultErr)
-		} else {
-			s.log.Error("remove friend failed", slog.String("request_id", requestIDFrom(r)), slog.String("error", writeErr.Error()))
-			s.writeError(w, r, unavailableError())
-		}
+		s.writeTxError(w, r, "remove friend", writeErr)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)

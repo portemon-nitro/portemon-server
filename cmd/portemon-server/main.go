@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json/v2"
 	"errors"
 	"flag"
@@ -39,15 +40,30 @@ func main() {
 }
 
 func writeLine(w io.Writer, line string) {
-	if _, err := io.WriteString(w, line+"\n"); err != nil {
-		return
-	}
+	_, _ = io.WriteString(w, line+"\n")
 }
 
 func reportError(w io.Writer, err error) {
-	if _, writeErr := fmt.Fprintf(w, "error: %v\n", err); writeErr != nil {
-		return
+	_, _ = fmt.Fprintf(w, "error: %v\n", err)
+}
+
+func writeJSONLine(stdout, stderr io.Writer, v any, what string) bool {
+	body, err := json.Marshal(v)
+	if err != nil {
+		reportError(stderr, fmt.Errorf("marshal %s: %w", what, err))
+		return false
 	}
+	writeLine(stdout, string(body))
+	return true
+}
+
+type okResponse struct {
+	Status  string `json:"status"`
+	Command string `json:"command"`
+}
+
+func writeOK(stdout, stderr io.Writer, command string) {
+	_ = writeJSONLine(stdout, stderr, okResponse{Status: "ok", Command: command}, "ok response")
 }
 
 func closeReporting(w io.Writer, name string, closer io.Closer) {
@@ -60,6 +76,92 @@ type versionResponse struct {
 	Version   string `json:"version"`
 	Commit    string `json:"commit"`
 	GoVersion string `json:"go_version"`
+}
+
+type parsedArgs struct {
+	ok               bool
+	snapshotOutput   string
+	restoreSnapshot  string
+	restoreConfirm   string
+	restoreResume    bool
+	moderationAction string
+	moderationRef    string
+	moderationReason string
+}
+
+// parseArgs validates the argument shape for command before configuration
+// is loaded, so usage errors are reported consistently regardless of
+// environment. The returned struct has ok false when a usage error was
+// already reported to stderr.
+func parseArgs(command string, rest []string, stderr io.Writer) parsedArgs {
+	var parsed parsedArgs
+	var moderationAction string
+	switch command {
+	case "init", "serve", "migrate", "db-check":
+		if len(rest) != 0 {
+			writeLine(stderr, fmt.Sprintf("usage: portemon-server %s", command))
+			return parsed
+		}
+	case "restore":
+		fs := flag.NewFlagSet("restore", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		snapshot := fs.String("snapshot", "", "completed snapshot directory")
+		confirm := fs.String("confirm-service-id", "", "service ID confirmed by the operator")
+		resume := fs.Bool("resume", false, "resume the recorded restore operation")
+		if err := fs.Parse(rest); err != nil || fs.NArg() != 0 || *snapshot == "" || *confirm == "" {
+			writeLine(stderr, "usage: portemon-server restore [--resume] --snapshot DIR --confirm-service-id UUID")
+			return parsed
+		}
+		parsed.restoreSnapshot, parsed.restoreConfirm, parsed.restoreResume = *snapshot, *confirm, *resume
+	case "moderation":
+		if len(rest) == 0 {
+			writeLine(stderr, "usage: portemon-server moderation <lookup|ban|unban> --report-ref REF [--reason TEXT]")
+			return parsed
+		}
+		moderationAction = rest[0]
+		if moderationAction != "lookup" && moderationAction != "ban" && moderationAction != "unban" {
+			writeLine(stderr, "usage: portemon-server moderation <lookup|ban|unban> --report-ref REF [--reason TEXT]")
+			return parsed
+		}
+		fs := flag.NewFlagSet("moderation "+moderationAction, flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		reportRef := fs.String("report-ref", "", "32 lowercase hex report reference")
+		var reasonFlag *string
+		if moderationAction == "ban" {
+			reasonFlag = fs.String("reason", "", "ban reason, 1-256 characters without control characters")
+		}
+		if err := fs.Parse(rest[1:]); err != nil || fs.NArg() != 0 || *reportRef == "" || (moderationAction == "ban" && reasonFlag == nil) {
+			writeLine(stderr, "usage: portemon-server moderation <lookup|ban|unban> --report-ref REF [--reason TEXT]")
+			return parsed
+		}
+		parsed.moderationRef = *reportRef
+		if reasonFlag != nil {
+			parsed.moderationReason = *reasonFlag
+		}
+	case "snapshot":
+		fs := flag.NewFlagSet("snapshot", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		output := fs.String("output", "", "snapshot output directory (must not exist)")
+		if err := fs.Parse(rest); err != nil || fs.NArg() != 0 || *output == "" {
+			writeLine(stderr, "usage: portemon-server snapshot --output DIR")
+			return parsed
+		}
+		parsed.snapshotOutput = *output
+	}
+	parsed.moderationAction = moderationAction
+	parsed.ok = true
+	return parsed
+}
+
+func runVersion(stdout, stderr io.Writer) int {
+	if !writeJSONLine(stdout, stderr, versionResponse{
+		Version:   displayVersion(),
+		Commit:    commit,
+		GoVersion: goVersion(),
+	}, "version") {
+		return 1
+	}
+	return 0
 }
 
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
@@ -75,17 +177,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			writeLine(stderr, "usage: portemon-server version")
 			return 2
 		}
-		body, err := json.Marshal(versionResponse{
-			Version:   displayVersion(),
-			Commit:    commit,
-			GoVersion: goVersion(),
-		})
-		if err != nil {
-			reportError(stderr, fmt.Errorf("marshal version: %w", err))
-			return 1
-		}
-		writeLine(stdout, string(body))
-		return 0
+		return runVersion(stdout, stderr)
 	case "init", "serve", "migrate", "db-check", "snapshot", "restore", "moderation":
 		// handled below
 	default:
@@ -96,60 +188,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 
 	// Argument shape is validated before configuration so usage errors
 	// are reported consistently regardless of environment.
-	var snapshotOutput, restoreSnapshot, restoreConfirm string
-	var restoreResume bool
-	var moderationAction, moderationRef, moderationReason string
-	switch command {
-	case "init", "serve", "migrate", "db-check":
-		if len(rest) != 0 {
-			writeLine(stderr, fmt.Sprintf("usage: portemon-server %s", command))
-			return 2
-		}
-	case "restore":
-		fs := flag.NewFlagSet("restore", flag.ContinueOnError)
-		fs.SetOutput(io.Discard)
-		snapshot := fs.String("snapshot", "", "completed snapshot directory")
-		confirm := fs.String("confirm-service-id", "", "service ID confirmed by the operator")
-		resume := fs.Bool("resume", false, "resume the recorded restore operation")
-		if err := fs.Parse(rest); err != nil || fs.NArg() != 0 || *snapshot == "" || *confirm == "" {
-			writeLine(stderr, "usage: portemon-server restore [--resume] --snapshot DIR --confirm-service-id UUID")
-			return 2
-		}
-		restoreSnapshot, restoreConfirm, restoreResume = *snapshot, *confirm, *resume
-	case "moderation":
-		if len(rest) == 0 {
-			writeLine(stderr, "usage: portemon-server moderation <lookup|ban|unban> --report-ref REF [--reason TEXT]")
-			return 2
-		}
-		moderationAction = rest[0]
-		if moderationAction != "lookup" && moderationAction != "ban" && moderationAction != "unban" {
-			writeLine(stderr, "usage: portemon-server moderation <lookup|ban|unban> --report-ref REF [--reason TEXT]")
-			return 2
-		}
-		fs := flag.NewFlagSet("moderation "+moderationAction, flag.ContinueOnError)
-		fs.SetOutput(io.Discard)
-		reportRef := fs.String("report-ref", "", "32 lowercase hex report reference")
-		var reasonFlag *string
-		if moderationAction == "ban" {
-			reasonFlag = fs.String("reason", "", "ban reason, 1-256 characters without control characters")
-		}
-		if err := fs.Parse(rest[1:]); err != nil || fs.NArg() != 0 || *reportRef == "" || (moderationAction == "ban" && reasonFlag == nil) {
-			writeLine(stderr, "usage: portemon-server moderation <lookup|ban|unban> --report-ref REF [--reason TEXT]")
-			return 2
-		}
-		moderationRef = *reportRef
-		if reasonFlag != nil {
-			moderationReason = *reasonFlag
-		}
-	case "snapshot":
-		fs := flag.NewFlagSet("snapshot", flag.ContinueOnError)
-		fs.SetOutput(io.Discard)
-		output := fs.String("output", "", "snapshot output directory (must not exist)")
-		if err := fs.Parse(rest); err != nil || fs.NArg() != 0 || *output == "" {
-			writeLine(stderr, "usage: portemon-server snapshot --output DIR")
-			return 2
-		}
-		snapshotOutput = *output
+	parsed := parseArgs(command, rest, stderr)
+	if !parsed.ok {
+		return 2
 	}
 
 	cfg, err := config.Load()
@@ -167,13 +208,13 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	case "db-check":
 		return runDBCheck(ctx, cfg, stdout, stderr)
 	case "snapshot":
-		return runSnapshot(ctx, cfg, snapshotOutput, stdout, stderr)
+		return runSnapshot(ctx, cfg, parsed.snapshotOutput, stdout, stderr)
 	case "restore":
-		return runRestore(ctx, cfg, restoreSnapshot, restoreConfirm, restoreResume, stdout, stderr)
+		return runRestore(ctx, cfg, parsed.restoreSnapshot, parsed.restoreConfirm, parsed.restoreResume, stdout, stderr)
 	case "serve":
 		return runServe(ctx, cfg, log, stdout, stderr)
 	case "moderation":
-		return runModeration(ctx, cfg, moderationAction, moderationRef, moderationReason, stdout, stderr)
+		return runModeration(ctx, cfg, parsed.moderationAction, parsed.moderationRef, parsed.moderationReason, stdout, stderr)
 	default:
 		return 2
 	}
@@ -218,6 +259,27 @@ func acquireStorageLocks(cfg config.Config, stderr io.Writer) (func(), bool) {
 	}, true
 }
 
+func requireExistingDataDir(cfg config.Config, stderr io.Writer) bool {
+	if cfg.Mode != config.ModeProduction {
+		return true
+	}
+	info, err := os.Stat(cfg.DataDir)
+	if err != nil || !info.IsDir() {
+		writeLine(stderr, "error: production data directory must already exist")
+		return false
+	}
+	return true
+}
+
+func openDatabase(ctx context.Context, cfg config.Config, stderr io.Writer) (*sql.DB, bool) {
+	db, err := store.Open(ctx, databasePath(cfg))
+	if err != nil {
+		reportError(stderr, err)
+		return nil, false
+	}
+	return db, true
+}
+
 func requireNoRestore(cfg config.Config, stderr io.Writer) bool {
 	if err := store.RequireNoRestore(cfg.DataDir); err != nil {
 		reportError(stderr, err)
@@ -227,12 +289,8 @@ func requireNoRestore(cfg config.Config, stderr io.Writer) bool {
 }
 
 func runRestore(ctx context.Context, cfg config.Config, snapshotDir, confirmServiceID string, resume bool, stdout, stderr io.Writer) int {
-	if cfg.Mode == config.ModeProduction {
-		info, err := os.Stat(cfg.DataDir)
-		if err != nil || !info.IsDir() {
-			writeLine(stderr, "error: production data directory must already exist")
-			return 1
-		}
+	if !requireExistingDataDir(cfg, stderr) {
+		return 1
 	}
 	release, ok := acquireStorageLocks(cfg, stderr)
 	if !ok {
@@ -244,20 +302,15 @@ func runRestore(ctx context.Context, cfg config.Config, snapshotDir, confirmServ
 		reportError(stderr, err)
 		return 1
 	}
-	body, err := json.Marshal(result)
-	if err != nil {
-		reportError(stderr, fmt.Errorf("marshal restore result: %w", err))
+	if !writeJSONLine(stdout, stderr, result, "restore result") {
 		return 1
 	}
-	writeLine(stdout, string(body))
 	return 0
 }
 
 func runInit(ctx context.Context, cfg config.Config, stdout, stderr io.Writer) int {
 	if cfg.Mode == config.ModeProduction {
-		info, err := os.Stat(cfg.DataDir)
-		if err != nil || !info.IsDir() {
-			writeLine(stderr, "error: production data directory must already exist")
+		if !requireExistingDataDir(cfg, stderr) {
 			return 1
 		}
 	} else if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
@@ -296,9 +349,8 @@ func runInit(ctx context.Context, cfg config.Config, stdout, stderr io.Writer) i
 		}
 	}()
 
-	db, err := store.Open(ctx, path)
-	if err != nil {
-		reportError(stderr, err)
+	db, ok := openDatabase(ctx, cfg, stderr)
+	if !ok {
 		return 1
 	}
 	defer closeReporting(stderr, "database", db)
@@ -307,7 +359,7 @@ func runInit(ctx context.Context, cfg config.Config, stdout, stderr io.Writer) i
 		return 1
 	}
 	initialized = true
-	writeLine(stdout, `{"status":"ok","command":"init"}`)
+	writeOK(stdout, stderr, "init")
 	return 0
 }
 
@@ -320,9 +372,8 @@ func runMigrate(ctx context.Context, cfg config.Config, stdout, stderr io.Writer
 	if !requireNoRestore(cfg, stderr) {
 		return 1
 	}
-	db, err := store.Open(ctx, databasePath(cfg))
-	if err != nil {
-		reportError(stderr, err)
+	db, ok := openDatabase(ctx, cfg, stderr)
+	if !ok {
 		return 1
 	}
 	defer closeReporting(stderr, "database", db)
@@ -334,7 +385,7 @@ func runMigrate(ctx context.Context, cfg config.Config, stdout, stderr io.Writer
 		reportError(stderr, err)
 		return 1
 	}
-	writeLine(stdout, `{"status":"ok","command":"migrate"}`)
+	writeOK(stdout, stderr, "migrate")
 	return 0
 }
 
@@ -352,7 +403,7 @@ func runDBCheck(ctx context.Context, cfg config.Config, stdout, stderr io.Writer
 		reportError(stderr, err)
 		return 1
 	}
-	writeLine(stdout, `{"status":"ok","command":"db-check"}`)
+	writeOK(stdout, stderr, "db-check")
 	return 0
 }
 
@@ -370,7 +421,7 @@ func runSnapshot(ctx context.Context, cfg config.Config, output string, stdout, 
 		reportError(stderr, err)
 		return 1
 	}
-	writeLine(stdout, `{"status":"ok","command":"snapshot"}`)
+	writeOK(stdout, stderr, "snapshot")
 	return 0
 }
 
@@ -388,9 +439,8 @@ func runModeration(ctx context.Context, cfg config.Config, action, reportRef, re
 	if !requireNoRestore(cfg, stderr) {
 		return 1
 	}
-	db, err := store.Open(ctx, databasePath(cfg))
-	if err != nil {
-		reportError(stderr, err)
+	db, ok := openDatabase(ctx, cfg, stderr)
+	if !ok {
 		return 1
 	}
 	defer closeReporting(stderr, "database", db)
@@ -399,6 +449,7 @@ func runModeration(ctx context.Context, cfg config.Config, action, reportRef, re
 		return 1
 	}
 	var result server.ModerationAccount
+	var err error
 	switch action {
 	case "lookup":
 		result, err = server.LookupModerationAccount(ctx, db, reportRef)
@@ -414,12 +465,9 @@ func runModeration(ctx context.Context, cfg config.Config, action, reportRef, re
 		reportError(stderr, err)
 		return 1
 	}
-	body, err := json.Marshal(result)
-	if err != nil {
-		reportError(stderr, fmt.Errorf("marshal moderation result: %w", err))
+	if !writeJSONLine(stdout, stderr, result, "moderation result") {
 		return 1
 	}
-	writeLine(stdout, string(body))
 	return 0
 }
 
@@ -434,9 +482,8 @@ func runServe(ctx context.Context, cfg config.Config, log *slog.Logger, _ io.Wri
 		return 1
 	}
 
-	db, err := store.Open(ctx, databasePath(cfg))
-	if err != nil {
-		reportError(stderr, err)
+	db, ok := openDatabase(ctx, cfg, stderr)
+	if !ok {
 		return 1
 	}
 	defer closeReporting(stderr, "database", db)

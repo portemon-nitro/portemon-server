@@ -505,6 +505,19 @@ func TestOnlineReceiptReplayAndCapacity(t *testing.T) {
 	if apiErr := asAPIError(err); err == nil || apiErr.Code != "idempotency_conflict" || calls != 1 {
 		t.Fatalf("same key different bytes err=%v calls=%d, want idempotency_conflict without a callback", err, calls)
 	}
+	// Exact bytes are hashed, not parsed values: the same object
+	// with reordered members is a different request.
+	reorderKey := randomKey(t)
+	if _, err := h.srv.online.withReceipt(pAlice, http.MethodPost, "/v1/presences", reorderKey, []byte(`{"a":1,"b":2}`), call); err != nil {
+		t.Fatalf("reorder seed call: %v", err)
+	}
+	callsBefore := calls
+	if _, err := h.srv.online.withReceipt(pAlice, http.MethodPost, "/v1/presences", reorderKey, []byte(`{"b":2,"a":1}`), call); err == nil {
+		t.Fatal("reordered JSON body replayed as the same request")
+	}
+	if calls != callsBefore {
+		t.Fatalf("reordered-body callback calls = %d, want %d (conflict must not re-run)", calls, callsBefore)
+	}
 	// Failures are not receipts: the same key may succeed later.
 	failKey := randomKey(t)
 	failCalls := 0

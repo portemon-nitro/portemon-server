@@ -7,6 +7,7 @@ import (
 	"encoding/json/v2"
 	"fmt"
 	"regexp"
+	"sort"
 	"strconv"
 	"time"
 )
@@ -223,7 +224,6 @@ type giftSelection struct {
 	gift          *giftDefinition
 	variant       *giftRuntimeVariant
 	week          int64
-	revisionStart int64
 	weekStart     time.Time
 	weekEnd       time.Time
 	revisionToken string
@@ -237,13 +237,6 @@ func loadGiftCatalog() (*giftCatalog, error) {
 	templatesRaw, err := giftCatalogFS.ReadFile("gift_catalog/hgss/templates.json")
 	if err != nil {
 		return nil, fmt.Errorf("gift catalog: %w", err)
-	}
-	manifestRaw, err := giftCatalogFS.ReadFile("gift_catalog/hgss/manifest.json")
-	if err != nil {
-		return nil, fmt.Errorf("gift catalog: %w", err)
-	}
-	if len(manifestRaw) == 0 {
-		return nil, fmt.Errorf("gift catalog: empty source manifest")
 	}
 	return parseGiftCatalog(rotationRaw, templatesRaw)
 }
@@ -618,13 +611,14 @@ func (c *giftCatalog) active(gameID, language string, now time.Time) (giftSelect
 		return selection, notFoundError()
 	}
 	week := int64(utc.Sub(giftEpochStart) / (7 * 24 * time.Hour))
-	var revision *giftRevision
-	for i := range c.revisions {
-		if c.revisions[i].EffectiveWeek <= week {
-			revision = &c.revisions[i]
-		}
+	idx := sort.Search(len(c.revisions), func(i int) bool {
+		return c.revisions[i].EffectiveWeek > week
+	}) - 1
+	if idx < 0 {
+		return selection, notFoundError()
 	}
-	if revision == nil || len(revision.OrderedGiftIDs) == 0 {
+	revision := &c.revisions[idx]
+	if len(revision.OrderedGiftIDs) == 0 {
 		return selection, notFoundError()
 	}
 	offset := (week - revision.EffectiveWeek) % int64(len(revision.OrderedGiftIDs))
@@ -640,7 +634,6 @@ func (c *giftCatalog) active(gameID, language string, now time.Time) (giftSelect
 		gift:          gift,
 		variant:       &runtimeVariant,
 		week:          week,
-		revisionStart: revision.EffectiveWeek,
 		weekStart:     giftEpochStart.Add(time.Duration(week) * 7 * 24 * time.Hour),
 		weekEnd:       giftEpochStart.Add(time.Duration(week+1) * 7 * 24 * time.Hour),
 		revisionToken: strconv.FormatInt(revision.EffectiveWeek, 10),

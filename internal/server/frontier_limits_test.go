@@ -3,7 +3,6 @@ package server
 import (
 	"net/http"
 	"testing"
-	"time"
 
 	uuidpkg "github.com/portemon-nitro/portemon-server/internal/uuid"
 )
@@ -40,40 +39,6 @@ func TestFrontierStageAllowlist(t *testing.T) {
 			}
 		}
 	}
-}
-
-// The two-hour hard lifetime closes a challenge even when the
-// progress deadline has not been reached. Deadlines are seeded
-// directly because reaching the hard bound through live progress
-// transitions would need hundreds of rate-limited barriers.
-func TestFrontierHardDeadlineClosesChallenge(t *testing.T) {
-	h := startSvc(t, t.TempDir(), nil)
-	alice := newOnlinePlayer(t, h, "Alice", "frontier-hard-alice-phone", "Ally")
-	bob := newOnlinePlayer(t, h, "Bob", "frontier-hard-bob-phone", "Bobby")
-	mustJoinPresence(t, h, alice, "battle_frontier", defaultBattleAdvertisement())
-	mustJoinPresence(t, h, bob, "battle_frontier", defaultBattleAdvertisement())
-	frozen := startFrontierPair(t, h, alice, bob, "battle_frontier", "tower")
-	challengeID := uuidpkg.New().String()
-	mustFrontierStart(t, h, alice, frozen, challengeID)
-
-	clock := installOnlineClock(h)
-	now := clock.Now()
-	m := h.srv.online
-	m.mu.Lock()
-	sess := m.sessions[frozen.sessionID]
-	sess.frontier.hardDeadline = now.Add(frontierHardLifetime)
-	sess.frontier.progressDeadline = now.Add(3 * frontierHardLifetime)
-	for _, pres := range m.byPresence {
-		pres.leaseDeadline = now.Add(3 * frontierHardLifetime)
-	}
-	m.mu.Unlock()
-
-	clock.Advance(frontierHardLifetime + time.Second)
-	view := mustFrontierGet(t, h, alice, frozen, challengeID)
-	if view.Phase != "terminal" {
-		t.Fatalf("hard-expired challenge = %+v, want terminal", view)
-	}
-	assertFrontierSessionClosed(t, h, alice, frozen.sessionID)
 }
 
 // Resource caps refuse new barriers before any report is recorded:

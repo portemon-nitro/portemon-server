@@ -19,11 +19,17 @@ import (
 // keeps only the largest value seen per record.
 
 const (
-	terminalTrainerTypeCount = 16
-	terminalBirthMonthCount  = 12
-	terminalSpeciesTopCount  = 20
-	terminalRetainedWeeks    = 4
+	terminalSpeciesTopCount = 20
+	terminalRetainedWeeks   = 4
 )
+
+// Cached read-only universes shared by every rankings request;
+// callers must not mutate them.
+var terminalCachedSupportedRecordIDs = terminalComputeSupportedRecordIDs()
+
+var terminalTrainerTypeUniverse = []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}
+
+var terminalBirthMonthUniverse = []int{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}
 
 // terminalWeekFor returns the week index of t on the same
 // Monday-anchored weekly clock the gift rotation uses.
@@ -40,17 +46,22 @@ func terminalWeekBounds(week int64) (time.Time, time.Time) {
 	return start, start.Add(7 * 24 * time.Hour)
 }
 
-// terminalSupportedRecordIDs returns the supported record
+// terminalComputeSupportedRecordIDs returns the supported record
 // identifiers in ascending order.
-func terminalSupportedRecordIDs() []int {
-	ids := make([]int, 0, len(terminalRankedRecords))
-	for _, record := range terminalRankedRecords {
-		if record.supported {
-			ids = append(ids, record.recordID)
+func terminalComputeSupportedRecordIDs() []int {
+	ids := make([]int, 0, len(terminalRankedGameStats))
+	for index, gameStat := range terminalRankedGameStats {
+		if gameStat >= 0 {
+			ids = append(ids, index+1)
 		}
 	}
-	sort.Ints(ids)
 	return ids
+}
+
+// terminalSupportedRecordIDs returns the cached supported record
+// identifiers in ascending order.
+func terminalSupportedRecordIDs() []int {
+	return terminalCachedSupportedRecordIDs
 }
 
 // terminalSelectedRecordIDs picks three distinct supported
@@ -157,39 +168,63 @@ func rankingWeekChangedError() *apiError {
 	return conflictError("ranking_week_changed", "rankings week has changed")
 }
 
-// terminalGroupSums sums one record's values per group over the
-// accounts eligible to be displayed. Banned contributors are
-// excluded, so a ban changes visible totals retroactively.
-func terminalGroupSums(ctx context.Context, db interface {
+// terminalJointGroupSums sums one record's values per trainer
+// type, birth month, and favorite species over the accounts
+// eligible to be displayed, in a single joint GROUP BY query
+// whose rows are accumulated into the three marginal maps in
+// Go. Banned contributors are excluded, so a ban changes
+// visible totals retroactively. The trainer and month maps are
+// zero-filled from their universes; the species map holds only
+// species present in the data, excluding species zero (the
+// egg/no-species sentinel), which never stands in the species
+// groups. The CHECK constraints bound the joint groups to
+// 16*12*494 distinct rows, and streaming the rows keeps memory
+// at the marginal maps alone regardless of that count, so no
+// per-dimension fallback query is needed.
+func terminalJointGroupSums(ctx context.Context, db interface {
 	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
-}, week int64, recordID int, groupColumn string, universe []int,
-) (map[int]int64, error) {
-	sums := make(map[int]int64, len(universe))
-	for _, id := range universe {
-		sums[id] = 0
+}, week int64, recordID int, trainerUniverse, monthUniverse []int,
+) (trainerSums, monthSums, speciesSums map[int]int64, err error) {
+	trainerSums = make(map[int]int64, len(trainerUniverse))
+	for _, id := range trainerUniverse {
+		trainerSums[id] = 0
 	}
+	monthSums = make(map[int]int64, len(monthUniverse))
+	for _, id := range monthUniverse {
+		monthSums[id] = 0
+	}
+	speciesSums = make(map[int]int64)
 	rows, err := db.QueryContext(ctx,
-		`SELECT r.`+groupColumn+`, COALESCE(SUM(r.value), 0)
+		`SELECT r.trainer_type, r.birth_month, r.favorite_species, COALESCE(SUM(r.value), 0)
 		 FROM terminal_rankings r
 		 JOIN account_moderation m ON m.account_id = r.account_id AND m.banned_at IS NULL
 		 WHERE r.week = ? AND r.record_id = ?
-		 GROUP BY r.`+groupColumn, week, recordID)
+		 GROUP BY r.trainer_type, r.birth_month, r.favorite_species`, week, recordID)
 	if err != nil {
-		return nil, err
+		return nil, nil, nil, err
 	}
-	defer func() { _ = rows.Close() }()
+	var scanErr error
 	for rows.Next() {
-		var groupID int
+		var trainerID, monthID, speciesID int
 		var total int64
-		if scanErr := rows.Scan(&groupID, &total); scanErr != nil {
-			return nil, scanErr
+		if scanErr = rows.Scan(&trainerID, &monthID, &speciesID, &total); scanErr != nil {
+			break
 		}
-		sums[groupID] = total
+		trainerSums[trainerID] += total
+		monthSums[monthID] += total
+		if speciesID != 0 {
+			speciesSums[speciesID] += total
+		}
 	}
-	if err := rows.Err(); err != nil {
-		return nil, err
+	rowErr := rows.Err()
+	_ = rows.Close()
+	if scanErr != nil {
+		return nil, nil, nil, scanErr
 	}
-	return sums, nil
+	if rowErr != nil {
+		return nil, nil, nil, rowErr
+	}
+	return trainerSums, monthSums, speciesSums, nil
 }
 
 type terminalRankedGroup struct {
@@ -214,9 +249,9 @@ func terminalOrderGroups(sums map[int]int64, universe []int, top int) []terminal
 	return groups
 }
 
-func (s *Server) terminalWeekStandings(ctx context.Context, week int64) (terminalWeekStandings, error) {
+func (s *Server) terminalWeekStandings(ctx context.Context, week int64, selectedRecordIDs []int) (terminalWeekStandings, error) {
 	out := terminalWeekStandings{Week: strconv.FormatInt(week, 10), Records: []terminalRecordStandings{}}
-	for _, recordID := range terminalSelectedWeekRecordIDs(week) {
+	for _, recordID := range selectedRecordIDs {
 		record, err := s.terminalRecordStandings(ctx, week, recordID)
 		if err != nil {
 			return out, err
@@ -228,15 +263,11 @@ func (s *Server) terminalWeekStandings(ctx context.Context, week int64) (termina
 
 func (s *Server) terminalRecordStandings(ctx context.Context, week int64, recordID int) (terminalRecordStandings, error) {
 	out := terminalRecordStandings{RecordID: recordID}
-	trainerUniverse := make([]int, 0, terminalTrainerTypeCount)
-	for i := 0; i < terminalTrainerTypeCount; i++ {
-		trainerUniverse = append(trainerUniverse, i)
-	}
-	monthUniverse := make([]int, 0, terminalBirthMonthCount)
-	for month := 1; month <= terminalBirthMonthCount; month++ {
-		monthUniverse = append(monthUniverse, month)
-	}
-	trainerSums, err := terminalGroupSums(ctx, s.db, week, recordID, "trainer_type", trainerUniverse)
+	trainerUniverse := terminalTrainerTypeUniverse
+	monthUniverse := terminalBirthMonthUniverse
+	// One joint query accumulates all three marginals; species
+	// zero is already excluded from speciesSums.
+	trainerSums, monthSums, speciesSums, err := terminalJointGroupSums(ctx, s.db, week, recordID, trainerUniverse, monthUniverse)
 	if err != nil {
 		return out, err
 	}
@@ -245,22 +276,11 @@ func (s *Server) terminalRecordStandings(ctx context.Context, week int64, record
 			TrainerType: group.id, Rank: rank + 1, Score: strconv.FormatInt(group.score, 10),
 		})
 	}
-	monthSums, err := terminalGroupSums(ctx, s.db, week, recordID, "birth_month", monthUniverse)
-	if err != nil {
-		return out, err
-	}
 	for rank, group := range terminalOrderGroups(monthSums, monthUniverse, 0) {
 		out.BirthMonths = append(out.BirthMonths, terminalBirthMonthEntry{
 			BirthMonth: group.id, Rank: rank + 1, Score: strconv.FormatInt(group.score, 10),
 		})
 	}
-	speciesSums, err := terminalGroupSums(ctx, s.db, week, recordID, "favorite_species", nil)
-	if err != nil {
-		return out, err
-	}
-	// Species zero is the egg/no-species sentinel and never
-	// stands in the species groups.
-	delete(speciesSums, 0)
 	speciesUniverse := make([]int, 0, len(speciesSums))
 	for id := range speciesSums {
 		speciesUniverse = append(speciesUniverse, id)
@@ -288,14 +308,15 @@ func (s *Server) getTerminalRankings(w http.ResponseWriter, r *http.Request) {
 	if !hasWeek {
 		week = 0
 	}
-	current, err := s.terminalWeekStandings(r.Context(), week)
+	selectedRecordIDs := terminalSelectedWeekRecordIDs(week)
+	current, err := s.terminalWeekStandings(r.Context(), week, selectedRecordIDs)
 	if err != nil {
 		s.log.Error("read terminal rankings failed",
 			slog.String("request_id", requestIDFrom(r)), slog.String("error", err.Error()))
 		s.writeError(w, r, unavailableError())
 		return
 	}
-	previous, err := s.terminalWeekStandings(r.Context(), week-1)
+	previous, err := s.terminalWeekStandings(r.Context(), week-1, terminalSelectedWeekRecordIDs(week-1))
 	if err != nil {
 		s.log.Error("read terminal previous rankings failed",
 			slog.String("request_id", requestIDFrom(r)), slog.String("error", err.Error()))
@@ -307,7 +328,7 @@ func (s *Server) getTerminalRankings(w http.ResponseWriter, r *http.Request) {
 		Week:              strconv.FormatInt(week, 10),
 		WeekStart:         start.Format(time.RFC3339),
 		WeekEnd:           end.Format(time.RFC3339),
-		SelectedRecordIDs: terminalSelectedWeekRecordIDs(week),
+		SelectedRecordIDs: selectedRecordIDs,
 		Standings:         current,
 		PreviousWeek:      previous,
 	})
@@ -574,29 +595,32 @@ func (s *Server) getTerminalGeonet(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, unavailableError())
 		return
 	}
-	defer func() { _ = rows.Close() }()
+	entries, scanErr, rowErr := collectRows(rows, func(scanRows *sql.Rows) (terminalGeonetLocationCount, error) {
+		var entry terminalGeonetLocationCount
+		var count int64
+		if err := scanRows.Scan(&entry.Country, &entry.Region, &count); err != nil {
+			return terminalGeonetLocationCount{}, err
+		}
+		entry.Count = strconv.FormatInt(count, 10)
+		return entry, nil
+	})
+	if scanErr != nil {
+		s.log.Error("read terminal geonet counts scan failed",
+			slog.String("request_id", requestIDFrom(r)), slog.String("error", scanErr.Error()))
+		s.writeError(w, r, unavailableError())
+		return
+	}
+	if rowErr != nil {
+		s.log.Error("read terminal geonet counts failed",
+			slog.String("request_id", requestIDFrom(r)), slog.String("error", rowErr.Error()))
+		s.writeError(w, r, unavailableError())
+		return
+	}
 	out := terminalGeonetResponse{
 		Country:   ownCountry,
 		Region:    ownRegion,
 		Locations: []terminalGeonetLocationCount{},
 	}
-	for rows.Next() {
-		var entry terminalGeonetLocationCount
-		var count int64
-		if scanErr := rows.Scan(&entry.Country, &entry.Region, &count); scanErr != nil {
-			s.log.Error("read terminal geonet counts scan failed",
-				slog.String("request_id", requestIDFrom(r)), slog.String("error", scanErr.Error()))
-			s.writeError(w, r, unavailableError())
-			return
-		}
-		entry.Count = strconv.FormatInt(count, 10)
-		out.Locations = append(out.Locations, entry)
-	}
-	if err := rows.Err(); err != nil {
-		s.log.Error("read terminal geonet counts failed",
-			slog.String("request_id", requestIDFrom(r)), slog.String("error", err.Error()))
-		s.writeError(w, r, unavailableError())
-		return
-	}
+	out.Locations = append(out.Locations, entries...)
 	s.writeJSON(w, r, http.StatusOK, out)
 }

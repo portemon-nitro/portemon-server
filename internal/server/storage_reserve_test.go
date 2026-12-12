@@ -148,4 +148,31 @@ func TestLowSpaceRejectsGrowthPaths(t *testing.T) {
 	expectQuota("create account at emergency reserve", status, data)
 	status, _, data = h.do(t, http.MethodPost, "/v1/accounts/recover", recoverBody, nil)
 	expectStatus(t, "recover account at emergency reserve", status, http.StatusOK, data)
+	// The successful recovery rotated alice's credentials: the
+	// pre-recovery token is revoked from here on.
+	var recovered accountResponse
+	decodeInto(t, data, &recovered)
+
+	// Save deletion is storage-releasing, so it succeeds below
+	// the discretionary reserve (above the emergency floor)
+	// while new uploads remain refused there.
+	free.Store(8 << 20)
+	deleteKey := randomKey(t)
+	delBody := deleteBody(t, "1", "0")
+	status, data = deleteSaveDo(t, h, recovered.DeviceToken, existingSave, deleteKey, delBody)
+	expectStatus(t, "delete save below discretionary reserve", status, http.StatusOK, data)
+	var delResp savePutResponse
+	decodeInto(t, data, &delResp)
+	if !delResp.Deleted {
+		t.Fatalf("delete response = %+v, want deleted tombstone", delResp)
+	}
+	status, data = deleteSaveDo(t, h, recovered.DeviceToken, existingSave, deleteKey, delBody)
+	expectStatus(t, "exact delete retry", status, http.StatusOK, data)
+	decodeInto(t, data, &delResp)
+	if delResp.Revision != "2" || !delResp.Deleted {
+		t.Fatalf("delete retry revision = %q deleted=%v, want 2/true", delResp.Revision, delResp.Deleted)
+	}
+	status, _, data = putSaveDo(t, h, recovered.DeviceToken, uuidpkg.New().String(), randomKey(t),
+		saveBody(t, "0", "0", []byte("new-growth")), nil)
+	expectQuota("put below discretionary reserve", status, data)
 }

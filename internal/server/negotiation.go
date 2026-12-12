@@ -3,7 +3,6 @@ package server
 import (
 	"net/http"
 	"slices"
-	"sort"
 )
 
 // engineRef identifies one explicit battle engine implementation and
@@ -105,19 +104,24 @@ func validateAdvertisement(ad advertisement) error {
 	return nil
 }
 
-func cloneAdvertisement(ad advertisement) advertisement {
-	out := advertisement{AcceptedRulesets: slices.Clone(ad.AcceptedRulesets)}
-	if ad.Engine != nil {
-		engine := *ad.Engine
-		out.Engine = &engine
+// cloneStringMap copies m, preserving nil.
+func cloneStringMap(m map[string]string) map[string]string {
+	if m == nil {
+		return nil
 	}
-	if ad.Capabilities != nil {
-		out.Capabilities = make(map[string]string, len(ad.Capabilities))
-		for key, value := range ad.Capabilities {
-			out.Capabilities[key] = value
-		}
+	out := make(map[string]string, len(m))
+	for key, value := range m {
+		out[key] = value
 	}
 	return out
+}
+
+func cloneAdvertisement(ad advertisement) advertisement {
+	return advertisement{
+		Engine:           cloneEngineRef(ad.Engine),
+		Capabilities:     cloneStringMap(ad.Capabilities),
+		AcceptedRulesets: slices.Clone(ad.AcceptedRulesets),
+	}
 }
 
 func cloneEngineRef(engine *engineRef) *engineRef {
@@ -128,88 +132,209 @@ func cloneEngineRef(engine *engineRef) *engineRef {
 	return &copyEngine
 }
 
+// facilityKind identifies one facility/kind pair in the closed
+// format matrix.
+type facilityKind struct {
+	facility string
+	kind     string
+}
+
+// formatSpec is the single source for one format: whether it is a
+// cooperative frontier format, the controller count for each
+// supported facility/kind pair, and the fixed topology template.
+// A dynamic format (trade) instead generates one no-side
+// participant per requested seat.
+type formatSpec struct {
+	frontier   bool
+	capacities map[facilityKind]int
+	topology   []agreementParticipant
+	dynamic    bool
+}
+
+var formatSpecs = map[string]formatSpec{
+	"trade": {
+		capacities: map[facilityKind]int{
+			{facility: "union_room", kind: "trade"}: 2,
+			{facility: "wifi_club", kind: "trade"}:  2,
+		},
+		dynamic: true,
+	},
+	"single": {
+		capacities: map[facilityKind]int{
+			{facility: "union_room", kind: "battle"}: 2,
+			{facility: "wifi_club", kind: "battle"}:  2,
+			{facility: "colosseum", kind: "battle"}:  2,
+		},
+		topology: []agreementParticipant{
+			{Seat: 0, Side: intPtr(0), Battlers: []int{0}},
+			{Seat: 1, Side: intPtr(1), Battlers: []int{1}},
+		},
+	},
+	"double": {
+		capacities: map[facilityKind]int{
+			{facility: "wifi_club", kind: "battle"}: 2,
+			{facility: "colosseum", kind: "battle"}: 2,
+		},
+		topology: []agreementParticipant{
+			{Seat: 0, Side: intPtr(0), Battlers: []int{0, 2}},
+			{Seat: 1, Side: intPtr(1), Battlers: []int{1, 3}},
+		},
+	},
+	"mix": {
+		capacities: map[facilityKind]int{
+			{facility: "colosseum", kind: "battle"}: 2,
+		},
+		topology: []agreementParticipant{
+			{Seat: 0, Side: intPtr(0), Battlers: []int{0}},
+			{Seat: 1, Side: intPtr(1), Battlers: []int{1}},
+		},
+	},
+	"flat_single": {
+		capacities: map[facilityKind]int{
+			{facility: "colosseum", kind: "battle"}: 2,
+		},
+		topology: []agreementParticipant{
+			{Seat: 0, Side: intPtr(0), Battlers: []int{0}},
+			{Seat: 1, Side: intPtr(1), Battlers: []int{1}},
+		},
+	},
+	"flat_double": {
+		capacities: map[facilityKind]int{
+			{facility: "colosseum", kind: "battle"}: 2,
+		},
+		topology: []agreementParticipant{
+			{Seat: 0, Side: intPtr(0), Battlers: []int{0, 2}},
+			{Seat: 1, Side: intPtr(1), Battlers: []int{1, 3}},
+		},
+	},
+	"multi": {
+		capacities: map[facilityKind]int{
+			{facility: "colosseum", kind: "battle"}: 4,
+		},
+		topology: []agreementParticipant{
+			{Seat: 0, Side: intPtr(0), Battlers: []int{0}},
+			{Seat: 1, Side: intPtr(1), Battlers: []int{1}},
+			{Seat: 2, Side: intPtr(0), Battlers: []int{2}},
+			{Seat: 3, Side: intPtr(1), Battlers: []int{3}},
+		},
+	},
+	"tower": {
+		frontier: true,
+		capacities: map[facilityKind]int{
+			{facility: "wifi_club", kind: "frontier"}:       2,
+			{facility: "battle_frontier", kind: "frontier"}: 2,
+		},
+		topology: []agreementParticipant{
+			{Seat: 0, Side: intPtr(0), Battlers: []int{0}},
+			{Seat: 1, Side: intPtr(0), Battlers: []int{2}},
+		},
+	},
+	"factory_lv50": {
+		frontier: true,
+		capacities: map[facilityKind]int{
+			{facility: "wifi_club", kind: "frontier"}:       2,
+			{facility: "battle_frontier", kind: "frontier"}: 2,
+		},
+		topology: []agreementParticipant{
+			{Seat: 0, Side: intPtr(0), Battlers: []int{0}},
+			{Seat: 1, Side: intPtr(0), Battlers: []int{2}},
+		},
+	},
+	"factory_open": {
+		frontier: true,
+		capacities: map[facilityKind]int{
+			{facility: "wifi_club", kind: "frontier"}:       2,
+			{facility: "battle_frontier", kind: "frontier"}: 2,
+		},
+		topology: []agreementParticipant{
+			{Seat: 0, Side: intPtr(0), Battlers: []int{0}},
+			{Seat: 1, Side: intPtr(0), Battlers: []int{2}},
+		},
+	},
+	"hall": {
+		frontier: true,
+		capacities: map[facilityKind]int{
+			{facility: "wifi_club", kind: "frontier"}:       2,
+			{facility: "battle_frontier", kind: "frontier"}: 2,
+		},
+		topology: []agreementParticipant{
+			{Seat: 0, Side: intPtr(0), Battlers: []int{0}},
+			{Seat: 1, Side: intPtr(0), Battlers: []int{2}},
+		},
+	},
+	"castle": {
+		frontier: true,
+		capacities: map[facilityKind]int{
+			{facility: "wifi_club", kind: "frontier"}:       2,
+			{facility: "battle_frontier", kind: "frontier"}: 2,
+		},
+		topology: []agreementParticipant{
+			{Seat: 0, Side: intPtr(0), Battlers: []int{0}},
+			{Seat: 1, Side: intPtr(0), Battlers: []int{2}},
+		},
+	},
+	"arcade": {
+		frontier: true,
+		capacities: map[facilityKind]int{
+			{facility: "wifi_club", kind: "frontier"}:       2,
+			{facility: "battle_frontier", kind: "frontier"}: 2,
+		},
+		topology: []agreementParticipant{
+			{Seat: 0, Side: intPtr(0), Battlers: []int{0}},
+			{Seat: 1, Side: intPtr(0), Battlers: []int{2}},
+		},
+	},
+}
+
 // frontierFormats are the cooperative formats: every format has
-// exactly two human controllers on the same side.
-var frontierFormats = map[string]bool{
-	"tower": true, "factory_lv50": true, "factory_open": true,
-	"hall": true, "castle": true, "arcade": true,
+// exactly two human controllers on the same side. It is derived
+// from formatSpecs.
+var frontierFormats = frontierFormatSet()
+
+func frontierFormatSet() map[string]bool {
+	out := map[string]bool{}
+	for format, spec := range formatSpecs {
+		if spec.frontier {
+			out[format] = true
+		}
+	}
+	return out
 }
 
 // formatCapacity is the closed facility/kind/format matrix. It
 // returns the exact controller count or 0 for an unsupported
 // combination.
 func formatCapacity(facility, kind, format string) int {
-	switch facility {
-	case "union_room":
-		if kind == "trade" && format == "trade" {
-			return 2
-		}
-		if kind == "battle" && format == "single" {
-			return 2
-		}
-	case "wifi_club":
-		if kind == "trade" && format == "trade" {
-			return 2
-		}
-		if kind == "battle" && (format == "single" || format == "double") {
-			return 2
-		}
-		if kind == "frontier" && frontierFormats[format] {
-			return 2
-		}
-	case "battle_frontier":
-		if kind == "frontier" && frontierFormats[format] {
-			return 2
-		}
-	case "colosseum":
-		if kind != "battle" {
-			return 0
-		}
-		switch format {
-		case "single", "double", "mix", "flat_single", "flat_double":
-			return 2
-		case "multi":
-			return 4
-		}
+	spec, ok := formatSpecs[format]
+	if !ok {
+		return 0
 	}
-	return 0
+	return spec.capacities[facilityKind{facility: facility, kind: kind}]
 }
 
 // topologyFor assigns ordered seats to fixed sides and battler
 // lanes for one supported format.
 func topologyFor(format string, count int) []agreementParticipant {
-	side := func(value int) *int { return &value }
-	switch format {
-	case "trade":
+	spec, ok := formatSpecs[format]
+	if !ok {
+		return nil
+	}
+	if spec.dynamic {
 		out := make([]agreementParticipant, count)
 		for i := range out {
 			out[i] = agreementParticipant{Seat: i, Battlers: []int{}}
 		}
 		return out
-	case "single", "mix", "flat_single":
-		return []agreementParticipant{
-			{Seat: 0, Side: side(0), Battlers: []int{0}},
-			{Seat: 1, Side: side(1), Battlers: []int{1}},
-		}
-	case "double", "flat_double":
-		return []agreementParticipant{
-			{Seat: 0, Side: side(0), Battlers: []int{0, 2}},
-			{Seat: 1, Side: side(1), Battlers: []int{1, 3}},
-		}
-	case "tower", "factory_lv50", "factory_open", "hall", "castle", "arcade":
-		return []agreementParticipant{
-			{Seat: 0, Side: side(0), Battlers: []int{0}},
-			{Seat: 1, Side: side(0), Battlers: []int{2}},
-		}
-	case "multi":
-		return []agreementParticipant{
-			{Seat: 0, Side: side(0), Battlers: []int{0}},
-			{Seat: 1, Side: side(1), Battlers: []int{1}},
-			{Seat: 2, Side: side(0), Battlers: []int{2}},
-			{Seat: 3, Side: side(1), Battlers: []int{3}},
-		}
 	}
-	return nil
+	out := make([]agreementParticipant, len(spec.topology))
+	for i, participant := range spec.topology {
+		copied := agreementParticipant{Seat: participant.Seat, Battlers: slices.Clone(participant.Battlers)}
+		if participant.Side != nil {
+			copied.Side = intPtr(*participant.Side)
+		}
+		out[i] = copied
+	}
+	return out
 }
 
 func negotiationIncompatible(capability string) *apiError {
@@ -220,43 +345,31 @@ func negotiationIncompatible(capability string) *apiError {
 	return err
 }
 
-// negotiateSession is a pure function over detached advertisements.
-// Error priority is engine agreement, then capabilities, then
-// ruleset choice.
-func negotiateSession(facility, kind, format string, ads []advertisement) (agreement, error) {
-	capacity := formatCapacity(facility, kind, format)
-	if capacity == 0 {
-		return agreement{}, invalidRequest("unsupported facility, kind, and format combination")
+// agreeEngine returns the shared battle engine. Battle engines
+// must agree exactly; trade carries no engine.
+func agreeEngine(kind string, ads []advertisement) (*engineRef, error) {
+	if !kindIsBattleLike(kind) {
+		return nil, nil
 	}
-	if len(ads) != capacity {
-		return agreement{}, invalidRequest("advertisement count does not match the format")
+	leader := ads[0].Engine
+	if leader == nil {
+		return nil, negotiationIncompatible("")
 	}
-	for _, ad := range ads {
-		if err := validateAdvertisement(ad); err != nil {
-			return agreement{}, err
+	for _, ad := range ads[1:] {
+		if ad.Engine == nil || ad.Engine.ID != leader.ID || ad.Engine.Version != leader.Version {
+			return nil, negotiationIncompatible("")
 		}
 	}
+	return cloneEngineRef(leader), nil
+}
 
-	// Battle engines must agree exactly; trade carries no engine.
-	var engine *engineRef
-	if kind == "battle" || kind == "frontier" {
-		leader := ads[0].Engine
-		if leader == nil {
-			return agreement{}, negotiationIncompatible("")
-		}
-		for _, ad := range ads[1:] {
-			if ad.Engine == nil || ad.Engine.ID != leader.ID || ad.Engine.Version != leader.Version {
-				return agreement{}, negotiationIncompatible("")
-			}
-		}
-		engine = cloneEngineRef(leader)
-	}
-
-	// Capability truth table generalized to every member: a
-	// required capability must be present everywhere and is then
-	// selected as required; otherwise a capability present
-	// everywhere is selected only when some member marks it active
-	// or required.
+// negotiateCapabilities applies the capability truth table
+// generalized to every member: a required capability must be
+// present everywhere and is then selected as required; otherwise
+// a capability present everywhere is selected only when some
+// member marks it active or required. Keys are scanned in sorted
+// order, so the first failing key is reported.
+func negotiateCapabilities(ads []advertisement) (map[string]string, error) {
 	keySet := map[string]bool{}
 	for _, ad := range ads {
 		for key := range ad.Capabilities {
@@ -267,7 +380,7 @@ func negotiateSession(facility, kind, format string, ads []advertisement) (agree
 	for key := range keySet {
 		keys = append(keys, key)
 	}
-	sort.Strings(keys)
+	slices.Sort(keys)
 	selected := map[string]string{}
 	for _, key := range keys {
 		anyRequired := false
@@ -287,7 +400,7 @@ func negotiateSession(facility, kind, format string, ads []advertisement) (agree
 			}
 		}
 		if anyRequired && missing {
-			return agreement{}, negotiationIncompatible(key)
+			return nil, negotiationIncompatible(key)
 		}
 		if missing || !anyActiveOrRequired {
 			continue
@@ -298,9 +411,12 @@ func negotiateSession(facility, kind, format string, ads []advertisement) (agree
 			selected[key] = "active"
 		}
 	}
+	return selected, nil
+}
 
-	// The leader's ordering chooses among shared rulesets.
-	ruleset := ""
+// chooseRuleset returns the first ruleset in the leader's
+// ordering that every participant accepts.
+func chooseRuleset(ads []advertisement) (string, error) {
 	for _, candidate := range ads[0].AcceptedRulesets {
 		shared := true
 		for _, ad := range ads[1:] {
@@ -310,12 +426,42 @@ func negotiateSession(facility, kind, format string, ads []advertisement) (agree
 			}
 		}
 		if shared {
-			ruleset = candidate
-			break
+			return candidate, nil
 		}
 	}
-	if ruleset == "" {
-		return agreement{}, newAPIError(http.StatusConflict, "no_common_ruleset", "no accepted ruleset is common to every participant", false)
+	return "", newAPIError(http.StatusConflict, "no_common_ruleset", "no accepted ruleset is common to every participant", false)
+}
+
+// negotiateSession is a pure function over detached advertisements.
+// Error priority is engine agreement, then capabilities, then
+// ruleset choice.
+func negotiateSession(facility, kind, format string, ads []advertisement) (agreement, error) {
+	capacity := formatCapacity(facility, kind, format)
+	if capacity == 0 {
+		return agreement{}, invalidRequest("unsupported facility, kind, and format combination")
+	}
+	if len(ads) != capacity {
+		return agreement{}, invalidRequest("advertisement count does not match the format")
+	}
+	for _, ad := range ads {
+		if err := validateAdvertisement(ad); err != nil {
+			return agreement{}, err
+		}
+	}
+
+	engine, err := agreeEngine(kind, ads)
+	if err != nil {
+		return agreement{}, err
+	}
+
+	selected, err := negotiateCapabilities(ads)
+	if err != nil {
+		return agreement{}, err
+	}
+
+	ruleset, err := chooseRuleset(ads)
+	if err != nil {
+		return agreement{}, err
 	}
 
 	participants := topologyFor(format, capacity)

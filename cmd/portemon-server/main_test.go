@@ -130,59 +130,17 @@ func TestInitMigrateCheckSnapshotLifecycle(t *testing.T) {
 
 func TestServeStartsAndCompetingProcessRefused(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "data")
-	var listenConfig net.ListenConfig
-	listener, err := listenConfig.Listen(context.Background(), "tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := listener.Addr().String()
-	if closeErr := listener.Close(); closeErr != nil {
-		t.Fatal(closeErr)
-	}
+	addr := freeListenAddr(t)
 	setDataEnv(t, dir, addr)
 
 	if code, _, stderr := runCLI(t, "init"); code != 0 {
 		t.Fatalf("init = %d (%s)", code, stderr)
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan int, 1)
-	go func() {
-		var stdout, stderr bytes.Buffer
-		done <- run(ctx, []string{"serve"}, &stdout, &stderr)
-	}()
-
-	base := "http://" + addr
-	deadline := time.Now().Add(10 * time.Second)
-	up := false
-	for time.Now().Before(deadline) {
-		resp, getErr := tryGet(base + "/healthz")
-		if getErr == nil {
-			if closeErr := resp.Body.Close(); closeErr != nil {
-				t.Fatal(closeErr)
-			}
-			up = true
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if !up {
-		cancel()
-		t.Fatal("server never became ready")
-	}
-	resp, err := tryGet(base + "/v1/info")
-	if err != nil {
-		t.Fatal(err)
-	}
-	body, readErr := io.ReadAll(resp.Body)
-	if readErr != nil {
-		t.Fatal(readErr)
-	}
-	if closeErr := resp.Body.Close(); closeErr != nil {
-		t.Fatal(closeErr)
-	}
-	if resp.StatusCode != http.StatusOK || !bytes.Contains(body, []byte(`"protocol_version":1`)) {
-		t.Fatalf("info = %d %s", resp.StatusCode, body)
+	cancel, done := serveAsync(t, addr)
+	info, _ := getInfo(t, addr)
+	if info.ProtocolVersion != 1 {
+		t.Fatalf("protocol_version = %d, want 1", info.ProtocolVersion)
 	}
 
 	// A competing serve must fail on the service lock while the first
@@ -190,34 +148,11 @@ func TestServeStartsAndCompetingProcessRefused(t *testing.T) {
 	if code, _, _ := runCLI(t, "serve"); code == 0 {
 		t.Fatal("competing serve succeeded")
 	}
-
 	stopServe(t, cancel, done)
 
 	// Lock released: a fresh serve can start again.
-	ctx2, cancel2 := context.WithCancel(context.Background())
-	done2 := make(chan int, 1)
-	go func() {
-		var stdout, stderr bytes.Buffer
-		done2 <- run(ctx2, []string{"serve"}, &stdout, &stderr)
-	}()
-	deadline = time.Now().Add(10 * time.Second)
-	up = false
-	for time.Now().Before(deadline) {
-		resp, getErr := tryGet(base + "/healthz")
-		if getErr == nil {
-			if closeErr := resp.Body.Close(); closeErr != nil {
-				t.Fatal(closeErr)
-			}
-			up = true
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if !up {
-		cancel2()
-		t.Fatal("restarted server never became ready")
-	}
-	stopServe(t, cancel2, done2)
+	cancel, done = serveAsync(t, addr)
+	stopServe(t, cancel, done)
 }
 
 type infoBody struct {
@@ -387,20 +322,16 @@ func TestRestoreCommandRotatesEpochAndServeShowsIt(t *testing.T) {
 		t.Fatalf("snapshot = %d (%s)", code, stderr)
 	}
 
-	cancel, done := serveAsync(t, addr)
-	before := liveMeta(t, addr)
-	stopServe(t, cancel, done)
+	before := liveMetaFromDB(t, dir)
 
 	// Wrong confirmation fails and changes nothing.
 	other := "223e4567-e89b-12d3-a456-426614174001"
 	if code, _, _ := runCLI(t, "restore", "--snapshot", snap, "--confirm-service-id", other); code == 0 {
 		t.Fatal("restore with wrong confirmation succeeded")
 	}
-	cancel, done = serveAsync(t, addr)
-	if after := liveMeta(t, addr); after.RecoveryEpoch != before.RecoveryEpoch {
+	if after := liveMetaFromDB(t, dir); after.RecoveryEpoch != before.RecoveryEpoch {
 		t.Fatalf("epoch changed after refused restore: %q -> %q", before.RecoveryEpoch, after.RecoveryEpoch)
 	}
-	stopServe(t, cancel, done)
 
 	code, stdout, stderr := runCLI(t, "restore", "--snapshot", snap, "--confirm-service-id", before.ServiceID)
 	if code != 0 {
@@ -430,7 +361,7 @@ func TestRestoreCommandRotatesEpochAndServeShowsIt(t *testing.T) {
 		t.Fatal("resume with no recorded operation succeeded")
 	}
 
-	cancel, done = serveAsync(t, addr)
+	cancel, done := serveAsync(t, addr)
 	info, header := getInfo(t, addr)
 	if info.ServiceID != before.ServiceID {
 		t.Errorf("served service_id = %q, want preserved %q", info.ServiceID, before.ServiceID)
@@ -523,15 +454,16 @@ func TestRestoreAndSnapshotRespectMaintenanceLock(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	cancel, done := serveAsync(t, addr)
-	before := liveMeta(t, addr)
-	stopServe(t, cancel, done)
+	// The service identity is read from the database file
+	// directly; booting a server just to read it adds a serve
+	// lifecycle with no assertion value here.
+	serviceID := liveServiceID(t, dir)
 
 	laterSnap := filepath.Join(t.TempDir(), "later-snap")
 	if code, _, stderr := runCLI(t, "snapshot", "--output", laterSnap); code != 0 {
 		t.Fatalf("snapshot after maintenance release = %d (%s)", code, stderr)
 	}
-	if code, _, stderr := runCLI(t, "restore", "--snapshot", snap, "--confirm-service-id", before.ServiceID); code != 0 {
+	if code, _, stderr := runCLI(t, "restore", "--snapshot", snap, "--confirm-service-id", serviceID); code != 0 {
 		t.Fatalf("restore after maintenance release = %d (%s)", code, stderr)
 	}
 }
@@ -665,6 +597,31 @@ func postJSON(t *testing.T, url string, body []byte, headers map[string]string) 
 		t.Fatal(err)
 	}
 	return resp.StatusCode, data
+}
+
+// liveMetaFromDB reads the service meta from the live database
+// file without booting a server. Epoch identity is durable
+// state; only assertions about what a *served* response shows
+// need a boot.
+func liveMetaFromDB(t *testing.T, dir string) store.Meta {
+	t.Helper()
+	db, err := store.Open(context.Background(), filepath.Join(dir, "portemon.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	meta, err := store.ReadMeta(context.Background(), db, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return meta
+}
+
+// liveServiceID reads the service identity from the live
+// database file without booting a server.
+func liveServiceID(t *testing.T, dir string) string {
+	t.Helper()
+	return liveMetaFromDB(t, dir).ServiceID
 }
 
 func moderationPairingCount(t *testing.T, dir, pairingID string) int {
@@ -806,20 +763,16 @@ func TestModerationOperatorCommandsLockAndRestoreSafety(t *testing.T) {
 		t.Errorf("lookup before any ban carries a ban reason: %s", stdout)
 	}
 
-	// Malformed references and reasons are refused without
-	// mutating the stored state, as is a well-formed reference that
-	// resolves to no account.
+	// Representative malformed commands are refused without
+	// mutating stored state. The full malformed/unknown matrix is
+	// covered at the domain level by
+	// TestModerationOperatorValidationIdempotenceAndRevocation;
+	// here only the CLI exit-code surface is re-proven.
 	unknownRef := strings.Repeat("0", 32)
 	malformed := [][]string{
 		{"moderation", "lookup", "--report-ref", "not-a-reference"},
-		{"moderation", "lookup", "--report-ref", strings.Repeat("A", 32)},
-		{"moderation", "lookup", "--report-ref", strings.Repeat("a", 31)},
-		{"moderation", "lookup", "--report-ref", unknownRef},
 		{"moderation", "ban", "--report-ref", ref, "--reason", ""},
-		{"moderation", "ban", "--report-ref", ref, "--reason", strings.Repeat("é", 257)},
-		{"moderation", "ban", "--report-ref", ref, "--reason", "bad\nreason"},
 		{"moderation", "ban", "--report-ref", unknownRef, "--reason", "no such account"},
-		{"moderation", "unban", "--report-ref", "not-a-reference"},
 	}
 	for _, args := range malformed {
 		if code, _, _ := runCLI(t, args...); code == 0 {
@@ -830,7 +783,7 @@ func TestModerationOperatorCommandsLockAndRestoreSafety(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("lookup after malformed commands = %d", code)
 	}
-	if strings.Contains(stdout, "no such account") || strings.Contains(stdout, "bad") {
+	if strings.Contains(stdout, "no such account") {
 		t.Errorf("malformed commands mutated ban state: %s", stdout)
 	}
 

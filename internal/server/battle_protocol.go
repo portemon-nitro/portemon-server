@@ -247,15 +247,35 @@ func cloneBattleNext(in battleNext) battleNext {
 	return out
 }
 
+// nextFieldDiffs returns the closed-schema names of the battleNext
+// fields that differ between a and b, in differingBattleFields
+// order. choice_schema is deliberately not diffable: parseBattleNext
+// forces the constant for decision and empty for ended, and the
+// descriptor digest commits to the schema, so equality over this
+// diff set is equivalent under every parseable input.
+func nextFieldDiffs(a, b battleNext) []string {
+	fields := []struct {
+		name    string
+		differs bool
+	}{
+		{"next.kind", a.Kind != b.Kind},
+		{"next.batch_id", a.BatchID != b.BatchID},
+		{"next.required_slots", !slices.Equal(a.RequiredSlots, b.RequiredSlots)},
+		{"next.descriptor_sha256", a.DescriptorSHA256 != b.DescriptorSHA256},
+		{"next.winner_side", !sameSideValue(a.WinnerSide, b.WinnerSide)},
+		{"next.reason", a.Reason != b.Reason},
+	}
+	var diffs []string
+	for _, field := range fields {
+		if field.differs {
+			diffs = append(diffs, field.name)
+		}
+	}
+	return diffs
+}
+
 func battleNextEqual(a, b battleNext) bool {
-	if a.Kind != b.Kind || a.BatchID != b.BatchID || a.ChoiceSchema != b.ChoiceSchema ||
-		a.DescriptorSHA256 != b.DescriptorSHA256 || a.Reason != b.Reason {
-		return false
-	}
-	if !slices.Equal(a.RequiredSlots, b.RequiredSlots) {
-		return false
-	}
-	return sameSideValue(a.WinnerSide, b.WinnerSide)
+	return len(nextFieldDiffs(a, b)) == 0
 }
 
 // battleDescriptorDigest computes the commitment over a decision
@@ -436,12 +456,9 @@ func differingBattleFields(reports []battleBoundaryReport) []string {
 	for _, report := range reports[1:] {
 		add("state_sha256", report.StateSHA256 != canonical.StateSHA256)
 		add("rng_calls", report.RNGCalls != canonical.RNGCalls)
-		add("next.kind", report.Next.Kind != canonical.Next.Kind)
-		add("next.batch_id", report.Next.BatchID != canonical.Next.BatchID)
-		add("next.required_slots", !slices.Equal(report.Next.RequiredSlots, canonical.Next.RequiredSlots))
-		add("next.descriptor_sha256", report.Next.DescriptorSHA256 != canonical.Next.DescriptorSHA256)
-		add("next.winner_side", !sameSideValue(report.Next.WinnerSide, canonical.Next.WinnerSide))
-		add("next.reason", report.Next.Reason != canonical.Next.Reason)
+		for _, name := range nextFieldDiffs(canonical.Next, report.Next) {
+			add(name, true)
+		}
 	}
 	return fields
 }
@@ -515,7 +532,7 @@ func cloneBattleResult(in battleResult) battleResult {
 	return out
 }
 
-func sameBattleResult(a, b battleResult) bool {
-	return a.Status == b.Status && a.Reason == b.Reason &&
-		a.Boundary == b.Boundary && sameSideValue(a.WinnerSide, b.WinnerSide)
+func sameTerminalIntent(result battleResult, status, reason string, winnerSide *int) bool {
+	return result.Status == status && result.Reason == reason &&
+		sameSideValue(result.WinnerSide, winnerSide)
 }

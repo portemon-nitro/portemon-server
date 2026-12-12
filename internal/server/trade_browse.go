@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
@@ -556,6 +557,18 @@ type tradePartyAckWire struct {
 	Phase         string `json:"phase"`
 }
 
+// tradePartyPublishEvent marks the post-helper dispatch
+// putTradeParty performs after a party helper returns, so the
+// helpers never publish or settle while holding browse.mu:
+// partiesReady publishes trade_parties_ready for a fresh
+// submission that completed both parties, and settle runs
+// settleTradeBrowse for a staged refresh and stamps the
+// post-settle phase onto the ack before it is encoded.
+type tradePartyPublishEvent struct {
+	partiesReady bool
+	settle       bool
+}
+
 func (s *Server) putTradeParty(w http.ResponseWriter, r *http.Request, sessionID string) {
 	// Authenticate before acquiring a shared upload slot or
 	// reading the body: unauthenticated slow senders must not
@@ -622,153 +635,38 @@ func (s *Server) putTradeParty(w http.ResponseWriter, r *http.Request, sessionID
 			return onlineOutcome{err: unavailableError()}
 		}
 		reply, receiptErr := s.online.withReceipt(p, http.MethodPut, r.URL.Path, key, rawBody, func() (onlineReply, error) {
-			inner := func() onlineOutcome {
-				candidate := &partySnapshot{
-					schema:       parsed.schema,
-					records:      parsed.records,
-					tradeSeq:     parsed.tradeSeq,
-					localSaveSHA: parsed.localSaveSHA,
-				}
-				ctx := r.Context()
-				member := binding.Members[seat]
-
-				browse.mu.Lock()
-				activeID := browse.activeTradeID
-				roundTerminal := browse.roundTerminal
-				ownSubmitted := cloneSnapshot(browse.submitted[seat])
-				ownStaged := cloneSnapshot(browse.staged[seat])
-				phase := browse.phaseLocked()
-				browse.mu.Unlock()
-
-				if parsed.settledTradeID == nil {
-					if activeID != nil {
-						return onlineOutcome{err: conflictError("trade_conflict", "party is frozen during an active round")}
-					}
-					if ownSubmitted != nil {
-						if candidate.sameContent(ownSubmitted) &&
-							(parsed.expectedRevision == 0 || parsed.expectedRevision == ownSubmitted.revision) {
-							body, encErr := encodeOnline(tradePartyAckWire{
-								PartyRevision: strconv.FormatInt(ownSubmitted.revision, 10), Phase: phase,
-							})
-							if encErr != nil {
-								return onlineOutcome{err: encErr}
-							}
-							return onlineOutcome{status: http.StatusOK, body: body}
-						}
-						return onlineOutcome{err: conflictError("party_conflict", "party snapshot already submitted for this round")}
-					}
-					if parsed.expectedRevision != 0 {
-						return onlineOutcome{err: revisionConflictError()}
-					}
-					if ensureErr := s.ensureOnlinePlaythrough(ctx, p, member.PlaythroughID, parsed.tradeSeq); ensureErr != nil {
-						return onlineOutcome{err: ensureErr}
-					}
-					browse.mu.Lock()
-					if browse.submitted[seat] != nil || browse.activeTradeID != nil {
-						browse.mu.Unlock()
-						return onlineOutcome{err: conflictError("party_conflict", "party snapshot already submitted for this round")}
-					}
-					candidate.revision = browse.nextRevision[seat]
-					browse.nextRevision[seat]++
-					if candidate.revision == 0 || candidate.revision < 0 {
-						browse.mu.Unlock()
-						return onlineOutcome{err: revisionConflictError()}
-					}
-					browse.submitted[seat] = cloneSnapshot(candidate)
-					bothVisible := browse.submitted[0] != nil && browse.submitted[1] != nil
-					newPhase := browse.phaseLocked()
-					browse.mu.Unlock()
-					if bothVisible {
-						payload, _ := encodeOnline(struct {
-							SessionID string   `json:"session_id"`
-							Revisions []string `json:"revisions"`
-						}{SessionID: sessionID, Revisions: submittedRevisionStrings(browse)})
-						s.publishTradeEvent(browse, nil, "trade_parties_ready", payload)
-					}
-					body, encErr := encodeOnline(tradePartyAckWire{
-						PartyRevision: strconv.FormatInt(candidate.revision, 10), Phase: newPhase,
-					})
-					if encErr != nil {
-						return onlineOutcome{err: encErr}
-					}
-					return onlineOutcome{status: http.StatusOK, body: body}
-				}
-
-				// Settlement refresh for a terminal round.
-				if activeID == nil || *activeID != *parsed.settledTradeID || !roundTerminal {
-					return onlineOutcome{err: conflictError("trade_conflict", "settled_trade_id does not name the settling round")}
-				}
-				if ownSubmitted == nil || parsed.expectedRevision != ownSubmitted.revision {
-					return onlineOutcome{err: revisionConflictError()}
-				}
-				if ownStaged != nil {
-					if candidate.sameContent(ownStaged) {
-						if err := s.settleTradeBrowse(browse); err != nil {
-							return onlineOutcome{err: err}
-						}
-						browse.mu.Lock()
-						settledPhase := browse.phaseLocked()
-						rev := ownStaged.revision
-						browse.mu.Unlock()
-						body, encErr := encodeOnline(tradePartyAckWire{
-							PartyRevision: strconv.FormatInt(rev, 10), Phase: settledPhase,
-						})
-						if encErr != nil {
-							return onlineOutcome{err: encErr}
-						}
-						return onlineOutcome{status: http.StatusOK, body: body}
-					}
-					return onlineOutcome{err: conflictError("party_conflict", "a different refreshed party was already staged")}
-				}
-				if ensureErr := s.ensureOnlinePlaythrough(ctx, p, member.PlaythroughID, parsed.tradeSeq); ensureErr != nil {
-					return onlineOutcome{err: ensureErr}
-				}
-				trade, loadErr := s.loadTrade(ctx, *parsed.settledTradeID)
-				if loadErr != nil {
-					return onlineOutcome{err: tradeOutcomeUnknownError(*parsed.settledTradeID)}
-				}
-				own, _ := trade.participantByAccount(p.accountID)
-				if own == nil || !tradeIsTerminal(trade.state) {
-					return onlineOutcome{err: conflictError("trade_conflict", "round is not terminally settled")}
-				}
-				if trade.state == "committed" {
-					if own.appliedAt == nil || own.resultingTradeSeq == nil || *own.resultingTradeSeq != parsed.tradeSeq {
-						return onlineOutcome{err: conflictError("trade_pending", "committed round refresh requires the applied receipt at the resulting sequence")}
-					}
-				} else if parsed.tradeSeq != own.expectedTradeSeq {
-					return onlineOutcome{err: conflictError("trade_pending", "aborted round refresh requires the unchanged trade sequence")}
-				}
-				browse.mu.Lock()
-				if browse.staged[seat] != nil {
-					browse.mu.Unlock()
-					return onlineOutcome{err: conflictError("party_conflict", "refreshed party already staged")}
-				}
-				if browse.activeTradeID == nil || *browse.activeTradeID != *parsed.settledTradeID {
-					browse.mu.Unlock()
-					return onlineOutcome{err: conflictError("trade_conflict", "round changed during refresh")}
-				}
-				candidate.revision = browse.nextRevision[seat]
-				browse.nextRevision[seat]++
-				browse.staged[seat] = cloneSnapshot(candidate)
-				browse.mu.Unlock()
-				if err := s.settleTradeBrowse(browse); err != nil {
-					return onlineOutcome{err: err}
-				}
-				browse.mu.Lock()
-				finalPhase := browse.phaseLocked()
-				browse.mu.Unlock()
-				body, encErr := encodeOnline(tradePartyAckWire{
-					PartyRevision: strconv.FormatInt(candidate.revision, 10), Phase: finalPhase,
-				})
-				if encErr != nil {
-					return onlineOutcome{err: encErr}
-				}
-				return onlineOutcome{status: http.StatusOK, body: body}
-			}()
-			if inner.err != nil {
-				return onlineReply{}, inner.err
+			member := binding.Members[seat]
+			var ack tradePartyAckWire
+			var event tradePartyPublishEvent
+			var helperErr error
+			if parsed.settledTradeID == nil {
+				ack, event, helperErr = s.submitFreshParty(r.Context(), browse, seat, parsed, member, binding)
+			} else {
+				ack, event, helperErr = s.stageRefreshedParty(r.Context(), browse, seat, parsed, member, binding)
 			}
-			return onlineReply{status: inner.status, body: inner.body}, nil
+			if helperErr != nil {
+				return onlineReply{}, helperErr
+			}
+			if event.partiesReady {
+				payload, _ := encodeOnline(struct {
+					SessionID string   `json:"session_id"`
+					Revisions []string `json:"revisions"`
+				}{SessionID: sessionID, Revisions: submittedRevisionStrings(browse)})
+				s.publishTradeEvent(browse, nil, "trade_parties_ready", payload)
+			}
+			if event.settle {
+				if err := s.settleTradeBrowse(browse); err != nil {
+					return onlineReply{}, err
+				}
+				browse.mu.Lock()
+				ack.Phase = browse.phaseLocked()
+				browse.mu.Unlock()
+			}
+			body, encErr := encodeOnline(ack)
+			if encErr != nil {
+				return onlineReply{}, encErr
+			}
+			return onlineReply{status: http.StatusOK, body: body}, nil
 		})
 		if receiptErr != nil {
 			return onlineOutcome{err: receiptErr}
@@ -777,6 +675,139 @@ func (s *Server) putTradeParty(w http.ResponseWriter, r *http.Request, sessionID
 	}()
 	unlock()
 	s.finishOnline(w, r, out)
+}
+
+// submitFreshParty handles a first party submission (no
+// settled_trade_id): exact replay of the caller's own submitted
+// snapshot, or a new submission when none exists yet. It clones
+// only the submitted snapshot, inside its first lock section,
+// and reports partiesReady instead of publishing. The caller
+// holds identityMu and no browse lock.
+func (s *Server) submitFreshParty(ctx context.Context, browse *tradeBrowse, seat int, parsed parsedTradeParty, member seatBinding, binding sessionBinding) (tradePartyAckWire, tradePartyPublishEvent, error) {
+	candidate := &partySnapshot{
+		schema:       parsed.schema,
+		records:      parsed.records,
+		tradeSeq:     parsed.tradeSeq,
+		localSaveSHA: parsed.localSaveSHA,
+	}
+	caller := principal{accountID: binding.Members[seat].AccountID, deviceID: binding.Members[seat].DeviceID}
+
+	browse.mu.Lock()
+	activeID := browse.activeTradeID
+	ownSubmitted := cloneSnapshot(browse.submitted[seat])
+	phase := browse.phaseLocked()
+	browse.mu.Unlock()
+
+	if activeID != nil {
+		return tradePartyAckWire{}, tradePartyPublishEvent{}, conflictError("trade_conflict", "party is frozen during an active round")
+	}
+	if ownSubmitted != nil {
+		if candidate.sameContent(ownSubmitted) &&
+			(parsed.expectedRevision == 0 || parsed.expectedRevision == ownSubmitted.revision) {
+			return tradePartyAckWire{
+				PartyRevision: strconv.FormatInt(ownSubmitted.revision, 10), Phase: phase,
+			}, tradePartyPublishEvent{}, nil
+		}
+		return tradePartyAckWire{}, tradePartyPublishEvent{}, conflictError("party_conflict", "party snapshot already submitted for this round")
+	}
+	if parsed.expectedRevision != 0 {
+		return tradePartyAckWire{}, tradePartyPublishEvent{}, revisionConflictError()
+	}
+	if ensureErr := s.ensureOnlinePlaythrough(ctx, caller, member.PlaythroughID, parsed.tradeSeq); ensureErr != nil {
+		return tradePartyAckWire{}, tradePartyPublishEvent{}, ensureErr
+	}
+	browse.mu.Lock()
+	if browse.submitted[seat] != nil || browse.activeTradeID != nil {
+		browse.mu.Unlock()
+		return tradePartyAckWire{}, tradePartyPublishEvent{}, conflictError("party_conflict", "party snapshot already submitted for this round")
+	}
+	candidate.revision = browse.nextRevision[seat]
+	browse.nextRevision[seat]++
+	if candidate.revision == 0 || candidate.revision < 0 {
+		browse.mu.Unlock()
+		return tradePartyAckWire{}, tradePartyPublishEvent{}, revisionConflictError()
+	}
+	browse.submitted[seat] = cloneSnapshot(candidate)
+	bothVisible := browse.submitted[0] != nil && browse.submitted[1] != nil
+	newPhase := browse.phaseLocked()
+	browse.mu.Unlock()
+	return tradePartyAckWire{
+		PartyRevision: strconv.FormatInt(candidate.revision, 10), Phase: newPhase,
+	}, tradePartyPublishEvent{partiesReady: bothVisible}, nil
+}
+
+// stageRefreshedParty handles a settlement refresh
+// (settled_trade_id naming the terminal round): exact replay of
+// the caller's own staged snapshot, or staging a new refreshed
+// snapshot. It clones the submitted and staged snapshots its
+// entry checks need, inside its first lock section, and reports
+// settle instead of settling. The returned ack phase is left
+// empty for the caller to stamp after settling. The caller
+// holds identityMu and no browse lock.
+func (s *Server) stageRefreshedParty(ctx context.Context, browse *tradeBrowse, seat int, parsed parsedTradeParty, member seatBinding, binding sessionBinding) (tradePartyAckWire, tradePartyPublishEvent, error) {
+	candidate := &partySnapshot{
+		schema:       parsed.schema,
+		records:      parsed.records,
+		tradeSeq:     parsed.tradeSeq,
+		localSaveSHA: parsed.localSaveSHA,
+	}
+	caller := principal{accountID: binding.Members[seat].AccountID, deviceID: binding.Members[seat].DeviceID}
+
+	browse.mu.Lock()
+	activeID := browse.activeTradeID
+	roundTerminal := browse.roundTerminal
+	ownSubmitted := cloneSnapshot(browse.submitted[seat])
+	ownStaged := cloneSnapshot(browse.staged[seat])
+	browse.mu.Unlock()
+
+	if activeID == nil || *activeID != *parsed.settledTradeID || !roundTerminal {
+		return tradePartyAckWire{}, tradePartyPublishEvent{}, conflictError("trade_conflict", "settled_trade_id does not name the settling round")
+	}
+	if ownSubmitted == nil || parsed.expectedRevision != ownSubmitted.revision {
+		return tradePartyAckWire{}, tradePartyPublishEvent{}, revisionConflictError()
+	}
+	if ownStaged != nil {
+		if candidate.sameContent(ownStaged) {
+			return tradePartyAckWire{
+				PartyRevision: strconv.FormatInt(ownStaged.revision, 10),
+			}, tradePartyPublishEvent{settle: true}, nil
+		}
+		return tradePartyAckWire{}, tradePartyPublishEvent{}, conflictError("party_conflict", "a different refreshed party was already staged")
+	}
+	if ensureErr := s.ensureOnlinePlaythrough(ctx, caller, member.PlaythroughID, parsed.tradeSeq); ensureErr != nil {
+		return tradePartyAckWire{}, tradePartyPublishEvent{}, ensureErr
+	}
+	trade, loadErr := s.loadTrade(ctx, *parsed.settledTradeID)
+	if loadErr != nil {
+		return tradePartyAckWire{}, tradePartyPublishEvent{}, tradeOutcomeUnknownError(*parsed.settledTradeID)
+	}
+	own, _ := trade.participantByAccount(caller.accountID)
+	if own == nil || !tradeIsTerminal(trade.state) {
+		return tradePartyAckWire{}, tradePartyPublishEvent{}, conflictError("trade_conflict", "round is not terminally settled")
+	}
+	if trade.state == "committed" {
+		if own.appliedAt == nil || own.resultingTradeSeq == nil || *own.resultingTradeSeq != parsed.tradeSeq {
+			return tradePartyAckWire{}, tradePartyPublishEvent{}, conflictError("trade_pending", "committed round refresh requires the applied receipt at the resulting sequence")
+		}
+	} else if parsed.tradeSeq != own.expectedTradeSeq {
+		return tradePartyAckWire{}, tradePartyPublishEvent{}, conflictError("trade_pending", "aborted round refresh requires the unchanged trade sequence")
+	}
+	browse.mu.Lock()
+	if browse.staged[seat] != nil {
+		browse.mu.Unlock()
+		return tradePartyAckWire{}, tradePartyPublishEvent{}, conflictError("party_conflict", "refreshed party already staged")
+	}
+	if browse.activeTradeID == nil || *browse.activeTradeID != *parsed.settledTradeID {
+		browse.mu.Unlock()
+		return tradePartyAckWire{}, tradePartyPublishEvent{}, conflictError("trade_conflict", "round changed during refresh")
+	}
+	candidate.revision = browse.nextRevision[seat]
+	browse.nextRevision[seat]++
+	browse.staged[seat] = cloneSnapshot(candidate)
+	browse.mu.Unlock()
+	return tradePartyAckWire{
+		PartyRevision: strconv.FormatInt(candidate.revision, 10),
+	}, tradePartyPublishEvent{settle: true}, nil
 }
 
 // submittedRevisionStrings reads both visible revisions under one

@@ -63,6 +63,58 @@ type restoreMarker struct {
 	CreatedAt         string `json:"created_at"`
 }
 
+// restoreTarget is the recorded identity a restored database must
+// match exactly. knownHash, when non-empty, is the SHA-256 the caller
+// already computed over path with no intervening write to path, so
+// the file is not re-read; it is still compared against stagedSHA.
+// When empty, path is hashed during verification.
+type restoreTarget struct {
+	path              string
+	serviceID         string
+	targetEpoch       string
+	sourceEpoch       string
+	targetSchema      int
+	stagedSHA         string
+	snapshotSHA       string
+	snapshotCreatedAt string
+	restoredAt        string
+	knownHash         string
+}
+
+// targetFromMarker builds the recorded target from a restore marker
+// for the database at path (the live file or the retained staged file).
+func targetFromMarker(marker restoreMarker, path string) restoreTarget {
+	return restoreTarget{
+		path:              path,
+		serviceID:         marker.ServiceID,
+		targetEpoch:       marker.TargetEpoch,
+		sourceEpoch:       marker.SourceEpoch,
+		targetSchema:      marker.TargetSchema,
+		stagedSHA:         marker.StagedSHA256,
+		snapshotSHA:       marker.SnapshotSHA256,
+		snapshotCreatedAt: marker.SnapshotCreatedAt,
+		restoredAt:        marker.RestoredAt,
+	}
+}
+
+// targetFromManifest builds the restore target for a fresh restore
+// from its snapshot manifest and staged result, for the database at
+// path. The caller sets knownHash when it has already hashed path
+// with no intervening write.
+func targetFromManifest(manifest Manifest, path, targetEpoch string, targetSchema int, stagedSHA, restoredAt string) restoreTarget {
+	return restoreTarget{
+		path:              path,
+		serviceID:         manifest.ServiceID,
+		targetEpoch:       targetEpoch,
+		sourceEpoch:       manifest.RecoveryEpoch,
+		targetSchema:      targetSchema,
+		stagedSHA:         stagedSHA,
+		snapshotSHA:       manifest.DBSHA256,
+		snapshotCreatedAt: manifest.CreatedAt,
+		restoredAt:        restoredAt,
+	}
+}
+
 // RequireNoRestore refuses when a restore marker exists in dataDir, in
 // any form. Ordinary storage operations call it after acquiring their
 // locks and before opening the database, so an interrupted restore
@@ -87,7 +139,7 @@ func runRestoreHook(stage string) error {
 	return nil
 }
 
-func canonicalUUID(value string) bool {
+func isCanonicalUUID(value string) bool {
 	parsed, err := uuid.Parse(value)
 	return err == nil && parsed.String() == value && !parsed.IsZero()
 }
@@ -97,13 +149,9 @@ func compactUUID(value string) string {
 }
 
 func normalizeServiceID(value string) string {
-	if len(value) != 32 {
+	decoded, err := hex.DecodeString(value)
+	if err != nil || len(decoded) != 16 || hex.EncodeToString(decoded) != value {
 		return value
-	}
-	for _, c := range value {
-		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
-			return value
-		}
 	}
 	return value[0:8] + "-" + value[8:12] + "-" + value[12:16] + "-" + value[16:20] + "-" + value[20:32]
 }
@@ -121,7 +169,7 @@ func Restore(ctx context.Context, dataDir, snapshotDir, confirmServiceID string,
 	if !filepath.IsAbs(snapshotDir) {
 		return RestoreResult{}, errors.New("store: restore snapshot directory must be an absolute path")
 	}
-	if !canonicalUUID(confirmServiceID) {
+	if !isCanonicalUUID(confirmServiceID) {
 		return RestoreResult{}, errors.New("store: restore confirmation service ID is not a canonical UUID")
 	}
 	dataDir = filepath.Clean(dataDir)
@@ -161,6 +209,44 @@ func loadSnapshotSource(snapshotDir string, migrations []migration) (Manifest, i
 	return manifest, declared, nil
 }
 
+// stageSnapshotCopy removes staging left by a restore that stopped
+// before its marker, creates a fresh staging directory, copies the
+// snapshot database into it, and proves the copy matches the manifest
+// hash. On failure the new staging directory is removed before
+// returning, matching the cleanup a failed fresh restore performs.
+func stageSnapshotCopy(dataDir, snapshotDir string, manifest Manifest) (stagingDir, stagedPath string, err error) {
+	stale, globErr := filepath.Glob(filepath.Join(dataDir, stagingDirPrefix+"*"))
+	if globErr != nil {
+		return "", "", fmt.Errorf("store: list stale restore staging directories: %w", globErr)
+	}
+	for _, dir := range stale {
+		if removeErr := os.RemoveAll(dir); removeErr != nil {
+			return "", "", fmt.Errorf("store: remove stale restore staging: %w", removeErr)
+		}
+	}
+
+	stagingDir, err = os.MkdirTemp(dataDir, stagingDirPrefix+"*")
+	if err != nil {
+		return "", "", fmt.Errorf("store: create restore staging directory: %w", err)
+	}
+	stagedPath = filepath.Join(stagingDir, "portemon.db")
+	fail := func(primary error) (string, string, error) {
+		_ = os.RemoveAll(stagingDir)
+		return "", "", primary
+	}
+	if err := copyFileSync(filepath.Join(snapshotDir, "portemon.db"), stagedPath); err != nil {
+		return fail(err)
+	}
+	copiedHash, err := hashFile(stagedPath)
+	if err != nil {
+		return fail(err)
+	}
+	if copiedHash != manifest.DBSHA256 {
+		return fail(errors.New("store: staged snapshot copy does not match the manifest hash"))
+	}
+	return stagingDir, stagedPath, nil
+}
+
 func freshRestore(ctx context.Context, dataDir, snapshotDir, confirmServiceID string) (RestoreResult, error) {
 	if _, err := os.Lstat(filepath.Join(dataDir, restoreMarkerName)); err == nil {
 		return RestoreResult{}, errors.New("store: a restore operation is already recorded; resume it instead of starting a new one")
@@ -186,18 +272,9 @@ func freshRestore(ctx context.Context, dataDir, snapshotDir, confirmServiceID st
 	}
 	carriedHistory := readLiveRestoreHistory(ctx, livePath)
 
-	// Remove staging left by a restore that stopped before its marker.
-	if stale, globErr := filepath.Glob(filepath.Join(dataDir, stagingDirPrefix+"*")); globErr == nil {
-		for _, dir := range stale {
-			if removeErr := os.RemoveAll(dir); removeErr != nil {
-				return RestoreResult{}, fmt.Errorf("store: remove stale restore staging: %w", removeErr)
-			}
-		}
-	}
-
-	stagingDir, err := os.MkdirTemp(dataDir, stagingDirPrefix+"*")
+	stagingDir, stagedPath, err := stageSnapshotCopy(dataDir, snapshotDir, manifest)
 	if err != nil {
-		return RestoreResult{}, fmt.Errorf("store: create restore staging directory: %w", err)
+		return RestoreResult{}, err
 	}
 	markerPublished := false
 	defer func() {
@@ -205,17 +282,6 @@ func freshRestore(ctx context.Context, dataDir, snapshotDir, confirmServiceID st
 			_ = os.RemoveAll(stagingDir)
 		}
 	}()
-	stagedPath := filepath.Join(stagingDir, "portemon.db")
-	if err := copyFileSync(filepath.Join(snapshotDir, "portemon.db"), stagedPath); err != nil {
-		return RestoreResult{}, err
-	}
-	stagedHash, err := hashFile(stagedPath)
-	if err != nil {
-		return RestoreResult{}, err
-	}
-	if stagedHash != manifest.DBSHA256 {
-		return RestoreResult{}, errors.New("store: staged snapshot copy does not match the manifest hash")
-	}
 
 	targetEpoch, restoredAt, err := stageRestoredDatabase(ctx, stagedPath, manifest, declared, migrations, carriedHistory)
 	if err != nil {
@@ -228,11 +294,18 @@ func freshRestore(ctx context.Context, dataDir, snapshotDir, confirmServiceID st
 	if err := syncDir(stagingDir); err != nil {
 		return RestoreResult{}, err
 	}
-	stagedHash, err = hashFile(stagedPath)
+	// stagedHash is computed here, after staging is complete, and no
+	// write to stagedPath occurs between this hash and the staged
+	// verify below (the verify only opens the file read-only), so
+	// the verify reuses it as knownHash instead of re-hashing the
+	// staged file. The post-rename verify still hashes the live file.
+	stagedHash, err := hashFile(stagedPath)
 	if err != nil {
 		return RestoreResult{}, err
 	}
-	if err := verifyRestoredDatabase(ctx, stagedPath, manifest.ServiceID, targetEpoch, len(migrations), stagedHash, manifest.RecoveryEpoch, manifest.DBSHA256, manifest.CreatedAt, restoredAt); err != nil {
+	stagedTarget := targetFromManifest(manifest, stagedPath, targetEpoch, len(migrations), stagedHash, restoredAt)
+	stagedTarget.knownHash = stagedHash
+	if err := verifyRestoredDatabase(ctx, stagedTarget); err != nil {
 		return RestoreResult{}, err
 	}
 
@@ -272,25 +345,10 @@ func freshRestore(ctx context.Context, dataDir, snapshotDir, confirmServiceID st
 	if err := publishStagedDatabase(dataDir, stagedPath, livePath); err != nil {
 		return RestoreResult{}, err
 	}
-	if err := verifyRestoredDatabase(ctx, livePath, manifest.ServiceID, targetEpoch, len(migrations), stagedHash, manifest.RecoveryEpoch, manifest.DBSHA256, manifest.CreatedAt, restoredAt); err != nil {
-		return RestoreResult{}, err
-	}
-	if err := syncFile(livePath); err != nil {
-		return RestoreResult{}, err
-	}
-	if err := syncDir(dataDir); err != nil {
-		return RestoreResult{}, err
-	}
-	if err := os.Remove(filepath.Join(dataDir, restoreMarkerName)); err != nil {
-		return RestoreResult{}, fmt.Errorf("store: remove restore marker: %w", err)
-	}
-	if err := syncDir(dataDir); err != nil {
-		return RestoreResult{}, err
-	}
-	if err := os.RemoveAll(stagingDir); err != nil {
-		return RestoreResult{}, fmt.Errorf("store: remove restore staging: %w", err)
-	}
-	if err := syncDir(dataDir); err != nil {
+	// No knownHash: the renamed live file is hashed here and
+	// compared against the recorded stagedSHA.
+	liveTarget := targetFromManifest(manifest, livePath, targetEpoch, len(migrations), stagedHash, restoredAt)
+	if err := completeRestore(ctx, dataDir, liveTarget, stagingDir, restoreCleanupMarkerFirst, false); err != nil {
 		return RestoreResult{}, err
 	}
 	restoredTime, err := time.Parse(time.RFC3339, restoredAt)
@@ -383,39 +441,117 @@ func stageRestoredDatabase(ctx context.Context, stagedPath string, manifest Mani
 	return targetEpoch, restoredAt, nil
 }
 
+// restoreCleanupOrder selects the marker/staging removal order at
+// the tail of a completed restore. The orders are load-bearing and
+// differ per call site: a fresh restore removes the marker before
+// staging, a resumed restore removes staging before the marker.
+type restoreCleanupOrder int
+
+const (
+	restoreCleanupMarkerFirst restoreCleanupOrder = iota
+	restoreCleanupStagingFirst
+)
+
+// completeRestore finishes a restore whose database has been
+// published at target.path: it verifies the restored target (unless
+// alreadyVerified, for a caller that has just verified it as a gate
+// and must fall through on verification failure while still reporting
+// cleanup failures), syncs the file and data directory, then removes
+// the marker and staging directory in the caller's order, syncing
+// the data directory after each removal the fresh order performs and
+// once at the end for the staging-first order.
+func completeRestore(ctx context.Context, dataDir string, target restoreTarget, stagingDir string, order restoreCleanupOrder, alreadyVerified bool) error {
+	if !alreadyVerified {
+		if err := verifyRestoredDatabase(ctx, target); err != nil {
+			return err
+		}
+	}
+	if err := syncFile(target.path); err != nil {
+		return err
+	}
+	if err := syncDir(dataDir); err != nil {
+		return err
+	}
+	removeMarker := func() error {
+		if err := os.Remove(filepath.Join(dataDir, restoreMarkerName)); err != nil {
+			return fmt.Errorf("store: remove restore marker: %w", err)
+		}
+		return nil
+	}
+	removeStaging := func() error {
+		if err := os.RemoveAll(stagingDir); err != nil {
+			return fmt.Errorf("store: remove restore staging: %w", err)
+		}
+		return nil
+	}
+	if order == restoreCleanupMarkerFirst {
+		if err := removeMarker(); err != nil {
+			return err
+		}
+		if err := syncDir(dataDir); err != nil {
+			return err
+		}
+		if err := removeStaging(); err != nil {
+			return err
+		}
+		return syncDir(dataDir)
+	}
+	if err := removeStaging(); err != nil {
+		return err
+	}
+	if err := removeMarker(); err != nil {
+		return err
+	}
+	return syncDir(dataDir)
+}
+
 // verifyRestoredDatabase proves one database file is exactly the
 // recorded restore target: digest, integrity, current schema, durable
-// identity, and the single matching provenance row.
-func verifyRestoredDatabase(ctx context.Context, path, serviceID, targetEpoch string, targetSchema int, stagedSHA, sourceEpoch, snapshotSHA, snapshotCreatedAt, restoredAt string) error {
-	hash, err := hashFile(path)
-	if err != nil {
-		return err
+// identity, and the single matching provenance row. It opens the file
+// once and runs physicalCheck and readMeta on that handle.
+func verifyRestoredDatabase(ctx context.Context, target restoreTarget) (err error) {
+	hash := target.knownHash
+	if hash == "" {
+		hash, err = hashFile(target.path)
+		if err != nil {
+			return err
+		}
 	}
-	if hash != stagedSHA {
+	if hash != target.stagedSHA {
 		return errors.New("store: database digest does not match the recorded restore target")
 	}
-	if err := Check(ctx, path); err != nil {
-		return err
-	}
-	db, err := openReadOnly(ctx, path)
+	db, err := openReadOnly(ctx, target.path)
 	if err != nil {
 		return fmt.Errorf("store: open restored database: %w", err)
 	}
-	defer func() { _ = db.Close() }()
+	// Named-err deferred closes, as in integrityCheck: a close
+	// failure is reported only when the verification itself passed.
+	defer func() {
+		if closeErr := db.Close(); closeErr != nil && err == nil {
+			err = fmt.Errorf("store: close restored database: %w", closeErr)
+		}
+	}()
+	if err := physicalCheck(ctx, db); err != nil {
+		return err
+	}
 	meta, err := readMeta(ctx, db, true)
 	if err != nil {
 		return err
 	}
-	if meta.ServiceID != serviceID || meta.RecoveryEpoch != targetEpoch || meta.SchemaVersion != targetSchema {
+	if meta.ServiceID != target.serviceID || meta.RecoveryEpoch != target.targetEpoch || meta.SchemaVersion != target.targetSchema {
 		return fmt.Errorf("store: restored identity %+v does not match the recorded target", meta)
 	}
 	rows, err := db.QueryContext(ctx,
 		"SELECT source_epoch, snapshot_created_at, restored_at, snapshot_sha256 FROM restore_history WHERE target_epoch = ?",
-		targetEpoch)
+		target.targetEpoch)
 	if err != nil {
 		return fmt.Errorf("store: read restore history: %w", err)
 	}
-	defer func() { _ = rows.Close() }()
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = fmt.Errorf("store: read restore history close: %w", closeErr)
+		}
+	}()
 	count := 0
 	for rows.Next() {
 		count++
@@ -423,7 +559,7 @@ func verifyRestoredDatabase(ctx context.Context, path, serviceID, targetEpoch st
 		if scanErr := rows.Scan(&gotSource, &gotCreated, &gotRestored, &gotHash); scanErr != nil {
 			return fmt.Errorf("store: scan restore history: %w", scanErr)
 		}
-		if gotSource != sourceEpoch || gotCreated != snapshotCreatedAt || gotRestored != restoredAt || gotHash != snapshotSHA {
+		if gotSource != target.sourceEpoch || gotCreated != target.snapshotCreatedAt || gotRestored != target.restoredAt || gotHash != target.snapshotSHA {
 			return errors.New("store: restore history row does not match the recorded operation")
 		}
 	}
@@ -456,6 +592,10 @@ func readLiveRestoreHistory(ctx context.Context, livePath string) []restoreHisto
 	if err != nil {
 		return nil
 	}
+	// Best effort by contract (see doc comment): this helper has no
+	// error return, so rows/db close failures are discarded rather
+	// than reported, unlike the strict named-err close in
+	// verifyRestoredDatabase. An unreadable history yields no rows.
 	defer func() { _ = db.Close() }()
 	rows, err := db.QueryContext(ctx, "SELECT source_epoch, target_epoch, snapshot_created_at, restored_at, snapshot_sha256 FROM restore_history ORDER BY id")
 	if err != nil {
@@ -490,9 +630,20 @@ func existingLiveMeta(ctx context.Context, livePath string) (Meta, bool) {
 	return meta, true
 }
 
+// makeRecoveryDir creates dir under root and syncs both directories,
+// so the new recovery directory entry is durable before use.
+func makeRecoveryDir(dir, root string) error {
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		return fmt.Errorf("store: create recovery copy directory: %w", err)
+	}
+	return syncDirs(dir, root)
+}
+
 // preserveLiveDatabase retains the pre-restore database under
 // recovery/<operationID>, preferring a consistent snapshot and falling
-// back to exact copies of the database and sidecar files.
+// back to exact copies of the database and sidecar files. A snapshot
+// failure is reported (wrapped with the fallback error) if the
+// fallback also fails; a successful fallback still succeeds.
 func preserveLiveDatabase(ctx context.Context, dataDir, livePath, operationID string) (string, error) {
 	recoveryRoot := filepath.Join(dataDir, "recovery")
 	if err := os.MkdirAll(recoveryRoot, 0o700); err != nil {
@@ -500,51 +651,43 @@ func preserveLiveDatabase(ctx context.Context, dataDir, livePath, operationID st
 	}
 	recoveryDir := filepath.Join(recoveryRoot, operationID)
 	if _, err := os.Lstat(livePath); errors.Is(err, os.ErrNotExist) {
-		if err := os.Mkdir(recoveryDir, 0o700); err != nil {
-			return "", fmt.Errorf("store: create recovery copy directory: %w", err)
-		}
-		if err := syncDir(recoveryDir); err != nil {
-			return "", err
-		}
-		if err := syncDir(recoveryRoot); err != nil {
+		if err := makeRecoveryDir(recoveryDir, recoveryRoot); err != nil {
 			return "", err
 		}
 		return recoveryDir, nil
 	}
-	if err := Snapshot(ctx, livePath, recoveryDir, ""); err == nil {
+	snapshotErr := Snapshot(ctx, livePath, recoveryDir, "")
+	if snapshotErr == nil {
 		return recoveryDir, nil
 	}
-	if err := os.Mkdir(recoveryDir, 0o700); err != nil {
-		return "", fmt.Errorf("store: create recovery copy directory: %w", err)
-	}
-	for _, suffix := range []string{"", "-wal", "-shm"} {
-		src := livePath + suffix
-		info, statErr := os.Lstat(src)
-		if statErr != nil {
-			if errors.Is(statErr, os.ErrNotExist) {
+	fallbackErr := func() error {
+		if err := makeRecoveryDir(recoveryDir, recoveryRoot); err != nil {
+			return err
+		}
+		for _, suffix := range []string{"", "-wal", "-shm"} {
+			src := livePath + suffix
+			info, statErr := os.Lstat(src)
+			if statErr != nil {
+				if errors.Is(statErr, os.ErrNotExist) {
+					continue
+				}
+				return fmt.Errorf("store: inspect live %s for recovery copy: %w", filepath.Base(src), statErr)
+			}
+			if !info.Mode().IsRegular() {
 				continue
 			}
-			return "", fmt.Errorf("store: inspect live %s for recovery copy: %w", filepath.Base(src), statErr)
+			if err := copyFileSync(src, filepath.Join(recoveryDir, filepath.Base(src))); err != nil {
+				return err
+			}
 		}
-		if !info.Mode().IsRegular() {
-			continue
+		unverified := filepath.Join(recoveryDir, "UNVERIFIED")
+		if err := writeSyncFile(unverified, []byte("Unverified copy of the pre-restore database files.\n"), 0o600, "label unverified recovery copy", "label unverified recovery copy", filepath.Base(unverified)); err != nil {
+			return err
 		}
-		if err := copyFileSync(src, filepath.Join(recoveryDir, filepath.Base(src))); err != nil {
-			return "", err
-		}
-	}
-	unverified := filepath.Join(recoveryDir, "UNVERIFIED")
-	if err := os.WriteFile(unverified, []byte("Unverified copy of the pre-restore database files.\n"), 0o600); err != nil {
-		return "", fmt.Errorf("store: label unverified recovery copy: %w", err)
-	}
-	if err := syncFile(unverified); err != nil {
-		return "", err
-	}
-	if err := syncDir(recoveryDir); err != nil {
-		return "", err
-	}
-	if err := syncDir(recoveryRoot); err != nil {
-		return "", err
+		return syncDirs(recoveryDir, recoveryRoot)
+	}()
+	if fallbackErr != nil {
+		return "", fmt.Errorf("store: unverified recovery copy: %w (verified snapshot: %w)", fallbackErr, snapshotErr)
 	}
 	return recoveryDir, nil
 }
@@ -555,24 +698,8 @@ func publishMarker(dataDir string, marker restoreMarker) error {
 		return fmt.Errorf("store: marshal restore marker: %w", err)
 	}
 	tmpPath := filepath.Join(dataDir, restoreMarkerName+".tmp-"+marker.OperationID)
-	file, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600) // #nosec G304 -- path is constructed under the data directory
-	if err != nil {
-		return fmt.Errorf("store: create restore marker: %w", err)
-	}
-	if _, err := file.Write(append(data, '\n')); err != nil {
-		if closeErr := file.Close(); closeErr != nil {
-			return fmt.Errorf("store: write restore marker: %w (close: %w)", err, closeErr)
-		}
-		return fmt.Errorf("store: write restore marker: %w", err)
-	}
-	if err := file.Sync(); err != nil {
-		if closeErr := file.Close(); closeErr != nil {
-			return fmt.Errorf("store: sync restore marker: %w (close: %w)", err, closeErr)
-		}
-		return fmt.Errorf("store: sync restore marker: %w", err)
-	}
-	if err := file.Close(); err != nil {
-		return fmt.Errorf("store: close restore marker: %w", err)
+	if err := writeSyncFile(tmpPath, append(data, '\n'), 0o600, "create restore marker", "write restore marker", "restore marker"); err != nil {
+		return err
 	}
 	finalPath := filepath.Join(dataDir, restoreMarkerName)
 	if _, err := os.Lstat(finalPath); err == nil {
@@ -657,21 +784,10 @@ func resumeRestore(ctx context.Context, dataDir, snapshotDir, confirmServiceID s
 	// Publication may already have happened before the interruption:
 	// if the installed database is exactly the recorded target, only
 	// marker cleanup remains.
+	liveTarget := targetFromMarker(marker, livePath)
 	if _, statErr := os.Lstat(livePath); statErr == nil {
-		if verifyErr := verifyRestoredDatabase(ctx, livePath, marker.ServiceID, marker.TargetEpoch, marker.TargetSchema, marker.StagedSHA256, marker.SourceEpoch, marker.SnapshotSHA256, marker.SnapshotCreatedAt, marker.RestoredAt); verifyErr == nil {
-			if err := syncFile(livePath); err != nil {
-				return RestoreResult{}, err
-			}
-			if err := syncDir(dataDir); err != nil {
-				return RestoreResult{}, err
-			}
-			if err := os.RemoveAll(filepath.Dir(marker.StagedPath)); err != nil {
-				return RestoreResult{}, fmt.Errorf("store: remove restore staging: %w", err)
-			}
-			if err := os.Remove(filepath.Join(dataDir, restoreMarkerName)); err != nil {
-				return RestoreResult{}, fmt.Errorf("store: remove restore marker: %w", err)
-			}
-			if err := syncDir(dataDir); err != nil {
+		if verifyErr := verifyRestoredDatabase(ctx, liveTarget); verifyErr == nil {
+			if err := completeRestore(ctx, dataDir, liveTarget, filepath.Dir(marker.StagedPath), restoreCleanupStagingFirst, true); err != nil {
 				return RestoreResult{}, err
 			}
 			return result, nil
@@ -684,7 +800,7 @@ func resumeRestore(ctx context.Context, dataDir, snapshotDir, confirmServiceID s
 	if statErr != nil || !info.Mode().IsRegular() {
 		return RestoreResult{}, errors.New("store: recorded restore cannot resume: neither the installed database nor the staged database matches the marker; marker and recovery material retained")
 	}
-	if err := verifyRestoredDatabase(ctx, marker.StagedPath, marker.ServiceID, marker.TargetEpoch, marker.TargetSchema, marker.StagedSHA256, marker.SourceEpoch, marker.SnapshotSHA256, marker.SnapshotCreatedAt, marker.RestoredAt); err != nil {
+	if err := verifyRestoredDatabase(ctx, targetFromMarker(marker, marker.StagedPath)); err != nil {
 		return RestoreResult{}, fmt.Errorf("store: recorded restore cannot resume: %w; marker and recovery material retained", err)
 	}
 	if marker.RecoveryDirectory != "" {
@@ -695,22 +811,7 @@ func resumeRestore(ctx context.Context, dataDir, snapshotDir, confirmServiceID s
 	if err := publishStagedDatabase(dataDir, marker.StagedPath, livePath); err != nil {
 		return RestoreResult{}, err
 	}
-	if err := verifyRestoredDatabase(ctx, livePath, marker.ServiceID, marker.TargetEpoch, marker.TargetSchema, marker.StagedSHA256, marker.SourceEpoch, marker.SnapshotSHA256, marker.SnapshotCreatedAt, marker.RestoredAt); err != nil {
-		return RestoreResult{}, err
-	}
-	if err := syncFile(livePath); err != nil {
-		return RestoreResult{}, err
-	}
-	if err := syncDir(dataDir); err != nil {
-		return RestoreResult{}, err
-	}
-	if err := os.RemoveAll(filepath.Dir(marker.StagedPath)); err != nil {
-		return RestoreResult{}, fmt.Errorf("store: remove restore staging: %w", err)
-	}
-	if err := os.Remove(filepath.Join(dataDir, restoreMarkerName)); err != nil {
-		return RestoreResult{}, fmt.Errorf("store: remove restore marker: %w", err)
-	}
-	if err := syncDir(dataDir); err != nil {
+	if err := completeRestore(ctx, dataDir, liveTarget, filepath.Dir(marker.StagedPath), restoreCleanupStagingFirst, false); err != nil {
 		return RestoreResult{}, err
 	}
 	return result, nil
@@ -730,7 +831,7 @@ func readRestoreMarker(dataDir string) (restoreMarker, error) {
 	}
 	marker.ServiceID = normalizeServiceID(marker.ServiceID)
 	for _, value := range []string{marker.ServiceID, marker.SourceEpoch, marker.TargetEpoch} {
-		if !canonicalUUID(value) {
+		if !isCanonicalUUID(value) {
 			return restoreMarker{}, errors.New("store: restore marker contains a non-canonical UUID; marker retained")
 		}
 	}
@@ -783,14 +884,11 @@ func copyFileSync(src, dst string) error {
 	}
 	out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600) // #nosec G304 -- destination is constructed under the data directory
 	if err != nil {
-		if closeErr := in.Close(); closeErr != nil {
-			return fmt.Errorf("store: create restore copy: %w (close: %w)", err, closeErr)
-		}
-		return fmt.Errorf("store: create restore copy: %w", err)
+		return joinClose(err, in.Close(), "create restore copy")
 	}
 	if _, err := io.Copy(out, in); err != nil {
 		if closeErr := out.Close(); closeErr != nil {
-			return fmt.Errorf("store: copy restore file: %w (close: %w)", err, closeErr)
+			return joinClose(err, closeErr, "copy restore file")
 		}
 		_ = in.Close()
 		return fmt.Errorf("store: copy restore file: %w", err)
@@ -799,14 +897,5 @@ func copyFileSync(src, dst string) error {
 		_ = out.Close()
 		return fmt.Errorf("store: close restore source: %w", err)
 	}
-	if err := out.Sync(); err != nil {
-		if closeErr := out.Close(); closeErr != nil {
-			return fmt.Errorf("store: sync restore copy: %w (close: %w)", err, closeErr)
-		}
-		return fmt.Errorf("store: sync restore copy: %w", err)
-	}
-	if err := out.Close(); err != nil {
-		return fmt.Errorf("store: close restore copy: %w", err)
-	}
-	return nil
+	return syncOpened(out, "restore copy")
 }

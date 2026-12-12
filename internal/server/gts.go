@@ -160,48 +160,56 @@ func validateGTSPreviewName(value string) bool {
 }
 
 func validateGTSMon(req *gtsMonRequest) (gtsMonWire, []byte, error) {
+	wire, raw, _, _, err := validateGTSMonFull(req)
+	return wire, raw, err
+}
+
+// validateGTSMonFull is validateGTSMon plus the preview JSON and
+// blob digest the deposit/exchange handlers persist, so neither
+// handler re-marshals the preview or re-decodes the digest.
+func validateGTSMonFull(req *gtsMonRequest) (gtsMonWire, []byte, []byte, []byte, error) {
 	var wire gtsMonWire
 	if req == nil || req.MonSchema == nil || req.MonBase64 == nil || req.SHA256 == nil || req.Preview == nil {
-		return wire, nil, invalidRequest("mon_schema, mon_base64, sha256, and preview are required")
+		return wire, nil, nil, nil, invalidRequest("mon_schema, mon_base64, sha256, and preview are required")
 	}
 	if *req.MonSchema != tradeRecordSchema {
-		return wire, nil, invalidRequest("mon_schema is not supported")
+		return wire, nil, nil, nil, invalidRequest("mon_schema is not supported")
 	}
 	raw, apiErr := decodeCanonicalBase64(*req.MonBase64, maxTradeRecordBytes)
 	if apiErr != nil {
-		return wire, nil, apiErr
+		return wire, nil, nil, nil, apiErr
 	}
 	if len(raw) == 0 {
-		return wire, nil, invalidRequest("mon_base64 must not decode to empty bytes")
+		return wire, nil, nil, nil, invalidRequest("mon_base64 must not decode to empty bytes")
 	}
 	if err := checkBlobDigest(raw, *req.SHA256); err != nil {
-		return wire, nil, err
+		return wire, nil, nil, nil, err
 	}
 	p := req.Preview
 	if p.Species == nil || p.Form == nil || p.Level == nil || p.Gender == nil || p.Shiny == nil ||
 		p.IsEgg == nil || p.Nickname == nil || p.OTName == nil || p.HeldItem == nil {
-		return wire, nil, invalidRequest("all preview fields are required")
+		return wire, nil, nil, nil, invalidRequest("all preview fields are required")
 	}
 	if *p.Species < 1 || *p.Species > 493 {
-		return wire, nil, invalidRequest("preview species is out of range")
+		return wire, nil, nil, nil, invalidRequest("preview species is out of range")
 	}
 	if *p.Form < 0 || *p.Form > 9999 {
-		return wire, nil, invalidRequest("preview form is out of range")
+		return wire, nil, nil, nil, invalidRequest("preview form is out of range")
 	}
 	if *p.Level < 1 || *p.Level > 100 {
-		return wire, nil, invalidRequest("preview level is out of range")
+		return wire, nil, nil, nil, invalidRequest("preview level is out of range")
 	}
 	if !gtsPreviewGenders[*p.Gender] {
-		return wire, nil, invalidRequest("preview gender is not supported")
+		return wire, nil, nil, nil, invalidRequest("preview gender is not supported")
 	}
 	if *p.IsEgg {
-		return wire, nil, invalidRequest("an egg record cannot be exchanged")
+		return wire, nil, nil, nil, invalidRequest("an egg record cannot be exchanged")
 	}
 	if !validateGTSPreviewName(*p.Nickname) || !validateGTSPreviewName(*p.OTName) {
-		return wire, nil, invalidRequest("preview names are malformed")
+		return wire, nil, nil, nil, invalidRequest("preview names are malformed")
 	}
 	if *p.HeldItem < 0 || *p.HeldItem > 65535 {
-		return wire, nil, invalidRequest("preview held_item is out of range")
+		return wire, nil, nil, nil, invalidRequest("preview held_item is out of range")
 	}
 	wire = gtsMonWire{
 		MonSchema: *req.MonSchema,
@@ -219,7 +227,12 @@ func validateGTSMon(req *gtsMonRequest) (gtsMonWire, []byte, error) {
 			HeldItem: *p.HeldItem,
 		},
 	}
-	return wire, raw, nil
+	previewJSON, err := json.Marshal(wire.Preview)
+	if err != nil {
+		return wire, nil, nil, nil, err
+	}
+	digestSum := sha256.Sum256(raw)
+	return wire, raw, previewJSON, digestSum[:], nil
 }
 
 func validateGTSWanted(req *gtsWantedRequest) (gtsWantedWire, error) {
@@ -477,7 +490,7 @@ func (s *Server) createGTSListing(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, invalidRequest("profile game_id must match game_id"))
 		return
 	}
-	mon, rawMon, err := validateGTSMon(req.Mon)
+	mon, rawMon, previewJSON, monDigest, err := validateGTSMonFull(req.Mon)
 	if err != nil {
 		s.writeError(w, r, err)
 		return
@@ -553,11 +566,6 @@ func (s *Server) createGTSListing(w http.ResponseWriter, r *http.Request) {
 		if err := s.checkPhysicalReserveFor(metadataGrowthHeadroom + gtsDepositProjectionReserveBytes); err != nil {
 			return 0, nil, err
 		}
-		previewJSON, err := json.Marshal(mon.Preview)
-		if err != nil {
-			return 0, nil, err
-		}
-		monDigest, _ := hex.DecodeString(mon.SHA256)
 		now := s.now().Unix()
 		if _, err := tx.ExecContext(ctx,
 			`INSERT INTO gts_listings (id, owner_account_id, owner_playthrough_id, creation_epoch, game_id, state,
@@ -580,21 +588,8 @@ func (s *Server) createGTSListing(w http.ResponseWriter, r *http.Request) {
 		if err := advanceGTSHeadTx(ctx, tx, p.accountID, common.playthroughID, common.expectedSeq); err != nil {
 			return 0, nil, err
 		}
-		decision, digestHex, err := s.gtsNewOutcome(common.operationID, gtsKindDeposit, common.playthroughID, &listingID,
-			common.expectedSeq, common.attemptGeneration, common.localSaveSHA256, requestHash, &mon, nil)
+		decision, err := s.commitGTSOperationTx(ctx, tx, p.accountID, common, requestHash, gtsKindDeposit, listingID, &mon, nil, now)
 		if err != nil {
-			return 0, nil, err
-		}
-		digestBytes, _ := hex.DecodeString(digestHex)
-		listingRef := sql.NullString{String: listingID, Valid: true}
-		resulting := sql.NullInt64{Int64: common.expectedSeq + 1, Valid: true}
-		expected := sql.NullInt64{Int64: common.expectedSeq, Valid: true}
-		if err := insertGTSOperationTx(ctx, tx, gtsOperationRow{
-			id: common.operationID, accountID: p.accountID, playthroughID: common.playthroughID,
-			creationEpoch: s.meta.RecoveryEpoch, kind: gtsKindDeposit, listingID: listingRef,
-			requestSHA: requestHash, state: gtsStateCommitted, expectedSeq: expected,
-			resultingSeq: resulting, decision: decision, decisionSHA: digestBytes, createdAt: now,
-		}); err != nil {
 			return 0, nil, err
 		}
 		if err := s.checkQuotasTx(ctx, tx, p.accountID, budget); err != nil {
@@ -642,7 +637,7 @@ func (s *Server) exchangeGTSListing(w http.ResponseWriter, r *http.Request, list
 		s.writeError(w, r, invalidRequest("Idempotency-Key must equal operation_id"))
 		return
 	}
-	mon, rawMon, err := validateGTSMon(req.Mon)
+	mon, rawMon, previewJSON, monDigest, err := validateGTSMonFull(req.Mon)
 	if err != nil {
 		s.writeError(w, r, err)
 		return
@@ -715,11 +710,6 @@ func (s *Server) exchangeGTSListing(w http.ResponseWriter, r *http.Request, list
 		if err != nil {
 			return 0, nil, err
 		}
-		previewJSON, err := json.Marshal(mon.Preview)
-		if err != nil {
-			return 0, nil, err
-		}
-		monDigest, _ := hex.DecodeString(mon.SHA256)
 		now := s.now().Unix()
 		if err := s.checkPhysicalReserveFor(metadataGrowthHeadroom + gtsDepositProjectionReserveBytes); err != nil {
 			return 0, nil, err
@@ -727,21 +717,8 @@ func (s *Server) exchangeGTSListing(w http.ResponseWriter, r *http.Request, list
 		// The operation and listing transition are one atomic
 		// conditional step: exactly one racer moves the listing
 		// out of open, and the loser's transaction rolls back.
-		decision, digestHex, err := s.gtsNewOutcome(common.operationID, gtsKindExchange, common.playthroughID, &listingID,
-			common.expectedSeq, common.attemptGeneration, common.localSaveSHA256, requestHash, &mon, &offeredMon)
+		decision, err := s.commitGTSOperationTx(ctx, tx, p.accountID, common, requestHash, gtsKindExchange, listingID, &mon, &offeredMon, now)
 		if err != nil {
-			return 0, nil, err
-		}
-		digestBytes, _ := hex.DecodeString(digestHex)
-		listingRef := sql.NullString{String: listingID, Valid: true}
-		resulting := sql.NullInt64{Int64: common.expectedSeq + 1, Valid: true}
-		expected := sql.NullInt64{Int64: common.expectedSeq, Valid: true}
-		if err := insertGTSOperationTx(ctx, tx, gtsOperationRow{
-			id: common.operationID, accountID: p.accountID, playthroughID: common.playthroughID,
-			creationEpoch: s.meta.RecoveryEpoch, kind: gtsKindExchange, listingID: listingRef,
-			requestSHA: requestHash, state: gtsStateCommitted, expectedSeq: expected,
-			resultingSeq: resulting, decision: decision, decisionSHA: digestBytes, createdAt: now,
-		}); err != nil {
 			return 0, nil, err
 		}
 		res, err := tx.ExecContext(ctx,
@@ -854,22 +831,9 @@ func (s *Server) gtsTerminalOperation(w http.ResponseWriter, r *http.Request, li
 			}
 			incoming = mon
 		}
-		decision, digestHex, err := s.gtsNewOutcome(common.operationID, kind, common.playthroughID, &listingID,
-			common.expectedSeq, common.attemptGeneration, common.localSaveSHA256, requestHash, outgoing, incoming)
-		if err != nil {
-			return 0, nil, err
-		}
-		digestBytes, _ := hex.DecodeString(digestHex)
 		now := s.now().Unix()
-		listingRef := sql.NullString{String: listingID, Valid: true}
-		resulting := sql.NullInt64{Int64: common.expectedSeq + 1, Valid: true}
-		expected := sql.NullInt64{Int64: common.expectedSeq, Valid: true}
-		if err := insertGTSOperationTx(ctx, tx, gtsOperationRow{
-			id: common.operationID, accountID: p.accountID, playthroughID: common.playthroughID,
-			creationEpoch: s.meta.RecoveryEpoch, kind: kind, listingID: listingRef,
-			requestSHA: requestHash, state: gtsStateCommitted, expectedSeq: expected,
-			resultingSeq: resulting, decision: decision, decisionSHA: digestBytes, createdAt: now,
-		}); err != nil {
+		decision, err := s.commitGTSOperationTx(ctx, tx, p.accountID, common, requestHash, kind, listingID, outgoing, incoming, now)
+		if err != nil {
 			return 0, nil, err
 		}
 		var res sql.Result
@@ -1262,14 +1226,22 @@ func (s *Server) searchGTSListings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	speciesText, hasSpecies := values["species"]
-	if !hasSpecies {
-		s.writeError(w, r, invalidRequest("species is required"))
-		return
+	intParam := func(name string, min, max int64, required bool) (int64, bool, *apiError) {
+		if _, present := values[name]; !present {
+			if required {
+				return 0, false, invalidRequest(name + " is required")
+			}
+			return 0, false, nil
+		}
+		parsed, valid := parseDecimalString(values.Get(name))
+		if !valid || parsed < min || parsed > max {
+			return 0, true, invalidRequest(name + " is out of range")
+		}
+		return parsed, true, nil
 	}
-	species, speciesOK := parseDecimalString(speciesText[0])
-	if !speciesOK || species < 1 || species > 493 {
-		s.writeError(w, r, invalidRequest("species is out of range"))
+	species, _, speciesErr := intParam("species", 1, 493, true)
+	if speciesErr != nil {
+		s.writeError(w, r, speciesErr)
 		return
 	}
 	gender := "any"
@@ -1281,56 +1253,36 @@ func (s *Server) searchGTSListings(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	var minLevel, maxLevel int64 = 1, 100
-	if _, present := values["min_level"]; present {
-		parsed, valid := parseDecimalString(values.Get("min_level"))
-		if !valid || parsed < 1 || parsed > 100 {
-			s.writeError(w, r, invalidRequest("min_level is out of range"))
-			return
-		}
+	if parsed, present, paramErr := intParam("min_level", 1, 100, false); paramErr != nil {
+		s.writeError(w, r, paramErr)
+		return
+	} else if present {
 		minLevel = parsed
 	}
-	if _, present := values["max_level"]; present {
-		parsed, valid := parseDecimalString(values.Get("max_level"))
-		if !valid || parsed < 1 || parsed > 100 {
-			s.writeError(w, r, invalidRequest("max_level is out of range"))
-			return
-		}
+	if parsed, present, paramErr := intParam("max_level", 1, 100, false); paramErr != nil {
+		s.writeError(w, r, paramErr)
+		return
+	} else if present {
 		maxLevel = parsed
 	}
 	if minLevel > maxLevel {
 		s.writeError(w, r, invalidRequest("level range is impossible"))
 		return
 	}
-	parseRegionParam := func(name string) (int64, bool, bool) {
-		raw, present := values[name]
-		if !present {
-			return 0, false, true
-		}
-		parsed, valid := parseDecimalString(raw[0])
-		if !valid || parsed < 0 || parsed > 255 {
-			return 0, true, false
-		}
-		return parsed, true, true
-	}
-	country, hasCountry, valid := parseRegionParam("country")
-	if !valid {
-		s.writeError(w, r, invalidRequest("country is out of range"))
+	country, hasCountry, paramErr := intParam("country", 0, 255, false)
+	if paramErr != nil {
+		s.writeError(w, r, paramErr)
 		return
 	}
-	region, hasRegion, valid := parseRegionParam("region")
-	if !valid {
-		s.writeError(w, r, invalidRequest("region is out of range"))
+	region, hasRegion, paramErr := intParam("region", 0, 255, false)
+	if paramErr != nil {
+		s.writeError(w, r, paramErr)
 		return
 	}
-	var wantedSpecies int64
-	hasWanted := false
-	if _, present := values["wanted_species"]; present {
-		parsed, parsedOK := parseDecimalString(values.Get("wanted_species"))
-		if !parsedOK || parsed < 1 || parsed > 493 {
-			s.writeError(w, r, invalidRequest("wanted_species is out of range"))
-			return
-		}
-		wantedSpecies, hasWanted = parsed, true
+	wantedSpecies, hasWanted, paramErr := intParam("wanted_species", 1, 493, false)
+	if paramErr != nil {
+		s.writeError(w, r, paramErr)
+		return
 	}
 	limit := int64(10)
 	if _, present := values["limit"]; present {
@@ -1484,24 +1436,14 @@ func (s *Server) readOwnGTSListing(w http.ResponseWriter, r *http.Request, playt
 		s.writeError(w, r, invalidRequest("playthrough_id must be a canonical UUID"))
 		return
 	}
-	var ownCount, otherCount int
-	if err := s.db.QueryRowContext(r.Context(),
-		"SELECT COUNT(*) FROM playthroughs WHERE playthrough_id = ? AND account_id = ?",
-		playthroughID, p.accountID).Scan(&ownCount); err != nil {
+	owned, foreign, visibilityErr := playthroughVisibility(r.Context(), s.db, p.accountID, playthroughID)
+	if visibilityErr != nil {
 		s.log.Error("read own exchange status failed",
-			slog.String("request_id", requestIDFrom(r)), slog.String("error", err.Error()))
+			slog.String("request_id", requestIDFrom(r)), slog.String("error", visibilityErr.Error()))
 		s.writeError(w, r, unavailableError())
 		return
 	}
-	if err := s.db.QueryRowContext(r.Context(),
-		"SELECT COUNT(*) FROM playthroughs WHERE playthrough_id = ? AND account_id <> ?",
-		playthroughID, p.accountID).Scan(&otherCount); err != nil {
-		s.log.Error("read own exchange status failed",
-			slog.String("request_id", requestIDFrom(r)), slog.String("error", err.Error()))
-		s.writeError(w, r, unavailableError())
-		return
-	}
-	if ownCount == 0 && otherCount > 0 {
+	if !owned && foreign {
 		s.writeError(w, r, notFoundError())
 		return
 	}
@@ -1733,19 +1675,15 @@ func (s *Server) listGTSTransfers(w http.ResponseWriter, r *http.Request, playth
 		if stateFound {
 			out.GTSState = &gtsStateWire{ListingID: stateInfo.ListingID, State: stateInfo.State, CreationEpoch: stateInfo.CreationEpoch}
 		}
-		measure := func(entries []gtsTransferEntryWire, includeCursor bool) int {
-			page := out
-			page.Entries = entries
-			page.NextAfter = nil
-			if includeCursor {
-				page.NextAfter = decimalStringPtr(9223372036854775807)
-			}
-			body, encErr := encodeReply(page)
-			if encErr != nil {
-				return int(maxOutcomeBodyLimit) + 1
-			}
-			return len(body)
-		}
+		// Empty-page envelopes are measured once, with and without
+		// a reserved cursor (the largest decimal next_after). Each
+		// entry is encoded once for its size below -- the GTS
+		// stored-decision decode, canonical re-encode, and digest
+		// check stay per entry -- and the page itself is encoded
+		// only by the final writeJSON below.
+		withCursor := out
+		withCursor.NextAfter = decimalStringPtr(9223372036854775807)
+		accumulator := pageEntryAccumulator{envelopes: measurePageEnvelopes(out, withCursor)}
 		var lastIncluded *int64
 		hasMore := false
 		// The aggregate proof above establishes contiguity; the
@@ -1763,7 +1701,7 @@ func (s *Server) listGTSTransfers(w http.ResponseWriter, r *http.Request, playth
 			expectedSeq++
 			var decisionValue jsontext.Value
 			if ref.kind == "direct_trade" {
-				trade, loadErr := loadTradeWith(ctx, tx, ref.refID)
+				trade, loadErr := loadTradeWithCols(ctx, tx, ref.refID, false)
 				if loadErr != nil {
 					s.log.Error("list transfer history failed",
 						slog.String("request_id", requestIDFrom(r)), slog.String("error", loadErr.Error()))
@@ -1815,16 +1753,18 @@ func (s *Server) listGTSTransfers(w http.ResponseWriter, r *http.Request, playth
 				}
 				decisionValue = jsontext.Value(bytes.TrimSpace(decision))
 			}
-			candidate := append(append([]gtsTransferEntryWire{}, out.Entries...), gtsTransferEntryWire{
+			entry := gtsTransferEntryWire{
 				Kind:              ref.kind,
 				ResultingTradeSeq: strconv.FormatInt(ref.seq, 10),
 				Decision:          decisionValue,
-			})
-			if len(out.Entries) > 0 && measure(candidate, ref.seq < currentSeq) > int(maxOutcomeBodyLimit) {
+			}
+			entrySize := encodedEntrySize(entry)
+			if !accumulator.accepts(entrySize, ref.seq < currentSeq) {
 				hasMore = true
 				break
 			}
-			out.Entries = candidate
+			out.Entries = append(out.Entries, entry)
+			accumulator.add(entrySize)
 			seqCopy := ref.seq
 			lastIncluded = &seqCopy
 		}

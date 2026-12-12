@@ -26,16 +26,12 @@ const (
 // receipts: a fixed per-receipt charge plus the exact stored
 // template bytes, for both the account and the aggregate budget.
 func giftChargesTx(ctx context.Context, tx *sql.Tx, accountID string) (int64, int64, error) {
-	var accountCount, accountBytes int64
-	if err := tx.QueryRowContext(ctx,
-		"SELECT COUNT(*), COALESCE(SUM(? + length(template)), 0) FROM gift_receipts WHERE account_id = ?",
-		int64(giftReceiptChargeBase), accountID).Scan(&accountCount, &accountBytes); err != nil {
+	accountBytes, err := sumChargeTx(ctx, tx, "? + length(template)", int64(giftReceiptChargeBase), "gift_receipts", "WHERE account_id = ?", accountID)
+	if err != nil {
 		return 0, 0, err
 	}
-	var globalBytes int64
-	if err := tx.QueryRowContext(ctx,
-		"SELECT COALESCE(SUM(? + length(template)), 0) FROM gift_receipts",
-		int64(giftReceiptChargeBase)).Scan(&globalBytes); err != nil {
+	globalBytes, err := sumChargeTx(ctx, tx, "? + length(template)", int64(giftReceiptChargeBase), "gift_receipts", "")
+	if err != nil {
 		return 0, 0, err
 	}
 	return accountBytes, globalBytes, nil
@@ -134,6 +130,18 @@ func (r storedGiftReceipt) response() (giftReceiptResponse, error) {
 	}, nil
 }
 
+func (r storedGiftReceipt) reply(status int) (mutationReply, error) {
+	resp, respErr := r.response()
+	if respErr != nil {
+		return mutationReply{}, respErr
+	}
+	body, encErr := encodeReply(resp)
+	if encErr != nil {
+		return mutationReply{}, encErr
+	}
+	return mutationReply{status: status, body: body}, nil
+}
+
 func scanGiftReceipt(row interface {
 	Scan(dest ...any) error
 },
@@ -145,6 +153,22 @@ func scanGiftReceipt(row interface {
 		&receipt.week, &receipt.rotationRevision, &receipt.createdAt,
 		&receipt.template, &receipt.digest)
 	return receipt, err
+}
+
+// playthroughVisibility reports whether playthroughID is owned
+// by accountID (owned), registered to another account
+// (foreign), or not registered at all (neither). Callers map
+// the foreign-only case to 404 and let the unknown case fall
+// through to their normal handling.
+func playthroughVisibility(ctx context.Context, querier rowQuerier, accountID, playthroughID string) (owned, foreign bool, err error) {
+	var ownedInt, foreignInt int
+	err = querier.QueryRowContext(ctx,
+		"SELECT EXISTS(SELECT 1 FROM playthroughs WHERE playthrough_id = ? AND account_id = ?), EXISTS(SELECT 1 FROM playthroughs WHERE playthrough_id = ? AND account_id <> ?)",
+		playthroughID, accountID, playthroughID, accountID).Scan(&ownedInt, &foreignInt)
+	if err != nil {
+		return false, false, err
+	}
+	return ownedInt != 0, foreignInt != 0, nil
 }
 
 const giftReceiptColumns = `gift_id, playthrough_id, receipt_id, creation_epoch, game_id, variant_id, week, rotation_revision, created_at, template, template_sha256`
@@ -172,9 +196,6 @@ func (s *Server) getActiveGift(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if !s.normalAllowed(w, r, p) {
-		return
-	}
 	if s.gifts == nil {
 		s.writeError(w, r, unavailableError())
 		return
@@ -185,6 +206,9 @@ func (s *Server) getActiveGift(w http.ResponseWriter, r *http.Request) {
 	playthroughID := values.Get("playthrough_id")
 	if !supportedGames[gameID] || !supportedLanguages[language] || !canonicalUUID(playthroughID) {
 		s.writeError(w, r, invalidRequest("game_id, language, and a canonical playthrough_id are required"))
+		return
+	}
+	if !s.normalAllowed(w, r, p) {
 		return
 	}
 	selection, err := s.gifts.active(gameID, language, s.now())
@@ -215,6 +239,75 @@ func (s *Server) getActiveGift(w http.ResponseWriter, r *http.Request) {
 		TemplateSHA256:   selection.variant.digestHex(),
 		AlreadyReceived:  received > 0,
 	})
+}
+
+func (s *Server) claimNewGiftTx(ctx context.Context, tx *sql.Tx, accountID, playthroughID, giftID, gameID, language, rotationRevision string, claimWeek, budget int64) (mutationReply, error) {
+	// A playthrough registered to another account is not
+	// visible here, matching the private-resource convention.
+	owned, foreign, visibilityErr := playthroughVisibility(ctx, tx, accountID, playthroughID)
+	if visibilityErr != nil {
+		return mutationReply{}, visibilityErr
+	}
+	if !owned && foreign {
+		return mutationReply{}, notFoundError()
+	}
+	_, known := s.gifts.gifts[giftID]
+	if !known {
+		return mutationReply{}, invalidRequest("gift_id is not in the catalog")
+	}
+	if err := requireSaveNotDeletedTx(ctx, tx, accountID, playthroughID); err != nil {
+		return mutationReply{}, err
+	}
+	now := s.now()
+	selection, activeErr := s.gifts.active(gameID, language, now)
+	if activeErr != nil {
+		return mutationReply{}, giftNotActiveError()
+	}
+	if selection.gift.GiftID != giftID || selection.week != claimWeek ||
+		selection.revisionToken != rotationRevision {
+		return mutationReply{}, giftNotActiveError()
+	}
+	if err := s.ensurePlaythroughTx(ctx, tx, accountID, playthroughID); err != nil {
+		return mutationReply{}, err
+	}
+	if err := s.checkPhysicalReserveFor(metadataGrowthHeadroom + int64(len(selection.variant.snapshot))); err != nil {
+		return mutationReply{}, err
+	}
+	var receiptCount int64
+	if err := tx.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM gift_receipts WHERE account_id = ?", accountID).Scan(&receiptCount); err != nil {
+		return mutationReply{}, err
+	}
+	if receiptCount >= maxGiftReceiptsPerAccount {
+		return mutationReply{}, quotaError("gift receipt limit reached")
+	}
+	receipt := storedGiftReceipt{
+		giftID:           giftID,
+		playthroughID:    playthroughID,
+		receiptID:        uuid.New().String(),
+		creationEpoch:    s.meta.RecoveryEpoch,
+		gameID:           gameID,
+		variantID:        selection.variant.variant.VariantID,
+		week:             claimWeek,
+		rotationRevision: rotationRevision,
+		createdAt:        now.Unix(),
+		template:         selection.variant.snapshot,
+		digest:           selection.variant.digest,
+	}
+	if _, execErr := tx.ExecContext(ctx,
+		`INSERT INTO gift_receipts
+		 (account_id, playthrough_id, gift_id, receipt_id, service_id, creation_epoch, game_id, variant_id, week, rotation_revision, created_at, template, template_sha256, catalog_version)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		accountID, receipt.playthroughID, receipt.giftID, receipt.receiptID,
+		s.meta.ServiceID, receipt.creationEpoch, receipt.gameID, receipt.variantID,
+		receipt.week, receipt.rotationRevision, receipt.createdAt,
+		receipt.template, receipt.digest, giftSchemaVersion); execErr != nil {
+		return mutationReply{}, execErr
+	}
+	if err := s.checkQuotasTx(ctx, tx, accountID, budget); err != nil {
+		return mutationReply{}, err
+	}
+	return receipt.reply(http.StatusCreated)
 }
 
 func (s *Server) claimGift(w http.ResponseWriter, r *http.Request, playthroughID, giftID string) {
@@ -288,104 +381,9 @@ func (s *Server) claimGift(w http.ResponseWriter, r *http.Request, playthroughID
 			return mutationReply{}, lookupErr
 		}
 		if found {
-			resp, respErr := existing.response()
-			if respErr != nil {
-				return mutationReply{}, respErr
-			}
-			body, encErr := encodeReply(resp)
-			if encErr != nil {
-				return mutationReply{}, encErr
-			}
-			return mutationReply{status: http.StatusOK, body: body}, nil
+			return existing.reply(http.StatusOK)
 		}
-		// A playthrough registered to another account is not
-		// visible here, matching the private-resource convention.
-		var ownPlaythroughs, otherPlaythroughs int
-		if err := tx.QueryRowContext(ctx,
-			"SELECT COUNT(*) FROM playthroughs WHERE playthrough_id = ? AND account_id = ?",
-			playthroughID, p.accountID).Scan(&ownPlaythroughs); err != nil {
-			return mutationReply{}, err
-		}
-		if err := tx.QueryRowContext(ctx,
-			"SELECT COUNT(*) FROM playthroughs WHERE playthrough_id = ? AND account_id <> ?",
-			playthroughID, p.accountID).Scan(&otherPlaythroughs); err != nil {
-			return mutationReply{}, err
-		}
-		if ownPlaythroughs == 0 && otherPlaythroughs > 0 {
-			return mutationReply{}, notFoundError()
-		}
-		_, known := s.gifts.gifts[giftID]
-		if !known {
-			return mutationReply{}, invalidRequest("gift_id is not in the catalog")
-		}
-		var deleted int
-		headErr := tx.QueryRowContext(ctx,
-			"SELECT deleted FROM save_heads WHERE account_id = ? AND save_id = ?",
-			p.accountID, playthroughID).Scan(&deleted)
-		if headErr != nil && !errors.Is(headErr, sql.ErrNoRows) {
-			return mutationReply{}, headErr
-		}
-		if headErr == nil && deleted == 1 {
-			return mutationReply{}, conflictError("save_deleted", "save has been deleted")
-		}
-		now := s.now()
-		selection, activeErr := s.gifts.active(*req.GameID, *req.Language, now)
-		if activeErr != nil {
-			return mutationReply{}, giftNotActiveError()
-		}
-		if selection.gift.GiftID != giftID || selection.week != claimWeek ||
-			selection.revisionToken != *req.RotationRevision {
-			return mutationReply{}, giftNotActiveError()
-		}
-		if err := s.ensurePlaythroughTx(ctx, tx, p.accountID, playthroughID); err != nil {
-			return mutationReply{}, err
-		}
-		if err := s.checkPhysicalReserveFor(metadataGrowthHeadroom + int64(len(selection.variant.snapshot))); err != nil {
-			return mutationReply{}, err
-		}
-		var receiptCount int64
-		if err := tx.QueryRowContext(ctx,
-			"SELECT COUNT(*) FROM gift_receipts WHERE account_id = ?", p.accountID).Scan(&receiptCount); err != nil {
-			return mutationReply{}, err
-		}
-		if receiptCount >= maxGiftReceiptsPerAccount {
-			return mutationReply{}, quotaError("gift receipt limit reached")
-		}
-		receipt := storedGiftReceipt{
-			giftID:           giftID,
-			playthroughID:    playthroughID,
-			receiptID:        uuid.New().String(),
-			creationEpoch:    s.meta.RecoveryEpoch,
-			gameID:           *req.GameID,
-			variantID:        selection.variant.variant.VariantID,
-			week:             claimWeek,
-			rotationRevision: *req.RotationRevision,
-			createdAt:        now.Unix(),
-			template:         selection.variant.snapshot,
-			digest:           selection.variant.digest,
-		}
-		if _, execErr := tx.ExecContext(ctx,
-			`INSERT INTO gift_receipts
-			 (account_id, playthrough_id, gift_id, receipt_id, service_id, creation_epoch, game_id, variant_id, week, rotation_revision, created_at, template, template_sha256, catalog_version)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			p.accountID, receipt.playthroughID, receipt.giftID, receipt.receiptID,
-			s.meta.ServiceID, receipt.creationEpoch, receipt.gameID, receipt.variantID,
-			receipt.week, receipt.rotationRevision, receipt.createdAt,
-			receipt.template, receipt.digest, giftSchemaVersion); execErr != nil {
-			return mutationReply{}, execErr
-		}
-		if err := s.checkQuotasTx(ctx, tx, p.accountID, budget); err != nil {
-			return mutationReply{}, err
-		}
-		resp, respErr := receipt.response()
-		if respErr != nil {
-			return mutationReply{}, respErr
-		}
-		body, encErr := encodeReply(resp)
-		if encErr != nil {
-			return mutationReply{}, encErr
-		}
-		return mutationReply{status: http.StatusCreated, body: body}, nil
+		return s.claimNewGiftTx(ctx, tx, p.accountID, playthroughID, giftID, *req.GameID, *req.Language, *req.RotationRevision, claimWeek, budget)
 	})
 	s.writeMutationReply(w, r, reply, writeErr)
 }
@@ -395,11 +393,11 @@ func (s *Server) getGiftReceipt(w http.ResponseWriter, r *http.Request, playthro
 	if !ok {
 		return
 	}
-	if !s.normalAllowed(w, r, p) {
-		return
-	}
 	if !canonicalUUID(playthroughID) || !validOpaqueIdentifier(giftID) {
 		s.writeError(w, r, invalidRequest("playthrough_id and gift_id are malformed"))
+		return
+	}
+	if !s.normalAllowed(w, r, p) {
 		return
 	}
 	row := s.db.QueryRowContext(r.Context(),
@@ -453,9 +451,6 @@ func (s *Server) listGiftReceipts(w http.ResponseWriter, r *http.Request, playth
 	if !ok {
 		return
 	}
-	if !s.normalAllowed(w, r, p) {
-		return
-	}
 	if !canonicalUUID(playthroughID) {
 		s.writeError(w, r, invalidRequest("playthrough_id must be a canonical UUID"))
 		return
@@ -481,25 +476,18 @@ func (s *Server) listGiftReceipts(w http.ResponseWriter, r *http.Request, playth
 		}
 		cursorCreated, cursorWeek, cursorGift, hasCursor = c, wk, gid, true
 	}
+	if !s.normalAllowed(w, r, p) {
+		return
+	}
 	// Ownership: another account's playthrough is invisible here.
-	var ownPlaythroughs, otherPlaythroughs int
-	if err := s.db.QueryRowContext(r.Context(),
-		"SELECT COUNT(*) FROM playthroughs WHERE playthrough_id = ? AND account_id = ?",
-		playthroughID, p.accountID).Scan(&ownPlaythroughs); err != nil {
+	owned, foreign, visibilityErr := playthroughVisibility(r.Context(), s.db, p.accountID, playthroughID)
+	if visibilityErr != nil {
 		s.log.Error("list gift receipts ownership failed",
-			slog.String("request_id", requestIDFrom(r)), slog.String("error", err.Error()))
+			slog.String("request_id", requestIDFrom(r)), slog.String("error", visibilityErr.Error()))
 		s.writeError(w, r, unavailableError())
 		return
 	}
-	if err := s.db.QueryRowContext(r.Context(),
-		"SELECT COUNT(*) FROM playthroughs WHERE playthrough_id = ? AND account_id <> ?",
-		playthroughID, p.accountID).Scan(&otherPlaythroughs); err != nil {
-		s.log.Error("list gift receipts ownership failed",
-			slog.String("request_id", requestIDFrom(r)), slog.String("error", err.Error()))
-		s.writeError(w, r, unavailableError())
-		return
-	}
-	if ownPlaythroughs == 0 && otherPlaythroughs > 0 {
+	if !owned && foreign {
 		s.writeError(w, r, notFoundError())
 		return
 	}

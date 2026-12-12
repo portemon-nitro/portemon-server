@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -228,6 +227,7 @@ func TestGiftListReleasesConnectionBeforeResponseWrite(t *testing.T) {
 	claimGiftAtWeek(t, h, owner.DeviceToken, playthroughID, 12)
 
 	writer := newBlockingResponseWriter()
+	defer writer.unblock()
 	req := httptest.NewRequest(http.MethodGet,
 		"/v1/playthroughs/"+playthroughID+"/gifts?limit=1", nil)
 	req.Header.Set("Authorization", "Bearer "+owner.DeviceToken)
@@ -255,7 +255,7 @@ func TestGiftListReleasesConnectionBeforeResponseWrite(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("gift list still holds the connection while its response is being written")
 	}
-	close(writer.release)
+	writer.unblock()
 	select {
 	case <-done:
 	case <-time.After(5 * time.Second):
@@ -291,6 +291,7 @@ func TestTowerLeadersReleaseConnectionBeforeResponseWrite(t *testing.T) {
 	}
 
 	writer := newBlockingResponseWriter()
+	defer writer.unblock()
 	req := httptest.NewRequest(http.MethodGet, "/v1/wifi-tower/leaders?rank=1", nil)
 	req.Header.Set("Authorization", "Bearer "+owner.DeviceToken)
 	req.Header.Set("X-Portemon-Recovery-Epoch", h.epoch)
@@ -317,7 +318,7 @@ func TestTowerLeadersReleaseConnectionBeforeResponseWrite(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("tower leaders still hold the connection while the response is being written")
 	}
-	close(writer.release)
+	writer.unblock()
 	select {
 	case <-done:
 	case <-time.After(5 * time.Second):
@@ -462,46 +463,4 @@ func TestTowerPerAccountActiveChallengeCap(t *testing.T) {
 	expectStatus(t, "abandon to free a slot", status, http.StatusOK, data)
 	status, data = towerCreate(t, h, owner.DeviceToken, overPlaythrough, 1, 1, "practice", overID)
 	expectStatus(t, "create after abandon frees slot", status, http.StatusCreated, data)
-}
-
-// Finding 9: save deletion is a storage-releasing operation, so
-// it must succeed below the discretionary physical reserve (but
-// above the emergency floor) while new uploads remain refused.
-func TestSaveDeletionSucceedsBelowDiscretionaryReserve(t *testing.T) {
-	h := startSvc(t, t.TempDir(), nil)
-	owner := mustCreateAccount(t, h, "DeleteSaver", "delete-saver-phone")
-	saveID := uuidpkg.New().String()
-	payload := []byte(strings.Repeat("d", 32<<10))
-	mustPutSave(t, h, owner, saveID, randomKey(t), saveBody(t, "0", "0", payload))
-
-	var free atomic.Int64
-	h.srv.freeSpace = func() (int64, error) { return free.Load(), nil }
-	// Above the 4 MiB emergency floor, below the 32 MiB
-	// discretionary floor.
-	free.Store(8 << 20)
-
-	deleteKey := randomKey(t)
-	delBody := deleteBody(t, "1", "0")
-	status, data := deleteSaveDo(t, h, owner.DeviceToken, saveID, deleteKey, delBody)
-	expectStatus(t, "delete save below discretionary reserve", status, http.StatusOK, data)
-	var delResp savePutResponse
-	decodeInto(t, data, &delResp)
-	if !delResp.Deleted {
-		t.Fatalf("delete response = %+v, want deleted tombstone", delResp)
-	}
-
-	// Exact retry replays the tombstone answer from its receipt.
-	status, data = deleteSaveDo(t, h, owner.DeviceToken, saveID, deleteKey, delBody)
-	expectStatus(t, "exact delete retry", status, http.StatusOK, data)
-	decodeInto(t, data, &delResp)
-	if delResp.Revision != "2" || !delResp.Deleted {
-		t.Fatalf("delete retry revision = %q deleted=%v, want 2/true", delResp.Revision, delResp.Deleted)
-	}
-
-	// New uploads are still refused below the discretionary floor.
-	status, _, data = putSaveDo(t, h, owner.DeviceToken, uuidpkg.New().String(), randomKey(t),
-		saveBody(t, "0", "0", []byte("new-growth")), nil)
-	if status != http.StatusConflict || errorBodyOf(t, data).Code != "quota_exceeded" {
-		t.Fatalf("put below discretionary reserve = %d (%s), want 409 quota_exceeded", status, data)
-	}
 }

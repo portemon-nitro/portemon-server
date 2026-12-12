@@ -1044,6 +1044,28 @@ func TestWifiTowerAtomicResultRankAndRecovery(t *testing.T) {
 	if code := errorBodyOf(t, data).Code; code != "tower_indeterminate" {
 		t.Fatalf("indeterminate result code = %q, want tower_indeterminate", code)
 	}
+	// Create replay of the original request must not revive it
+	// either, at restore time or past ordinary expiry: the
+	// challenge stays indeterminate until explicit abandon.
+	assertIndeterminate := func(what string, status int, data []byte) {
+		t.Helper()
+		if status != http.StatusConflict || errorBodyOf(t, data).Code != "tower_indeterminate" {
+			t.Fatalf("%s = %d (%s), want 409 tower_indeterminate", what, status, data)
+		}
+	}
+	openPath := "/v1/playthroughs/" + carolPT + "/wifi-tower/challenges"
+	openBody := towerCreateBody(t, openID, 2, 4, "ranked")
+	status, data = towerPost(t, h, recovered.DeviceToken, openPath, openBody, openID)
+	assertIndeterminate("create replay after restore", status, data)
+	clock.Set(base.Add(31 * 24 * time.Hour))
+	status, data = towerGet(t, h, recovered.DeviceToken, "/v1/wifi-tower/challenges/"+openID)
+	assertIndeterminate("read past expiry", status, data)
+	status, data = towerPost(t, h, recovered.DeviceToken, openPath, openBody, openID)
+	assertIndeterminate("create replay past expiry", status, data)
+	status, data = towerSubmitResult(t, h, recovered.DeviceToken, openID,
+		towerResultBody(t, openDigest, 7, false, "", [3]int{}), uuidpkg.New().String())
+	assertIndeterminate("result past expiry", status, data)
+	clock.Set(base)
 	status, data, state = towerState(t, h, recovered.DeviceToken, carolPT)
 	expectStatus(t, "state after restore", status, http.StatusOK, data)
 	if rank := towerRankOf(t, "state after restore", state); rank != 2 {

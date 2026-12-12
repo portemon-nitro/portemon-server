@@ -480,6 +480,33 @@ func insertGTSOperationTx(ctx context.Context, tx *sql.Tx, op gtsOperationRow) e
 	return err
 }
 
+// commitGTSOperationTx renders the committed outcome for one
+// operation and inserts its ledger row in the caller's
+// transaction, returning the decision bytes. Callers keep
+// their own ordering of listing-row writes and head advances
+// around this call.
+func (s *Server) commitGTSOperationTx(ctx context.Context, tx *sql.Tx, accountID string, common validatedGTSOperation, requestHash []byte, kind string, listingID string, outgoing, incoming *gtsMonWire, now int64) ([]byte, error) {
+	decision, digestHex, err := s.gtsNewOutcome(common.operationID, kind, common.playthroughID, &listingID,
+		common.expectedSeq, common.attemptGeneration, common.localSaveSHA256, requestHash, outgoing, incoming)
+	if err != nil {
+		return nil, err
+	}
+	digestBytes, _ := hex.DecodeString(digestHex)
+	if err := insertGTSOperationTx(ctx, tx, gtsOperationRow{
+		id: common.operationID, accountID: accountID, playthroughID: common.playthroughID,
+		creationEpoch: s.meta.RecoveryEpoch, kind: kind,
+		listingID:  sql.NullString{String: listingID, Valid: true},
+		requestSHA: requestHash, state: gtsStateCommitted,
+		expectedSeq:  sql.NullInt64{Int64: common.expectedSeq, Valid: true},
+		resultingSeq: sql.NullInt64{Int64: common.expectedSeq + 1, Valid: true},
+		decision:     decision, decisionSHA: digestBytes, createdAt: now,
+		appliedAt: sql.NullInt64{}, appliedSHA: nil,
+	}); err != nil {
+		return nil, err
+	}
+	return decision, nil
+}
+
 // advanceGTSHeadTx compares-and-swaps the shared trade head by
 // exactly one sequence inside the caller's transaction.
 func advanceGTSHeadTx(ctx context.Context, tx *sql.Tx, accountID, playthroughID string, expected int64) error {

@@ -16,6 +16,55 @@ import (
 // cancellation, because a restored backup cannot prove what the
 // clients did after the snapshot.
 
+// pendingTradeIDsTx lists pending current-epoch trade ids in
+// expiry order, bounded by maxCurrentTradesGlobal. expiresBefore
+// is nil for restart recovery (every pending round in the epoch)
+// or bounds expires_at for the expiry pass. The caller owns the
+// transaction, so selection and the abort batch stay atomic.
+func pendingTradeIDsTx(ctx context.Context, tx *sql.Tx, epoch string, expiresBefore *int64) ([]string, error) {
+	query := `SELECT id FROM trades
+		 WHERE creation_epoch = ? AND state IN ('negotiating', 'prepared')`
+	args := []any{epoch}
+	if expiresBefore != nil {
+		query += ` AND expires_at <= ?`
+		args = append(args, *expiresBefore)
+	}
+	query += ` ORDER BY expires_at ASC LIMIT ?`
+	args = append(args, maxCurrentTradesGlobal)
+	rows, err := tx.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if scanErr := rows.Scan(&id); scanErr != nil {
+			_ = rows.Close()
+			return nil, scanErr
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	return ids, nil
+}
+
+// abortPendingTradesTx aborts each pending trade in ids inside
+// the caller's transaction, in order, as one atomic batch.
+func abortPendingTradesTx(ctx context.Context, tx *sql.Tx, ids []string, reason string, now int64) error {
+	for _, id := range ids {
+		if abortErr := abortTradeTx(ctx, tx, id, reason, now); abortErr != nil {
+			return abortErr
+		}
+	}
+	return nil
+}
+
 // recoverTrades aborts every current-epoch nonterminal trade. It
 // runs before the server reports ready, so a failed recovery keeps
 // readiness false instead of serving uncertain rounds.
@@ -24,37 +73,26 @@ func recoverTrades(ctx context.Context, db *sql.DB, currentEpoch string) error {
 		return errors.New("trade recovery: nil database")
 	}
 	return store.Write(ctx, db, func(tx *sql.Tx) error {
-		rows, err := tx.QueryContext(ctx,
-			`SELECT id FROM trades
-			 WHERE creation_epoch = ? AND state IN ('negotiating', 'prepared')
-			 ORDER BY expires_at ASC LIMIT ?`, currentEpoch, maxCurrentTradesGlobal)
+		ids, err := pendingTradeIDsTx(ctx, tx, currentEpoch, nil)
 		if err != nil {
 			return err
 		}
-		var ids []string
-		for rows.Next() {
-			var id string
-			if scanErr := rows.Scan(&id); scanErr != nil {
-				_ = rows.Close()
-				return scanErr
-			}
-			ids = append(ids, id)
-		}
-		if err := rows.Err(); err != nil {
-			_ = rows.Close()
-			return err
-		}
-		if err := rows.Close(); err != nil {
-			return err
-		}
 		now := time.Now().Unix()
-		for _, id := range ids {
-			if abortErr := abortTradeTx(ctx, tx, id, "server_restart", now); abortErr != nil {
-				return abortErr
-			}
-		}
-		return nil
+		return abortPendingTradesTx(ctx, tx, ids, "server_restart", now)
 	})
+}
+
+// snapshotBrowses copies the live trade browses under tradeMu.
+// Each pass phase enumerates at its own point in the pass, so a
+// later snapshot observes browses changed by earlier phases.
+func (s *Server) snapshotBrowses() []*tradeBrowse {
+	s.tradeMu.Lock()
+	defer s.tradeMu.Unlock()
+	browses := make([]*tradeBrowse, 0, len(s.tradeBrowses))
+	for _, browse := range s.tradeBrowses {
+		browses = append(browses, browse)
+	}
+	return browses
 }
 
 // runTradeExpiryPass is the periodic maintenance pass: negotiated
@@ -68,52 +106,21 @@ func (s *Server) runTradeExpiryPass() {
 	now := s.now()
 	nowUnix := now.Unix()
 
-	var expired []struct {
-		id        string
-		sessionID string
-	}
-	rows, queryErr := s.db.QueryContext(ctx,
-		`SELECT id, session_id FROM trades
-		 WHERE creation_epoch = ? AND state IN ('negotiating', 'prepared') AND expires_at <= ?
-		 ORDER BY expires_at ASC LIMIT ?`, s.meta.RecoveryEpoch, nowUnix, maxCurrentTradesGlobal)
-	if queryErr != nil {
-		s.log.Debug("trade expiry query failed", slog.String("error", queryErr.Error()))
+	var expiredIDs []string
+	writeErr := store.Write(ctx, s.db, func(tx *sql.Tx) error {
+		ids, err := pendingTradeIDsTx(ctx, tx, s.meta.RecoveryEpoch, &nowUnix)
+		if err != nil {
+			return err
+		}
+		expiredIDs = ids
+		return abortPendingTradesTx(ctx, tx, ids, "expired", nowUnix)
+	})
+	if writeErr != nil {
+		s.log.Debug("trade expiry pass failed", slog.String("error", writeErr.Error()))
 	} else {
-		var scanErr error
-		for rows.Next() {
-			var entry struct {
-				id        string
-				sessionID string
-			}
-			if scanErr = rows.Scan(&entry.id, &entry.sessionID); scanErr != nil {
-				break
-			}
-			expired = append(expired, entry)
-		}
-		if scanErr == nil {
-			scanErr = rows.Err()
-		}
-		if scanErr != nil {
-			s.log.Debug("trade expiry scan failed", slog.String("error", scanErr.Error()))
-		}
-		_ = rows.Close()
-	}
-	if len(expired) > 0 {
-		writeErr := store.Write(ctx, s.db, func(tx *sql.Tx) error {
-			for _, entry := range expired {
-				if abortErr := abortTradeTx(ctx, tx, entry.id, "expired", nowUnix); abortErr != nil {
-					return abortErr
-				}
-			}
-			return nil
-		})
-		if writeErr != nil {
-			s.log.Debug("trade expiry pass failed", slog.String("error", writeErr.Error()))
-		} else {
-			for _, entry := range expired {
-				if trade, loadErr := s.loadTrade(ctx, entry.id); loadErr == nil {
-					s.projectAndNotifyTrade(trade)
-				}
+		for _, id := range expiredIDs {
+			if trade, loadErr := s.loadTrade(ctx, id); loadErr == nil {
+				s.projectAndNotifyTrade(trade)
 			}
 		}
 	}
@@ -149,12 +156,7 @@ func (s *Server) runTradeExpiryPass() {
 			candidate.reservation = cloneReservation(reservation)
 		}
 	}
-	s.tradeMu.Lock()
-	liveBrowses := make([]*tradeBrowse, 0, len(s.tradeBrowses))
-	for _, browse := range s.tradeBrowses {
-		liveBrowses = append(liveBrowses, browse)
-	}
-	s.tradeMu.Unlock()
+	liveBrowses := s.snapshotBrowses()
 	for _, browse := range liveBrowses {
 		browse.mu.Lock()
 		activeID := browse.activeTradeID
@@ -209,12 +211,7 @@ func (s *Server) runTradeExpiryPass() {
 	// Settlement deadlines: a terminal round nobody refreshed
 	// closes the activity; presences return to their facility and
 	// the durable decision stays queryable.
-	s.tradeMu.Lock()
-	browses := make([]*tradeBrowse, 0, len(s.tradeBrowses))
-	for _, browse := range s.tradeBrowses {
-		browses = append(browses, browse)
-	}
-	s.tradeMu.Unlock()
+	browses := s.snapshotBrowses()
 	for _, browse := range browses {
 		browse.mu.Lock()
 		due := browse.roundTerminal && !browse.settleDeadline.IsZero() && !now.Before(browse.settleDeadline)

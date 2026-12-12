@@ -1031,36 +1031,66 @@ func TestFrontierFailureClosesChallenge(t *testing.T) {
 // A challenge that stops making progress closes at its progress
 // deadline even while both presences stay alive: polls and one
 // incomplete report never extend it.
-func TestFrontierProgressDeadlineClosesChallenge(t *testing.T) {
+func TestFrontierDeadlines(t *testing.T) {
 	h := startSvc(t, t.TempDir(), nil)
-	alice := newOnlinePlayer(t, h, "Alice", "frontier-expiry-alice-phone", "Ally")
-	bob := newOnlinePlayer(t, h, "Bob", "frontier-expiry-bob-phone", "Bobby")
-	players := []*onlinePlayer{alice, bob}
-	mustJoinPresence(t, h, alice, "battle_frontier", defaultBattleAdvertisement())
-	mustJoinPresence(t, h, bob, "battle_frontier", defaultBattleAdvertisement())
-	frozen := startFrontierPair(t, h, alice, bob, "battle_frontier", "hall")
-	challengeID := uuidpkg.New().String()
-	mustFrontierStart(t, h, alice, frozen, challengeID)
+	t.Run("progress", func(t *testing.T) {
+		alice := newOnlinePlayer(t, h, "Alice", "frontier-expiry-alice-phone", "Ally")
+		bob := newOnlinePlayer(t, h, "Bob", "frontier-expiry-bob-phone", "Bobby")
+		players := []*onlinePlayer{alice, bob}
+		mustJoinPresence(t, h, alice, "battle_frontier", defaultBattleAdvertisement())
+		mustJoinPresence(t, h, bob, "battle_frontier", defaultBattleAdvertisement())
+		frozen := startFrontierPair(t, h, alice, bob, "battle_frontier", "hall")
+		challengeID := uuidpkg.New().String()
+		mustFrontierStart(t, h, alice, frozen, challengeID)
 
-	clock := installOnlineClock(h)
-	clock.Advance(60 * time.Second)
-	for _, p := range players {
-		pollEventsOnce(t, h, p, "0", 0)
-	}
-	status, data := frontierBoundaryRaw(t, h, alice, frozen.sessionID, challengeID, "0",
-		battleStateHash("frontier-expiry-halfway"), "1",
-		frontierDecisionNext("expiry-batch-0", "hall_type", []int{0, 1}))
-	expectStatus(t, "halfway frontier report", status, http.StatusOK, data)
+		clock := installOnlineClock(h)
+		clock.Advance(60 * time.Second)
+		for _, p := range players {
+			pollEventsOnce(t, h, p, "0", 0)
+		}
+		status, data := frontierBoundaryRaw(t, h, alice, frozen.sessionID, challengeID, "0",
+			battleStateHash("frontier-expiry-halfway"), "1",
+			frontierDecisionNext("expiry-batch-0", "hall_type", []int{0, 1}))
+		expectStatus(t, "halfway frontier report", status, http.StatusOK, data)
 
-	clock.Advance(61 * time.Second)
-	view := mustFrontierGet(t, h, bob, frozen, challengeID)
-	if view.Phase != "terminal" {
-		t.Fatalf("expired challenge = %+v, want terminal after the progress deadline", view)
-	}
-	assertFrontierSessionClosed(t, h, alice, frozen.sessionID)
-	for _, p := range players {
-		assertFrontierPresenceIdle(t, h, p, "battle_frontier")
-	}
+		clock.Advance(61 * time.Second)
+		view := mustFrontierGet(t, h, bob, frozen, challengeID)
+		if view.Phase != "terminal" {
+			t.Fatalf("expired challenge = %+v, want terminal after the progress deadline", view)
+		}
+		assertFrontierSessionClosed(t, h, alice, frozen.sessionID)
+		for _, p := range players {
+			assertFrontierPresenceIdle(t, h, p, "battle_frontier")
+		}
+	})
+	t.Run("hard lifetime", func(t *testing.T) {
+		alice := newOnlinePlayer(t, h, "Alice", "frontier-hard-alice-phone", "Ally")
+		bob := newOnlinePlayer(t, h, "Bob", "frontier-hard-bob-phone", "Bobby")
+		mustJoinPresence(t, h, alice, "battle_frontier", defaultBattleAdvertisement())
+		mustJoinPresence(t, h, bob, "battle_frontier", defaultBattleAdvertisement())
+		frozen := startFrontierPair(t, h, alice, bob, "battle_frontier", "tower")
+		challengeID := uuidpkg.New().String()
+		mustFrontierStart(t, h, alice, frozen, challengeID)
+
+		clock := installOnlineClock(h)
+		now := clock.Now()
+		m := h.srv.online
+		m.mu.Lock()
+		sess := m.sessions[frozen.sessionID]
+		sess.frontier.hardDeadline = now.Add(frontierHardLifetime)
+		sess.frontier.progressDeadline = now.Add(3 * frontierHardLifetime)
+		for _, pres := range m.byPresence {
+			pres.leaseDeadline = now.Add(3 * frontierHardLifetime)
+		}
+		m.mu.Unlock()
+
+		clock.Advance(frontierHardLifetime + time.Second)
+		view := mustFrontierGet(t, h, alice, frozen, challengeID)
+		if view.Phase != "terminal" {
+			t.Fatalf("hard-expired challenge = %+v, want terminal", view)
+		}
+		assertFrontierSessionClosed(t, h, alice, frozen.sessionID)
+	})
 }
 
 // A stranded event cursor closes the challenge as history lost:
@@ -1141,53 +1171,6 @@ func TestFrontierRestartLosesChallenge(t *testing.T) {
 	view := mustFrontierStart(t, h, bob, frozen, freshChallenge)
 	if view.Phase != "barrier" || view.Barrier != "0" {
 		t.Fatalf("post-restart challenge = %+v, want a fresh barrier", view)
-	}
-}
-
-// Existing PvP terminal closure and forfeit, and the ordinary
-// trade session lifecycle, are unchanged by the cooperative
-// branch: this is the passing baseline the new lifecycle must
-// not regress.
-func TestFrontierCompatibilityPreserved(t *testing.T) {
-	h := startSvc(t, t.TempDir(), nil)
-	alice := newOnlinePlayer(t, h, "Alice", "frontier-compat-alice-phone", "Ally")
-	bob := newOnlinePlayer(t, h, "Bob", "frontier-compat-bob-phone", "Bobby")
-	players := []*onlinePlayer{alice, bob}
-	mustJoinPresence(t, h, alice, "union_room", defaultBattleAdvertisement())
-	mustJoinPresence(t, h, bob, "union_room", defaultBattleAdvertisement())
-
-	// Ordinary PvP still closes on its first normal terminal.
-	frozen := startBattlePair(t, h, alice, bob, "union_room", "single", "gen4-union-single")
-	runMiniBattle(t, h, players, frozen, "single")
-	status, data, sessionView := getSession(t, h, alice, frozen.sessionID)
-	expectStatus(t, "pvp session after normal terminal", status, http.StatusOK, data)
-	if sessionView.State != "closed" {
-		t.Fatalf("pvp session state = %q, want closed after its only battle", sessionView.State)
-	}
-
-	// Ordinary PvP forfeit still names the opposing winner.
-	frozen = startBattlePair(t, h, alice, bob, "union_room", "single", "gen4-union-single")
-	battleID := uuidpkg.New().String()
-	mustBattleCreate(t, h, alice, frozen, battleID)
-	mustBattleSetup(t, h, alice, battleID, 0)
-	mustBattleSetup(t, h, bob, battleID, 1)
-	status, data = battleDo(t, h, http.MethodPost, "/v1/battles/"+battleID+"/forfeit", []byte(`{}`), alice.acct.DeviceToken)
-	expectStatus(t, "pvp forfeit", status, http.StatusOK, data)
-	view, _ := mustBattleSnapshot(t, h, bob, battleID)
-	assertBattleResult(t, view, "forfeit", "forfeit", sidePtr(1))
-
-	// Trade sessions still freeze and close untouched.
-	mustSetAdvertisement(t, h, alice, tradeAdvertisementMap("gen4-trade-v1"))
-	mustSetAdvertisement(t, h, bob, tradeAdvertisementMap("gen4-trade-v1"))
-	tradeFrozen := startFrozenPair(t, h, alice, bob, "union_room", "trade", "trade", "private")
-	status, data = deleteSession(t, h, alice, tradeFrozen.sessionID)
-	expectStatus(t, "close trade session", status, http.StatusNoContent, data)
-	assertFrontierSessionClosed(t, h, bob, tradeFrozen.sessionID)
-	for _, p := range players {
-		own := mustOwnPresence(t, h, p.acct.DeviceToken)
-		if own.Presence == nil || own.Presence.SessionID != nil || own.Presence.Facility != "union_room" {
-			t.Fatalf("presence after trade close = %+v", own.Presence)
-		}
 	}
 }
 

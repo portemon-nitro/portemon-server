@@ -93,6 +93,8 @@ func TestTradeMaintenanceRestoresMatchingRows(t *testing.T) {
 	summary = mustOfferTrade(t, h, bob.acct.DeviceToken, tradeID, summary.Revision, "1", 0, bobClient.records()[0])
 	preparedSHA := *summary.ManifestSHA256
 	preparedRevision := summary.Revision
+	aliceClient.escrowOutgoing(t, tradeID, preparedSHA, 0)
+	bobClient.escrowOutgoing(t, tradeID, preparedSHA, 0)
 	status, data, summary := confirmTradeRaw(t, h, alice.acct.DeviceToken, tradeID, preparedRevision, preparedSHA)
 	expectStatus(t, "first confirm", status, http.StatusOK, data)
 	status, data, summary = confirmTradeRaw(t, h, bob.acct.DeviceToken, tradeID, preparedRevision, preparedSHA)
@@ -160,6 +162,25 @@ func TestTradeMaintenanceRestoresMatchingRows(t *testing.T) {
 	if !deadlineAfterRetry.Equal(wantDeadline) {
 		t.Fatalf("deadline after retry = %v, want unchanged %v", deadlineAfterRetry, wantDeadline)
 	}
+
+	// Settlement proceeds after the repair instead of wedging:
+	// both seats apply the committed decision, receipt it, and
+	// refresh their saves.
+	aliceClient.applyCommitted(t, "bob-incoming", "1")
+	bobClient.applyCommitted(t, "alice-incoming", "1")
+	aliceClient.localSaveSHA = aliceClient.resultingSaveSHA()
+	bobClient.localSaveSHA = bobClient.resultingSaveSHA()
+	for _, tc := range []struct {
+		token string
+		c     *coopClient
+	}{
+		{alice.acct.DeviceToken, aliceClient},
+		{bob.acct.DeviceToken, bobClient},
+	} {
+		st, d, _ := applyTradeRaw(t, h, tc.token, tradeID, preparedSHA, "1", tc.c.resultingSaveSHA())
+		expectStatus(t, "applied receipt", st, http.StatusOK, d)
+	}
+	mustRefreshBoth(t, h, alice, bob, frozen, aliceClient, bobClient, "1", "1", tradeID)
 	assertTradeHeads(t, h, alice, bob, 1, 1, nil, nil)
 }
 

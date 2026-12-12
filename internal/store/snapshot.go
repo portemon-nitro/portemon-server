@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -12,8 +13,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
-	"github.com/portemon-nitro/portemon-server/internal/uuid"
 )
 
 // SnapshotFormat identifies the on-disk snapshot layout.
@@ -40,18 +39,12 @@ var snapshotHook func() error
 // the directory contains portemon.db and manifest.json. Publication is
 // by rename from a private staging sibling; failure never leaves a
 // completed-looking directory behind.
-func Snapshot(ctx context.Context, dbPath, outputDir, serverCommit string) error {
-	return snapshot(ctx, dbPath, outputDir, serverCommit)
-}
-
-func snapshot(ctx context.Context, dbPath, outputDir, serverCommit string) (err error) {
+func Snapshot(ctx context.Context, dbPath, outputDir, serverCommit string) (err error) {
 	if outputDir == "" {
 		return errors.New("store: snapshot output directory is required")
 	}
-	if _, statErr := os.Lstat(outputDir); statErr == nil {
-		return fmt.Errorf("store: snapshot output %q already exists", outputDir)
-	} else if !errors.Is(statErr, os.ErrNotExist) {
-		return fmt.Errorf("store: inspect snapshot output: %w", statErr)
+	if err := ensureAbsent(outputDir, outputDir); err != nil {
+		return err
 	}
 	absOutput, err := filepath.Abs(outputDir)
 	if err != nil {
@@ -71,26 +64,8 @@ func snapshot(ctx context.Context, dbPath, outputDir, serverCommit string) (err 
 		}
 	}()
 
-	// Copy with VACUUM INTO from a read-only source connection. The
-	// live database and its WAL files are never copied directly.
 	stagedDB := filepath.Join(staging, "portemon.db")
-	src, err := openReadOnly(ctx, dbPath)
-	if err != nil {
-		return fmt.Errorf("store: snapshot source: %w", err)
-	}
-	vacuum := "VACUUM INTO '" + strings.ReplaceAll(stagedDB, "'", "''") + "'" // #nosec G202 -- VACUUM INTO cannot bind parameters; the destination is a server-generated staging path with quotes escaped
-	_, vacuumErr := src.ExecContext(ctx, vacuum)
-	closeErr := src.Close()
-	if vacuumErr != nil {
-		return fmt.Errorf("store: snapshot copy: %w", vacuumErr)
-	}
-	if closeErr != nil {
-		return fmt.Errorf("store: close snapshot source: %w", closeErr)
-	}
-	if err = os.Chmod(stagedDB, 0o600); err != nil {
-		return fmt.Errorf("store: snapshot database permissions: %w", err)
-	}
-	if err = syncFile(stagedDB); err != nil {
+	if err := vacuumCopy(ctx, dbPath, stagedDB); err != nil {
 		return err
 	}
 
@@ -113,15 +88,7 @@ func snapshot(ctx context.Context, dbPath, outputDir, serverCommit string) (err 
 		ServerCommit:  serverCommit,
 		DBSHA256:      hash,
 	}
-	manifestBytes, err := json.Marshal(manifest)
-	if err != nil {
-		return fmt.Errorf("store: marshal snapshot manifest: %w", err)
-	}
-	manifestPath := filepath.Join(staging, "manifest.json")
-	if err := os.WriteFile(manifestPath, append(manifestBytes, '\n'), 0o600); err != nil {
-		return fmt.Errorf("store: write snapshot manifest: %w", err)
-	}
-	if err := syncFile(manifestPath); err != nil {
+	if err := writeManifest(staging, manifest); err != nil {
 		return err
 	}
 	if err := syncDir(staging); err != nil {
@@ -132,15 +99,69 @@ func snapshot(ctx context.Context, dbPath, outputDir, serverCommit string) (err 
 			return fmt.Errorf("store: snapshot aborted before publication: %w", err)
 		}
 	}
-	if _, statErr := os.Lstat(absOutput); statErr == nil {
-		return fmt.Errorf("store: snapshot output %q already exists", outputDir)
-	}
-	if err := os.Rename(staging, absOutput); err != nil {
-		return fmt.Errorf("store: publish snapshot: %w", err)
+	if err := publishDir(staging, absOutput, outputDir); err != nil {
+		return err
 	}
 	published = true
 	if err := syncDir(parent); err != nil {
 		return fmt.Errorf("store: sync snapshot parent directory: %w", err)
+	}
+	return nil
+}
+
+// ensureAbsent reports an error if path exists. displayPath is the
+// path quoted in the already-exists error, preserving the caller's
+// original outputDir spelling when path is its absolute form.
+func ensureAbsent(path, displayPath string) error {
+	if _, statErr := os.Lstat(path); statErr == nil {
+		return fmt.Errorf("store: snapshot output %q already exists", displayPath)
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return fmt.Errorf("store: inspect snapshot output: %w", statErr)
+	}
+	return nil
+}
+
+// vacuumCopy copies the live database with VACUUM INTO from a
+// read-only source connection. The live database and its WAL files
+// are never copied directly.
+func vacuumCopy(ctx context.Context, dbPath, stagedDB string) error {
+	src, err := openReadOnly(ctx, dbPath)
+	if err != nil {
+		return fmt.Errorf("store: snapshot source: %w", err)
+	}
+	vacuum := "VACUUM INTO '" + strings.ReplaceAll(stagedDB, "'", "''") + "'" // #nosec G202 -- VACUUM INTO cannot bind parameters; the destination is a server-generated staging path with quotes escaped
+	_, vacuumErr := src.ExecContext(ctx, vacuum)
+	closeErr := src.Close()
+	if vacuumErr != nil {
+		return fmt.Errorf("store: snapshot copy: %w", vacuumErr)
+	}
+	if closeErr != nil {
+		return fmt.Errorf("store: close snapshot source: %w", closeErr)
+	}
+	if err := os.Chmod(stagedDB, 0o600); err != nil {
+		return fmt.Errorf("store: snapshot database permissions: %w", err)
+	}
+	if err := syncFile(stagedDB); err != nil {
+		return err
+	}
+	return nil
+}
+
+func writeManifest(staging string, m Manifest) error {
+	manifestBytes, err := json.Marshal(m)
+	if err != nil {
+		return fmt.Errorf("store: marshal snapshot manifest: %w", err)
+	}
+	manifestPath := filepath.Join(staging, "manifest.json")
+	return writeSyncFile(manifestPath, append(manifestBytes, '\n'), 0o600, "write snapshot manifest", "write snapshot manifest", filepath.Base(manifestPath))
+}
+
+func publishDir(staging, absOutput, outputDir string) error {
+	if err := ensureAbsent(absOutput, outputDir); err != nil {
+		return err
+	}
+	if err := os.Rename(staging, absOutput); err != nil {
+		return fmt.Errorf("store: publish snapshot: %w", err)
 	}
 	return nil
 }
@@ -181,8 +202,7 @@ func parseManifest(data []byte) (Manifest, error) {
 		return Manifest{}, fmt.Errorf("store: snapshot manifest format %q is not supported", manifest.Format)
 	}
 	for _, value := range []string{manifest.ServiceID, manifest.RecoveryEpoch} {
-		parsed, err := uuid.Parse(value)
-		if err != nil || parsed.String() != value || parsed.IsZero() {
+		if !isCanonicalUUID(value) {
 			return Manifest{}, errors.New("store: snapshot manifest contains a non-canonical UUID")
 		}
 	}
@@ -208,15 +228,8 @@ func readManifest(snapshotDir string) (Manifest, error) {
 }
 
 func isSHA256Hex(value string) bool {
-	if len(value) != 64 {
-		return false
-	}
-	for _, c := range value {
-		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
-			return false
-		}
-	}
-	return true
+	decoded, err := hex.DecodeString(value)
+	return err == nil && len(decoded) == 32
 }
 
 func hashFile(path string) (string, error) {
@@ -237,21 +250,52 @@ func hashFile(path string) (string, error) {
 	return fmt.Sprintf("%x", h.Sum(nil)), nil
 }
 
+// joinClose wraps primary with the "store: <ctx>:" prefix, adding a
+// dual "(close: %w)" wrap when a companion close also failed.
+func joinClose(primary, closeErr error, ctx string) error {
+	if closeErr != nil {
+		return fmt.Errorf("store: %s: %w (close: %w)", ctx, primary, closeErr)
+	}
+	return fmt.Errorf("store: %s: %w", ctx, primary)
+}
+
+// syncOpened syncs and closes an already-open file, reporting sync
+// failures (dual-wrapped with any close failure) and close failures
+// against what.
+func syncOpened(f *os.File, what string) error {
+	if syncErr := f.Sync(); syncErr != nil {
+		return joinClose(syncErr, f.Close(), "sync "+what)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("store: close %s: %w", what, err)
+	}
+	return nil
+}
+
+// writeSyncFile creates path with O_EXCL, writes data, then syncs and
+// closes it. openLabel is the "store:"-less prefix for a create
+// failure, writeLabel for a write failure (dual-wrapped with any
+// close failure), and syncWhat names the file for sync/close errors.
+// Labels are caller-supplied because the historic call sites report
+// these failures under different prefixes (for example os.WriteFile
+// lumped create and write under its write label).
+func writeSyncFile(path string, data []byte, perm os.FileMode, openLabel, writeLabel, syncWhat string) error {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm) // #nosec G304 -- path is a server-generated snapshot or restore file
+	if err != nil {
+		return fmt.Errorf("store: %s: %w", openLabel, err)
+	}
+	if _, err := f.Write(data); err != nil {
+		return joinClose(err, f.Close(), writeLabel)
+	}
+	return syncOpened(f, syncWhat)
+}
+
 func syncFile(path string) error {
 	f, err := os.OpenFile(path, os.O_RDWR, 0) // #nosec G304 -- path is a server-generated snapshot file
 	if err != nil {
 		return fmt.Errorf("store: open %s for sync: %w", filepath.Base(path), err)
 	}
-	if syncErr := f.Sync(); syncErr != nil {
-		if closeErr := f.Close(); closeErr != nil {
-			return fmt.Errorf("store: sync %s: %w (close: %w)", filepath.Base(path), syncErr, closeErr)
-		}
-		return fmt.Errorf("store: sync %s: %w", filepath.Base(path), syncErr)
-	}
-	if err := f.Close(); err != nil {
-		return fmt.Errorf("store: close %s: %w", filepath.Base(path), err)
-	}
-	return nil
+	return syncOpened(f, filepath.Base(path))
 }
 
 func syncDir(path string) error {
@@ -259,14 +303,14 @@ func syncDir(path string) error {
 	if err != nil {
 		return fmt.Errorf("store: open directory for sync: %w", err)
 	}
-	if syncErr := f.Sync(); syncErr != nil {
-		if closeErr := f.Close(); closeErr != nil {
-			return fmt.Errorf("store: sync directory: %w (close: %w)", syncErr, closeErr)
+	return syncOpened(f, "directory")
+}
+
+func syncDirs(dirs ...string) error {
+	for _, dir := range dirs {
+		if err := syncDir(dir); err != nil {
+			return err
 		}
-		return fmt.Errorf("store: sync directory: %w", syncErr)
-	}
-	if err := f.Close(); err != nil {
-		return fmt.Errorf("store: close directory: %w", err)
 	}
 	return nil
 }

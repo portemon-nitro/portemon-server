@@ -65,25 +65,15 @@ func Load() (Config, error) {
 		}
 	}
 
-	modeValue, ok := os.LookupEnv("PORTEMON_MODE")
-	if !ok || modeValue == "" {
-		return Config{}, fmt.Errorf("config: PORTEMON_MODE is required")
-	}
-	mode := Mode(modeValue)
-	switch mode {
-	case ModeDevelopment, ModeProduction:
-	default:
-		return Config{}, fmt.Errorf("config: PORTEMON_MODE must be development or production")
+	mode, err := parseMode()
+	if err != nil {
+		return Config{}, err
 	}
 
-	dataDir, ok := os.LookupEnv("PORTEMON_DATA_DIR")
-	if !ok || dataDir == "" {
-		return Config{}, fmt.Errorf("config: PORTEMON_DATA_DIR is required")
+	dataDir, err := parseDataDir()
+	if err != nil {
+		return Config{}, err
 	}
-	if !filepath.IsAbs(dataDir) {
-		return Config{}, fmt.Errorf("config: PORTEMON_DATA_DIR must be an absolute path")
-	}
-	dataDir = filepath.Clean(dataDir)
 
 	listen := envOr("PORTEMON_LISTEN", "127.0.0.1:8080")
 	if err := validateListen(listen); err != nil {
@@ -99,25 +89,14 @@ func Load() (Config, error) {
 		publicURL = normalized
 	}
 
-	levelValue := strings.ToLower(envOr("PORTEMON_LOG_LEVEL", "info"))
-	var level slog.Level
-	switch levelValue {
-	case "debug":
-		level = slog.LevelDebug
-	case "info":
-		level = slog.LevelInfo
-	case "warn":
-		level = slog.LevelWarn
-	case "error":
-		level = slog.LevelError
-	default:
-		return Config{}, fmt.Errorf("config: PORTEMON_LOG_LEVEL must be debug, info, warn, or error")
+	level, err := parseLogLevel()
+	if err != nil {
+		return Config{}, err
 	}
 
-	budgetValue := envOr("PORTEMON_STORAGE_BUDGET_BYTES", strconv.FormatInt(DefaultStorageBudgetBytes, 10))
-	budget, err := strconv.ParseInt(budgetValue, 10, 64)
-	if err != nil || budget <= 0 {
-		return Config{}, fmt.Errorf("config: PORTEMON_STORAGE_BUDGET_BYTES must be a positive decimal integer")
+	budget, err := parseStorageBudget()
+	if err != nil {
+		return Config{}, err
 	}
 
 	trustedProxies, err := parseTrustedProxies(os.Getenv("PORTEMON_TRUSTED_PROXIES"))
@@ -141,6 +120,58 @@ func envOr(key, fallback string) string {
 		return value
 	}
 	return fallback
+}
+
+func parseMode() (Mode, error) {
+	modeValue, ok := os.LookupEnv("PORTEMON_MODE")
+	if !ok || modeValue == "" {
+		return "", fmt.Errorf("config: PORTEMON_MODE is required")
+	}
+	mode := Mode(modeValue)
+	switch mode {
+	case ModeDevelopment, ModeProduction:
+	default:
+		return "", fmt.Errorf("config: PORTEMON_MODE must be development or production")
+	}
+	return mode, nil
+}
+
+func parseDataDir() (string, error) {
+	dataDir, ok := os.LookupEnv("PORTEMON_DATA_DIR")
+	if !ok || dataDir == "" {
+		return "", fmt.Errorf("config: PORTEMON_DATA_DIR is required")
+	}
+	if !filepath.IsAbs(dataDir) {
+		return "", fmt.Errorf("config: PORTEMON_DATA_DIR must be an absolute path")
+	}
+	return filepath.Clean(dataDir), nil
+}
+
+func parseLogLevel() (slog.Level, error) {
+	levelValue := strings.ToLower(envOr("PORTEMON_LOG_LEVEL", "info"))
+	var level slog.Level
+	switch levelValue {
+	case "debug":
+		level = slog.LevelDebug
+	case "info":
+		level = slog.LevelInfo
+	case "warn":
+		level = slog.LevelWarn
+	case "error":
+		level = slog.LevelError
+	default:
+		return slog.Level(0), fmt.Errorf("config: PORTEMON_LOG_LEVEL must be debug, info, warn, or error")
+	}
+	return level, nil
+}
+
+func parseStorageBudget() (int64, error) {
+	budgetValue := envOr("PORTEMON_STORAGE_BUDGET_BYTES", strconv.FormatInt(DefaultStorageBudgetBytes, 10))
+	budget, err := strconv.ParseInt(budgetValue, 10, 64)
+	if err != nil || budget <= 0 {
+		return 0, fmt.Errorf("config: PORTEMON_STORAGE_BUDGET_BYTES must be a positive decimal integer")
+	}
+	return budget, nil
 }
 
 func validateListen(listen string) error {

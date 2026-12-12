@@ -1,12 +1,12 @@
 package server
 
 import (
+	"context"
 	"crypto/subtle"
 	"database/sql"
 	"errors"
 	"log/slog"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/portemon-nitro/portemon-server/internal/store"
@@ -30,6 +30,16 @@ type credentialResponse struct {
 	DeviceToken   string `json:"device_token"`
 	RecoveryEpoch string `json:"recovery_epoch"`
 	FriendCode    string `json:"friend_code"`
+}
+
+func credentialResponseFor(accountID, deviceID, deviceToken, recoveryEpoch, friendCode string) credentialResponse {
+	return credentialResponse{
+		AccountID:     accountID,
+		DeviceID:      deviceID,
+		DeviceToken:   deviceToken,
+		RecoveryEpoch: recoveryEpoch,
+		FriendCode:    friendCode,
+	}
 }
 
 type createAccountResponse struct {
@@ -82,7 +92,53 @@ func (s *Server) normalAllowed(w http.ResponseWriter, r *http.Request, p princip
 }
 
 func isFriendCodeCollision(err error) bool {
-	return err != nil && strings.Contains(err.Error(), "accounts.friend_code")
+	return isUniqueViolationOn(err, "accounts.friend_code")
+}
+
+// insertDeviceTx inserts one nonrevoked device inside the caller's
+// transaction.
+func insertDeviceTx(ctx context.Context, tx *sql.Tx, deviceID, accountID, name string, tokenHash []byte, epoch string, now int64) error {
+	_, err := tx.ExecContext(ctx,
+		"INSERT INTO devices (id, account_id, name, token_hash, issued_epoch, created_at, revoked_at) VALUES (?, ?, ?, ?, ?, ?, NULL)",
+		deviceID, accountID, name, tokenHash, epoch, now)
+	return err
+}
+
+// createAccountTx inserts the account, its moderation row, and its
+// first device inside the caller's transaction, returning the
+// friend code assigned to the new account.
+func (s *Server) createAccountTx(ctx context.Context, tx *sql.Tx, accountID, deviceID, displayName, deviceName string, recoveryHash, deviceHash []byte, epoch string, now int64) (string, error) {
+	if err := s.checkPhysicalReserveFor(metadataGrowthHeadroom); err != nil {
+		return "", err
+	}
+	var friendCode string
+	for codeAttempt := 0; codeAttempt < 5; codeAttempt++ {
+		code, codeErr := newFriendCode()
+		if codeErr != nil {
+			return "", codeErr
+		}
+		_, insertErr := tx.ExecContext(ctx,
+			"INSERT INTO accounts (id, display_name, friend_code, recovery_hash, created_at) VALUES (?, ?, ?, ?, ?)",
+			accountID, displayName, code, recoveryHash, now)
+		if insertErr != nil {
+			if isFriendCodeCollision(insertErr) {
+				continue
+			}
+			return "", insertErr
+		}
+		if _, err := insertModerationRowTx(ctx, tx, accountID); err != nil {
+			return "", err
+		}
+		friendCode = code
+		break
+	}
+	if friendCode == "" {
+		return "", unavailableError()
+	}
+	if insertErr := insertDeviceTx(ctx, tx, deviceID, accountID, deviceName, deviceHash, epoch, now); insertErr != nil {
+		return "", insertErr
+	}
+	return friendCode, nil
 }
 
 // createAccount registers a new pseudonymous account. Registration is
@@ -118,71 +174,16 @@ func (s *Server) createAccount(w http.ResponseWriter, r *http.Request) {
 	deviceID := uuid.New().String()
 	now := time.Now().Unix()
 	var friendCode string
-	created := false
 	writeErr := store.Write(r.Context(), s.db, func(tx *sql.Tx) error {
-		if err := s.checkPhysicalReserveFor(metadataGrowthHeadroom); err != nil {
-			return err
-		}
-		for attempt := 0; attempt < 5; attempt++ {
-			code, codeErr := newFriendCode()
-			if codeErr != nil {
-				return codeErr
-			}
-			_, insertErr := tx.ExecContext(r.Context(),
-				"INSERT INTO accounts (id, display_name, friend_code, recovery_hash, created_at) VALUES (?, ?, ?, ?, ?)",
-				accountID, *req.DisplayName, code, recoveryHash, now)
-			if insertErr != nil {
-				if isFriendCodeCollision(insertErr) {
-					continue
-				}
-				return insertErr
-			}
-			insertedModeration := false
-			for attempt := 0; attempt < 5; attempt++ {
-				ref, refErr := newReportRef()
-				if refErr != nil {
-					return refErr
-				}
-				_, modErr := tx.ExecContext(r.Context(),
-					"INSERT INTO account_moderation (account_id, report_ref) VALUES (?, ?)",
-					accountID, ref)
-				if modErr == nil {
-					insertedModeration = true
-					break
-				}
-				if isReportRefCollision(modErr) {
-					continue
-				}
-				return modErr
-			}
-			if !insertedModeration {
-				return unavailableError()
-			}
-			friendCode = code
-			break
-		}
-		if friendCode == "" {
-			return unavailableError()
-		}
-		if _, insertErr := tx.ExecContext(r.Context(),
-			"INSERT INTO devices (id, account_id, name, token_hash, issued_epoch, created_at, revoked_at) VALUES (?, ?, ?, ?, ?, ?, NULL)",
-			deviceID, accountID, *req.DeviceName, deviceHash, s.meta.RecoveryEpoch, now); insertErr != nil {
-			return insertErr
-		}
-		created = true
-		return nil
+		var err error
+		friendCode, err = s.createAccountTx(r.Context(), tx, accountID, deviceID, *req.DisplayName, *req.DeviceName, recoveryHash, deviceHash, s.meta.RecoveryEpoch, now)
+		return err
 	})
 	if writeErr != nil {
-		var apiErr *apiError
-		if errors.As(writeErr, &apiErr) {
-			s.writeError(w, r, writeErr)
-		} else {
-			s.log.Error("create account failed", slog.String("request_id", requestIDFrom(r)), slog.String("error", writeErr.Error()))
-			s.writeError(w, r, unavailableError())
-		}
+		s.writeTxError(w, r, "create account", writeErr)
 		return
 	}
-	if !created {
+	if friendCode == "" {
 		s.writeError(w, r, unavailableError())
 		return
 	}
@@ -194,6 +195,51 @@ func (s *Server) createAccount(w http.ResponseWriter, r *http.Request) {
 		RecoveryEpoch: s.meta.RecoveryEpoch,
 		FriendCode:    friendCode,
 	})
+}
+
+// recoverAccountTx verifies the recovery key inside the caller's
+// transaction, revokes every existing device, clears approvals made
+// by the account, and issues one new device, returning the account's
+// friend code.
+func (s *Server) recoverAccountTx(ctx context.Context, tx *sql.Tx, accountID, recoveryKey, deviceID, deviceName string, deviceHash []byte, epoch string, now int64) (string, error) {
+	var storedHash []byte
+	var storedCode string
+	err := tx.QueryRowContext(ctx,
+		"SELECT recovery_hash, friend_code FROM accounts WHERE id = ?", accountID).Scan(&storedHash, &storedCode)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", newAPIError(http.StatusUnauthorized, "account_not_recoverable", "account is not recoverable", false)
+	}
+	if err != nil {
+		return "", err
+	}
+	stored := storedHash
+	candidate := secretDigest("portemon-recovery-key-v1", recoveryKey)
+	if len(stored) != len(candidate) || subtle.ConstantTimeCompare(stored, candidate) != 1 {
+		return "", invalidCredentialsError()
+	}
+	// A banned account cannot mint a replacement credential;
+	// a missing moderation row fails closed the same way.
+	if eligibleErr := requireModerationEligibleTx(ctx, tx, accountID); eligibleErr != nil {
+		return "", eligibleErr
+	}
+	friendCode := storedCode
+	// Recovery replaces credentials under only the small
+	// emergency budget; it is never discretionary growth.
+	if err := s.checkEmergencyReserve(); err != nil {
+		return "", err
+	}
+	if _, execErr := tx.ExecContext(ctx,
+		"UPDATE devices SET revoked_at = ? WHERE account_id = ? AND revoked_at IS NULL", now, accountID); execErr != nil {
+		return "", execErr
+	}
+	if _, execErr := tx.ExecContext(ctx,
+		"DELETE FROM pairings WHERE approved_account_id = ? AND state = 'approved'", accountID); execErr != nil {
+		return "", execErr
+	}
+	if execErr := insertDeviceTx(ctx, tx, deviceID, accountID, deviceName, deviceHash, epoch, now); execErr != nil {
+		return "", execErr
+	}
+	return friendCode, nil
 }
 
 // recoverAccount revokes every existing device, clears approvals made
@@ -222,60 +268,12 @@ func (s *Server) recoverAccount(w http.ResponseWriter, r *http.Request) {
 	deviceID := uuid.New().String()
 	now := time.Now().Unix()
 	var friendCode string
-	var resultErr error
 	unlock := s.lockIdentity()
 	defer unlock()
 	writeErr := store.Write(r.Context(), s.db, func(tx *sql.Tx) error {
-		var storedHash []byte
-		var storedCode string
-		err := tx.QueryRowContext(r.Context(),
-			"SELECT recovery_hash, friend_code FROM accounts WHERE id = ?", *req.AccountID).Scan(&storedHash, &storedCode)
-		if errors.Is(err, sql.ErrNoRows) {
-			resultErr = newAPIError(http.StatusUnauthorized, "account_not_recoverable", "account is not recoverable", false)
-			return resultErr
-		}
-		if err != nil {
-			return err
-		}
-		stored := storedHash
-		candidate := secretDigest("portemon-recovery-key-v1", *req.RecoveryKey)
-		if len(stored) != len(candidate) || subtle.ConstantTimeCompare(stored, candidate) != 1 {
-			resultErr = invalidCredentialsError()
-			return resultErr
-		}
-		// A banned account cannot mint a replacement credential;
-		// a missing moderation row fails closed the same way.
-		if eligibleErr := requireModerationEligibleTx(r.Context(), tx, *req.AccountID); eligibleErr != nil {
-			if typed, raw := deviceValidityErr(eligibleErr); raw != nil {
-				return raw
-			} else if typed != nil {
-				resultErr = typed
-				return resultErr
-			}
-		}
-		friendCode = storedCode
-		// Recovery replaces credentials under only the small
-		// emergency budget; it is never discretionary growth.
-		if err := s.checkEmergencyReserve(); err != nil {
-			var apiErr *apiError
-			if errors.As(err, &apiErr) {
-				resultErr = apiErr
-				return resultErr
-			}
-			return err
-		}
-		if _, execErr := tx.ExecContext(r.Context(),
-			"UPDATE devices SET revoked_at = ? WHERE account_id = ? AND revoked_at IS NULL", now, *req.AccountID); execErr != nil {
-			return execErr
-		}
-		if _, execErr := tx.ExecContext(r.Context(),
-			"DELETE FROM pairings WHERE approved_account_id = ? AND state = 'approved'", *req.AccountID); execErr != nil {
-			return execErr
-		}
-		_, execErr := tx.ExecContext(r.Context(),
-			"INSERT INTO devices (id, account_id, name, token_hash, issued_epoch, created_at, revoked_at) VALUES (?, ?, ?, ?, ?, ?, NULL)",
-			deviceID, *req.AccountID, *req.DeviceName, deviceHash, s.meta.RecoveryEpoch, now)
-		return execErr
+		var err error
+		friendCode, err = s.recoverAccountTx(r.Context(), tx, *req.AccountID, *req.RecoveryKey, deviceID, *req.DeviceName, deviceHash, s.meta.RecoveryEpoch, now)
+		return err
 	})
 	// Recovery revokes every old device in this transaction;
 	// close any presence bound to them under the same gate.
@@ -284,26 +282,11 @@ func (s *Server) recoverAccount(w http.ResponseWriter, r *http.Request) {
 	}
 	unlock()
 	if writeErr != nil {
-		if resultErr != nil {
-			s.writeError(w, r, resultErr)
-		} else {
-			var apiErr *apiError
-			if errors.As(writeErr, &apiErr) {
-				s.writeError(w, r, writeErr)
-			} else {
-				s.log.Error("recover account failed", slog.String("request_id", requestIDFrom(r)), slog.String("error", writeErr.Error()))
-				s.writeError(w, r, unavailableError())
-			}
-		}
+		s.writeTxError(w, r, "recover account", writeErr)
 		return
 	}
-	s.writeJSON(w, r, http.StatusOK, credentialResponse{
-		AccountID:     *req.AccountID,
-		DeviceID:      deviceID,
-		DeviceToken:   deviceToken,
-		RecoveryEpoch: s.meta.RecoveryEpoch,
-		FriendCode:    friendCode,
-	})
+	s.writeJSON(w, r, http.StatusOK, credentialResponseFor(
+		*req.AccountID, deviceID, deviceToken, s.meta.RecoveryEpoch, friendCode))
 }
 
 func (s *Server) getAccount(w http.ResponseWriter, r *http.Request) {
@@ -389,31 +372,25 @@ func (s *Server) revokeDevice(w http.ResponseWriter, r *http.Request, deviceID s
 	}
 	now := time.Now().Unix()
 	found := false
-	var resultErr error
 	unlock := s.lockIdentity()
 	defer unlock()
 	writeErr := store.Write(r.Context(), s.db, func(tx *sql.Tx) error {
 		// The caller's own credential must still be valid inside
 		// this transaction; a stale principal cannot revoke.
-		if typed, raw := deviceValidityErr(requireDeviceValidTx(r.Context(), tx, p, s.meta.RecoveryEpoch)); raw != nil {
-			return raw
-		} else if typed != nil {
-			resultErr = typed
-			return resultErr
+		if err := requireDeviceValidTx(r.Context(), tx, p, s.meta.RecoveryEpoch); err != nil {
+			return err
 		}
 		var owner string
 		err := tx.QueryRowContext(r.Context(),
 			"SELECT account_id FROM devices WHERE id = ?", deviceID).Scan(&owner)
 		if errors.Is(err, sql.ErrNoRows) {
-			resultErr = notFoundError()
-			return resultErr
+			return notFoundError()
 		}
 		if err != nil {
 			return err
 		}
 		if owner != p.accountID {
-			resultErr = notFoundError()
-			return resultErr
+			return notFoundError()
 		}
 		found = true
 		_, execErr := tx.ExecContext(r.Context(),
@@ -427,12 +404,7 @@ func (s *Server) revokeDevice(w http.ResponseWriter, r *http.Request, deviceID s
 	}
 	unlock()
 	if writeErr != nil {
-		if resultErr != nil {
-			s.writeError(w, r, resultErr)
-		} else {
-			s.log.Error("revoke device failed", slog.String("request_id", requestIDFrom(r)), slog.String("error", writeErr.Error()))
-			s.writeError(w, r, unavailableError())
-		}
+		s.writeTxError(w, r, "revoke device", writeErr)
 		return
 	}
 	if !found {

@@ -86,8 +86,10 @@ func TestGTSHistoryPageRespectsResponseByteCap(t *testing.T) {
 	playthroughID := seedHistoryPlaythrough(t, h, owner)
 
 	// Canonical decisions at the largest encodable shape (two
-	// maximum-size records): each is ~44 KiB, so the 256 KiB
-	// page cap fits five per page.
+	// maximum-size records): each is ~44 KiB, so several fit
+	// under the 256 KiB page cap but not all eight. The exact
+	// split point is an encoding-size detail; the invariant is
+	// that the cap splits the page and the cursor resumes it.
 	raw := bytes.Repeat([]byte("h"), 16384)
 	mon := &gtsMonWire{
 		MonSchema: tradeRecordSchema,
@@ -123,26 +125,30 @@ func TestGTSHistoryPageRespectsResponseByteCap(t *testing.T) {
 	if len(data) > maxOutcomeBodyLimit {
 		t.Fatalf("capped page body = %d bytes, over the %d cap", len(data), maxOutcomeBodyLimit)
 	}
-	if len(page.Entries) != 5 {
-		t.Fatalf("capped page entries = %d, want 5 fitting under the body cap (body %d bytes)", len(page.Entries), len(data))
+	firstPage := len(page.Entries)
+	if firstPage == 0 || firstPage >= total {
+		t.Fatalf("capped page entries = %d, want a strict split of %d (body %d bytes)", firstPage, total, len(data))
 	}
 	for i, entry := range page.Entries {
 		if entry.ResultingTradeSeq != strconv.Itoa(i+1) {
 			t.Fatalf("capped page entry %d seq = %q, want %d", i, entry.ResultingTradeSeq, i+1)
 		}
 	}
-	if page.NextAfter == nil || *page.NextAfter != "5" {
-		t.Fatalf("capped page next_after = %v, want \"5\"", page.NextAfter)
+	if page.NextAfter == nil || *page.NextAfter != strconv.Itoa(firstPage) {
+		t.Fatalf("capped page next_after = %v, want %q", page.NextAfter, strconv.Itoa(firstPage))
 	}
 
-	status, data, page = gtsTransfers(t, h, owner.DeviceToken, playthroughID, "?after=5&limit=50")
+	status, data, page = gtsTransfers(t, h, owner.DeviceToken, playthroughID, "?after="+strconv.Itoa(firstPage)+"&limit=50")
 	expectStatus(t, "page after cap", status, http.StatusOK, data)
-	if len(page.Entries) != 3 {
-		t.Fatalf("after-cap page entries = %d, want the remaining 3 (body %d bytes)", len(page.Entries), len(data))
+	if len(page.Entries) != total-firstPage {
+		t.Fatalf("after-cap page entries = %d, want the remaining %d (body %d bytes)", len(page.Entries), total-firstPage, len(data))
+	}
+	if len(data) > maxOutcomeBodyLimit {
+		t.Fatalf("after-cap page body = %d bytes, over the %d cap", len(data), maxOutcomeBodyLimit)
 	}
 	for i, entry := range page.Entries {
-		if entry.ResultingTradeSeq != strconv.Itoa(i+6) {
-			t.Fatalf("after-cap entry %d seq = %q, want %d", i, entry.ResultingTradeSeq, i+6)
+		if entry.ResultingTradeSeq != strconv.Itoa(firstPage+i+1) {
+			t.Fatalf("after-cap entry %d seq = %q, want %d", i, entry.ResultingTradeSeq, firstPage+i+1)
 		}
 	}
 	if page.NextAfter != nil {
@@ -210,10 +216,12 @@ func TestGTSHistoryCorruptionFailsClosed(t *testing.T) {
 			headAt: 3,
 		},
 	}
+	// One boot serves every case: each seeds its own playthrough,
+	// so the corrupt rows stay isolated per subtest.
+	h := startSvc(t, t.TempDir(), nil)
+	owner := mustCreateAccount(t, h, "HistCorrupt", "hist-corrupt-phone")
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			h := startSvc(t, t.TempDir(), nil)
-			owner := mustCreateAccount(t, h, "HistCorrupt", "hist-corrupt-phone")
 			playthroughID := seedHistoryPlaythrough(t, h, owner)
 			tc.seed(t, h, owner, playthroughID)
 			setHistoryHead(t, h, owner.AccountID, playthroughID, tc.headAt)

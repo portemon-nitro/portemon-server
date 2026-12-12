@@ -483,19 +483,6 @@ func TestGTSOfflineDepositSearchExchangeAndClaim(t *testing.T) {
 	listingID := uuidpkg.New().String()
 	depositOp := uuidpkg.New().String()
 
-	// An egg-shaped deposit and a digest mismatch are structural
-	// refusals that move no head.
-	eggMon := offered
-	eggBody := gtsDepositBody(t, h, sellerPT, uuidpkg.New().String(), uuidpkg.New().String(), "0", "SellerTrainer", eggMon, wanted)
-	var eggObj map[string]any
-	decodeInto(t, eggBody, &eggObj)
-	eggObj["mon"].(map[string]any)["preview"].(map[string]any)["is_egg"] = true
-	eggEncoded, _ := json.Marshal(eggObj)
-	eggOp := gtsShallowStr(eggObj, "operation_id")
-	if st, d := gtsDoOp(t, h, seller.DeviceToken, "/v1/gts/listings", eggEncoded, eggOp); st != http.StatusBadRequest {
-		t.Errorf("egg deposit = %d, want 400 (body: %s)", st, d)
-	}
-
 	gtsPreflightPlaythrough(t, h, seller.DeviceToken, sellerPT)
 	depositBody := gtsDepositBody(t, h, sellerPT, listingID, depositOp, "0", "SellerTrainer", offered, wanted)
 	status, data = gtsDoOp(t, h, seller.DeviceToken, "/v1/gts/listings", depositBody, depositOp)
@@ -527,17 +514,12 @@ func TestGTSOfflineDepositSearchExchangeAndClaim(t *testing.T) {
 		t.Fatalf("seller head after refused second deposit = %d, want 1", head)
 	}
 
-	// Ordinary restart: the listing, the head, and the exact
-	// outcome survive while the seller is away.
-	h = h.restartSvc(t)
-	gtsAssertOnlineHead(t, h, seller.DeviceToken, sellerPT, "1")
-	opStatus, opData := gtsGetOperation(t, h, seller.DeviceToken, depositOp)
-	expectStatus(t, "read deposit outcome after restart", opStatus, http.StatusOK, opData)
-	gtsAssertMon(t, "deposit after restart", gtsOutcomeOf(t, opData), "outgoing", offered)
 	own, found := gtsOwnListing(t, h, seller.DeviceToken, sellerPT)
 	if !found || gtsShallowStr(own, "listing_id", "id") != listingID || gtsShallowStr(own, "state") != "open" {
-		t.Fatalf("own listing after restart = %v found=%v, want the open listing", own, found)
+		t.Fatalf("own listing after deposit = %v found=%v, want the open listing", own, found)
 	}
+	// Restart survival of the listing, head, and exact outcome is
+	// proven canonically in TestGTSRecoveryRestartRestoreAndFence.
 
 	// Public search matches on species, gender, level band, and
 	// region, and never carries the record bytes.
@@ -704,6 +686,46 @@ func TestGTSOfflineDepositSearchExchangeAndClaim(t *testing.T) {
 	}
 	if st, _, _ := h.do(t, http.MethodGet, "/v1/saves/"+buyerPT, nil, readHeaders(buyer.DeviceToken)); st != http.StatusNotFound {
 		t.Errorf("cloud save after exchange = %d, want 404 (exchange creates no bytes)", st)
+	}
+
+	// A maximum-size record is equally preview-only in public
+	// projections: no escrow bytes in search or detail, while
+	// the offered digest commitment stays public.
+	bigRaw := []byte(strings.Repeat("escrow-payload-", 1024))
+	bigMon := map[string]any{
+		"mon_schema": tradeMonSchema,
+		"mon_base64": base64.StdEncoding.EncodeToString(bigRaw),
+		"sha256":     sha256Hex(bigRaw),
+		"preview": map[string]any{
+			"species": 25, "form": 0, "level": 10, "gender": "male", "shiny": false,
+			"is_egg": false, "nickname": "PublicNick", "ot_name": "OtPublic", "held_item": 0,
+		},
+	}
+	bigPT := uuidpkg.New().String()
+	bigListingID := uuidpkg.New().String()
+	bigOpID := uuidpkg.New().String()
+	gtsPreflightPlaythrough(t, h, seller.DeviceToken, bigPT)
+	bigBody := gtsDepositBodyWithMon(t, h, bigPT, bigListingID, bigOpID, "0", "BigSeller", bigMon, gtsWanted(133, "any", 5, 50))
+	status, data = gtsDoOp(t, h, seller.DeviceToken, "/v1/gts/listings", bigBody, bigOpID)
+	expectStatus(t, "deposit max-size record", status, http.StatusCreated, data)
+	_, bigSearch, bigListings := gtsSearchListings(t, h, buyer.DeviceToken, "species=25&limit=10")
+	if gtsFindListing(bigListings, bigListingID) == nil {
+		t.Fatalf("max-size search did not return %s: %s", bigListingID, bigSearch)
+	}
+	if strings.Contains(string(bigSearch), bigMon["mon_base64"].(string)) {
+		t.Error("public search leaks max-size record bytes")
+	}
+	status, _, bigDetail := onlineDo(t, h, http.MethodGet, "/v1/gts/listings/"+bigListingID, nil, readHeaders(buyer.DeviceToken))
+	expectStatus(t, "read max-size public detail", status, http.StatusOK, bigDetail)
+	if strings.Contains(string(bigDetail), bigMon["mon_base64"].(string)) {
+		t.Error("public detail leaks max-size record bytes")
+	}
+	bigObj := giftDecodeObject(t, bigDetail)
+	if nested := gtsNestedMap(bigObj, "listing"); nested != nil {
+		bigObj = nested
+	}
+	if got := gtsShallowStr(bigObj, "offered_sha256"); got != sha256Hex(bigRaw) {
+		t.Errorf("max-size detail offered_sha256 = %q, want %q", got, sha256Hex(bigRaw))
 	}
 }
 

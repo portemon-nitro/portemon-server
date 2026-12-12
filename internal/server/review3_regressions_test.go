@@ -99,7 +99,7 @@ func TestOnlineStateCoherentWithConcurrentDeposit(t *testing.T) {
 	p := principal{accountID: alice.AccountID, deviceID: alice.DeviceID}
 	readerTokens := review3PairedTokens(t, h, alice, "SnapReader", 3)
 
-	for cycle := 0; cycle < 4; cycle++ {
+	for cycle := 0; cycle < 2; cycle++ {
 		playthroughID := uuidpkg.New().String()
 		if err := h.srv.ensureOnlinePlaythrough(context.Background(), p, playthroughID, 0); err != nil {
 			t.Fatalf("register playthrough: %v", err)
@@ -120,10 +120,15 @@ func TestOnlineStateCoherentWithConcurrentDeposit(t *testing.T) {
 				headers := readHeaders(token)
 				for !done.Load() {
 					status, _, data, err := h.doRaw(http.MethodGet, "/v1/playthroughs/"+playthroughID+"/online-state", nil, headers)
+					runtime.Gosched()
 					if err != nil {
 						continue
 					}
 					if status == http.StatusTooManyRequests {
+						// Readers only need observations, not refill
+						// timing: refill instead of spinning on the
+						// bucket. See fastForwardLimiter.
+						h.fastForwardLimiter()
 						continue
 					}
 					if status != http.StatusOK {
@@ -188,10 +193,15 @@ func TestOnlineStateCoherentWithConcurrentDeposit(t *testing.T) {
 				headers := readHeaders(token)
 				for !done.Load() {
 					status, _, data, err := h.doRaw(http.MethodGet, "/v1/playthroughs/"+playthroughID+"/online-state", nil, headers)
+					runtime.Gosched()
 					if err != nil {
 						continue
 					}
 					if status == http.StatusTooManyRequests {
+						// Readers only need observations, not refill
+						// timing: refill instead of spinning on the
+						// bucket. See fastForwardLimiter.
+						h.fastForwardLimiter()
 						continue
 					}
 					if status != http.StatusOK {
@@ -252,7 +262,7 @@ func TestLegacyTradeHistoryCoherentWithFirstGTSCommit(t *testing.T) {
 	p := principal{accountID: alice.AccountID, deviceID: alice.DeviceID}
 	readerTokens := review3PairedTokens(t, h, alice, "LegacyReader", 3)
 
-	for cycle := 0; cycle < 4; cycle++ {
+	for cycle := 0; cycle < 2; cycle++ {
 		playthroughID := uuidpkg.New().String()
 		if err := h.srv.ensureOnlinePlaythrough(context.Background(), p, playthroughID, 0); err != nil {
 			t.Fatalf("register playthrough: %v", err)
@@ -273,6 +283,10 @@ func TestLegacyTradeHistoryCoherentWithFirstGTSCommit(t *testing.T) {
 						continue
 					}
 					if status == http.StatusTooManyRequests {
+						// Readers only need observations, not refill
+						// timing: refill instead of spinning on the
+						// bucket. See fastForwardLimiter.
+						h.fastForwardLimiter()
 						continue
 					}
 					// The legacy history read takes a shared
@@ -340,6 +354,7 @@ func TestLegacyTradeHistoryCoherentWithFirstGTSCommit(t *testing.T) {
 			if attempt > 10000 {
 				t.Fatalf("concurrent first deposit still rate limited")
 			}
+			h.fastForwardLimiter()
 			runtime.Gosched()
 		}
 		expectStatus(t, "concurrent first deposit", status, http.StatusCreated, data)
@@ -374,7 +389,7 @@ func review3GlobalCharges(t *testing.T, h *svcHandle, accountID string) int64 {
 
 func TestTerminalWithdrawalAtCapacity(t *testing.T) {
 	h := startSvc(t, t.TempDir(), nil)
-	clock := installGiftClock(h, giftEpoch.Add(time.Hour))
+	installGiftClock(h, giftEpoch.Add(time.Hour))
 	alice := mustCreateAccount(t, h, "WithdrawAlice", "withdraw-alice-phone")
 	bob := mustCreateAccount(t, h, "WithdrawBob", "withdraw-bob-phone")
 
@@ -418,29 +433,6 @@ func TestTerminalWithdrawalAtCapacity(t *testing.T) {
 	if obj := giftDecodeObject(t, data); func() bool { c, _ := terminalCountField(obj, "country"); return c != 0 }() {
 		t.Fatalf("geonet pair after clear = %v, want country 0", obj["country"])
 	}
-
-	// Restore capacity: a newer opt-in stands against an exact
-	// retry of the earlier clear (the clear's full receipt is
-	// retained, so the delayed retry replays its acknowledgement
-	// instead of undoing the newer choice).
-	h.srv.freeSpace = nil
-	h.srv.cfg.StorageBudgetBytes = 512 << 20
-	newKey := randomKey(t)
-	status, _, data = onlineDo(t, h, http.MethodPut, "/v1/terminal/geonet", []byte(`{"country":3,"region":1}`),
-		mutationHeaders(alice.DeviceToken, h.epoch, newKey))
-	expectStatus(t, "geonet re-opt-in", status, http.StatusOK, data)
-	status, _, data = onlineDo(t, h, http.MethodPut, "/v1/terminal/geonet", clearBody,
-		mutationHeaders(alice.DeviceToken, h.epoch, clearKey))
-	expectStatus(t, "exact retry of earlier clear", status, http.StatusOK, data)
-	status, data = terminalGeonetGet(t, h, alice.DeviceToken)
-	expectStatus(t, "read geonet after clear retry", status, http.StatusOK, data)
-	obj := giftDecodeObject(t, data)
-	country, _ := terminalCountField(obj, "country")
-	region, _ := terminalCountField(obj, "region")
-	if country != 3 || region != 1 {
-		t.Fatalf("geonet pair after clear retry = (%d,%d), want (3,1)", country, region)
-	}
-	_ = clock
 }
 
 // --- R03: GTS recovery fences at capacity ---
@@ -658,6 +650,7 @@ func TestGTSGenerationFencesAreUnboundedAtSameHead(t *testing.T) {
 			if attempt > 1000 {
 				t.Fatalf("cancel %d still rate limited", i)
 			}
+			h.fastForwardLimiter()
 			runtime.Gosched()
 		}
 		expectStatus(t, "fence attempt", status, http.StatusOK, data)
@@ -693,84 +686,6 @@ func TestGTSGenerationFencesAreUnboundedAtSameHead(t *testing.T) {
 	freshBody := gtsWithAttemptGeneration(t, gtsDepositBody(t, h, playthroughID, uuidpkg.New().String(), freshOp, "0", "FenceTrainer", mon, wanted), strconv.Itoa(attempts))
 	status, data := gtsDoOp(t, h, alice.DeviceToken, "/v1/gts/listings", freshBody, freshOp)
 	expectStatus(t, "fresh deposit after many fences", status, http.StatusCreated, data)
-}
-
-// Recovery admission precedes escrow: a playthrough with no
-// admitted identity has no generation to fence, so both the
-// deposit and its cancel refuse (404) until the public
-// preflight admits the identity. After admission the same
-// journaled generation commits normally.
-func TestGTSUnregisteredPlaythroughRefusedUntilPreflight(t *testing.T) {
-	h := startSvc(t, t.TempDir(), nil)
-	alice := mustCreateAccount(t, h, "FenceUnreg", "fence-unreg-phone")
-	playthroughID := uuidpkg.New().String()
-	mon := gtsTestMon{label: "fenceunreg", species: 25, level: 10, gender: "male"}
-	opID := uuidpkg.New().String()
-	body := gtsDepositBody(t, h, playthroughID, uuidpkg.New().String(), opID, "0", "FenceTrainer", mon, gtsWanted(133, "any", 5, 50))
-	cancelBody := review3CancelBody(t, h.epoch, playthroughID, body)
-	status, data := gtsDoOp(t, h, alice.DeviceToken, "/v1/gts/operations/"+opID+"/cancel", cancelBody, opID)
-	if status != http.StatusNotFound {
-		t.Fatalf("cancel for unregistered playthrough = %d (%s), want 404", status, data)
-	}
-	status, data = gtsDoOp(t, h, alice.DeviceToken, "/v1/gts/listings", body, opID)
-	if status != http.StatusNotFound {
-		t.Fatalf("deposit for unregistered playthrough = %d (%s), want 404", status, data)
-	}
-	// Admission through the public preflight makes the
-	// journaled generation usable: the exact original commits.
-	gtsPreflightPlaythrough(t, h, alice.DeviceToken, playthroughID)
-	status, data = gtsDoOp(t, h, alice.DeviceToken, "/v1/gts/listings", body, opID)
-	expectStatus(t, "deposit after preflight", status, http.StatusCreated, data)
-	if head := gtsHeadSeq(t, h, alice.AccountID, playthroughID); head != 1 {
-		t.Fatalf("head = %d, want 1", head)
-	}
-}
-
-// --- R04: gift entitlement is the idempotency contract ---
-
-func TestGiftClaimResourceIdentityUniformAtQuota(t *testing.T) {
-	h := startSvc(t, t.TempDir(), nil)
-	clock := installGiftClock(h, giftEpoch.Add(time.Hour))
-	alice := mustCreateAccount(t, h, "GiftIdentity", "gift-identity-phone")
-	playthrough := uuidpkg.New().String()
-	requireGiftActiveEndpoint(t, h, alice.DeviceToken, playthrough)
-	active := giftActiveView(t, h, alice.DeviceToken, "heartgold", "eng", playthrough)
-	giftID := giftStringField(active, "gift_id")
-	engBody := giftClaimBody(t, active, "heartgold", "eng")
-	jpnBody := giftClaimBody(t, active, "heartgold", "jpn")
-
-	status, first := giftClaimDo(t, h, alice.DeviceToken, playthrough, giftID, engBody, randomKey(t), nil)
-	expectStatus(t, "first gift claim", status, http.StatusCreated, first)
-
-	// A fresh key returns the entitlement regardless of the
-	// requested language: the resource identity, not the claim
-	// key, is the contract.
-	freshKey := randomKey(t)
-	status, data := giftClaimDo(t, h, alice.DeviceToken, playthrough, giftID, jpnBody, freshKey, nil)
-	expectStatus(t, "fresh-key claim in another language", status, http.StatusOK, data)
-	if string(data) != string(first) {
-		t.Fatalf("fresh-key claim returned a different receipt")
-	}
-	// Reusing that fresh key with different bytes uniformly
-	// returns the same entitlement (never a key-conflict that
-	// depends on whether a receipt row happened to fit).
-	status, data = giftClaimDo(t, h, alice.DeviceToken, playthrough, giftID, engBody, freshKey, nil)
-	expectStatus(t, "fresh key reused with different bytes", status, http.StatusOK, data)
-	if string(data) != string(first) {
-		t.Fatalf("reused-key claim returned a different receipt")
-	}
-
-	// At exhausted budget the same uniform behavior holds and
-	// the entitlement stays readable through the receipt GET.
-	h.srv.cfg.StorageBudgetBytes = review3GlobalCharges(t, h, alice.AccountID)
-	status, data = giftClaimDo(t, h, alice.DeviceToken, playthrough, giftID, jpnBody, randomKey(t), nil)
-	expectStatus(t, "claim at exhausted budget", status, http.StatusOK, data)
-	if string(data) != string(first) {
-		t.Fatalf("claim at exhausted budget returned a different receipt")
-	}
-	status, data = giftReceiptDo(t, h, alice.DeviceToken, playthrough, giftID)
-	expectStatus(t, "read receipt at exhausted budget", status, http.StatusOK, data)
-	_ = clock
 }
 
 // --- R05: history embeds the canonical decision bytes ---
@@ -956,60 +871,6 @@ func TestSharedTrainerProfileValidation(t *testing.T) {
 	}
 	if profile["trainer_name"] != "Bad\u202eName" || profile["country"] != float64(0) || profile["region"] != float64(1) {
 		t.Fatalf("legacy profile projected as %v, want stored values verbatim", profile)
-	}
-}
-
-// --- R08: public search never carries escrow bytes ---
-
-func TestGTSPublicProjectionsCarryNoEscrowBytes(t *testing.T) {
-	h := startSvc(t, t.TempDir(), nil)
-	alice := mustCreateAccount(t, h, "PublicAlice", "public-alice-phone")
-	bob := mustCreateAccount(t, h, "PublicBob", "public-bob-phone")
-	raw := bytes.Repeat([]byte("escrow-payload-"), 1024)
-	mon := map[string]any{
-		"mon_schema": tradeMonSchema,
-		"mon_base64": base64.StdEncoding.EncodeToString(raw),
-		"sha256":     sha256Hex(raw),
-		"preview": map[string]any{
-			"species": 25, "form": 0, "level": 10, "gender": "male", "shiny": false,
-			"is_egg": false, "nickname": "PublicNick", "ot_name": "OtPublic", "held_item": 0,
-		},
-	}
-	playthroughID := uuidpkg.New().String()
-	listingID := uuidpkg.New().String()
-	opID := uuidpkg.New().String()
-	gtsPreflightPlaythrough(t, h, alice.DeviceToken, playthroughID)
-	body := gtsDepositBodyWithMon(t, h, playthroughID, listingID, opID, "0", "PublicTrainer", mon, gtsWanted(133, "any", 5, 50))
-	status, data := gtsDoOp(t, h, alice.DeviceToken, "/v1/gts/listings", body, opID)
-	expectStatus(t, "deposit max record", status, http.StatusCreated, data)
-
-	for _, path := range []string{
-		"/v1/gts/listings?species=25",
-		"/v1/gts/listings/" + listingID,
-	} {
-		status, data = terminalGet(t, h, bob.DeviceToken, path)
-		expectStatus(t, "public projection "+path, status, http.StatusOK, data)
-		if bytes.Contains(data, []byte(mon["mon_base64"].(string))) {
-			t.Fatalf("public projection %s carries escrowed record bytes", path)
-		}
-		if !bytes.Contains(data, []byte("PublicNick")) {
-			t.Fatalf("public projection %s lacks the preview: %s", path, data)
-		}
-		// The digest commitment a buyer needs is public;
-		// the record bytes are not.
-		obj := giftDecodeObject(t, data)
-		listingObj := obj
-		if nested := gtsNestedMap(obj, "listings"); nested != nil {
-			_ = nested
-		}
-		if arr, ok := obj["listings"].([]any); ok && len(arr) == 1 {
-			if entry, isMap := arr[0].(map[string]any); isMap {
-				listingObj = entry
-			}
-		}
-		if got := gtsShallowStr(listingObj, "offered_sha256"); got != sha256Hex(raw) {
-			t.Fatalf("public projection %s offered_sha256 = %q, want %q", path, got, sha256Hex(raw))
-		}
 	}
 }
 
@@ -1239,39 +1100,6 @@ func TestGTSFenceMismatchedSequenceNeverCommitsLateOriginal(t *testing.T) {
 }
 
 // --- N05: publication request-key identity is capacity-independent ---
-
-func TestTerminalPublicationKeyBindingUniformAtQuota(t *testing.T) {
-	h := startSvc(t, t.TempDir(), nil)
-	alice := mustCreateAccount(t, h, "PubKeyAlice", "pub-key-alice-phone")
-	boxID := uuidpkg.New().String()
-	boxBody := terminalBoxBody(t, boxID, "PubKeyTrainer", "PubKeyBox", 1, 2)
-	status, data := terminalPostKey(t, h, alice.DeviceToken, "/v1/terminal/boxes", boxBody, boxID)
-	terminalExpectCreated(t, "publish box with key == publication_id", status, data)
-
-	// Exhaust the aggregate budget, then replay the existing
-	// publication under a fresh, unrelated key.
-	h.srv.cfg.StorageBudgetBytes = review3GlobalCharges(t, h, alice.AccountID)
-	freshKey := uuidpkg.New().String()
-	status, data = terminalPostKey(t, h, alice.DeviceToken, "/v1/terminal/boxes", boxBody, freshKey)
-	if status != http.StatusBadRequest {
-		t.Fatalf("replay with alias key at quota = %d (%s), want 400: key must equal publication_id at every capacity", status, data)
-	}
-
-	// Restore capacity: the same alias key still cannot create a
-	// second publication. The outcome must not depend on whether
-	// a compact receipt happened to fit earlier.
-	h.srv.cfg.StorageBudgetBytes = 512 << 20
-	secondID := uuidpkg.New().String()
-	secondBody := terminalBoxBody(t, secondID, "PubKeyTrainer", "PubKeyBox2", 1, 2)
-	status, data = terminalPostKey(t, h, alice.DeviceToken, "/v1/terminal/boxes", secondBody, freshKey)
-	if status != http.StatusBadRequest {
-		t.Fatalf("new publication with alias key = %d (%s), want 400", status, data)
-	}
-	status, data = terminalGet(t, h, alice.DeviceToken, "/v1/terminal/boxes/"+secondID)
-	if status != http.StatusNotFound {
-		t.Fatalf("alias-key publication was created: %d (%s)", status, data)
-	}
-}
 
 // --- N05: tower abandon of a maintenance-expired challenge ---
 

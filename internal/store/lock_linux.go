@@ -53,11 +53,11 @@ func acquireFileLock(dataDir, name, label string) (io.Closer, error) {
 		return nil, fmt.Errorf("store: open %s lock: %w", label, err)
 	}
 	if err := unix.Flock(int(file.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
-		if closeErr := file.Close(); closeErr != nil {
-			return nil, fmt.Errorf("store: lock %s file: %w (close: %w)", label, err, closeErr)
-		}
 		if errors.Is(err, unix.EWOULDBLOCK) {
 			return nil, ErrLockHeld
+		}
+		if closeErr := file.Close(); closeErr != nil {
+			return nil, fmt.Errorf("store: lock %s file: %w (close: %w)", label, err, closeErr)
 		}
 		return nil, fmt.Errorf("store: lock %s file: %w", label, err)
 	}

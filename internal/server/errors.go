@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"net/http"
 )
 
@@ -73,4 +74,16 @@ func asAPIError(err error) *apiError {
 		return unavailableError()
 	}
 	return internalError()
+}
+
+// writeTxError writes a typed apiError as-is; a raw store.Write
+// failure is logged and mapped to the sanitized unavailable error.
+func (s *Server) writeTxError(w http.ResponseWriter, r *http.Request, op string, err error) {
+	var apiErr *apiError
+	if errors.As(err, &apiErr) {
+		s.writeError(w, r, err)
+		return
+	}
+	s.log.Error(op+" failed", slog.String("request_id", requestIDFrom(r)), slog.String("error", err.Error()))
+	s.writeError(w, r, unavailableError())
 }

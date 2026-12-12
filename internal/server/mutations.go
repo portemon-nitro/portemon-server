@@ -137,7 +137,7 @@ func (s *Server) writeOnce(ctx context.Context, p principal, method, path, key s
 		if err := requireDeviceValidTx(ctx, tx, p, s.meta.RecoveryEpoch); err != nil {
 			return err
 		}
-		now := time.Now().Unix()
+		now := s.now().Unix()
 		cutoff := now - int64(receiptRetention/time.Second)
 		var storedHash []byte
 		var storedStatus int
@@ -259,22 +259,59 @@ func (s *Server) writeOnce(ctx context.Context, p principal, method, path, key s
 	return reply, nil
 }
 
+// sumChargeTx returns COALESCE(SUM(expr), 0) over table,
+// optionally restricted by where (which carries its own ?
+// placeholders bound from args). When chargeArg is non-nil it
+// binds the first ? in expr, ahead of any where args.
+func sumChargeTx(ctx context.Context, tx *sql.Tx, expr string, chargeArg any, table, where string, args ...any) (int64, error) {
+	query := "SELECT COALESCE(SUM(" + expr + "), 0) FROM " + table
+	if where != "" {
+		query += " " + where
+	}
+	queryArgs := make([]any, 0, len(args)+1)
+	if chargeArg != nil {
+		queryArgs = append(queryArgs, chargeArg)
+	}
+	queryArgs = append(queryArgs, args...)
+	var total int64
+	if err := tx.QueryRowContext(ctx, query, queryArgs...).Scan(&total); err != nil {
+		return 0, err
+	}
+	return total, nil
+}
+
+// countChargeTx returns COUNT(*) * chargeArg over table,
+// optionally restricted by where. It is the constant-charge
+// counterpart of sumChargeTx: for a fixed per-row charge it is
+// arithmetically identical to COALESCE(SUM(?), 0), including
+// zero for an empty set.
+func countChargeTx(ctx context.Context, tx *sql.Tx, chargeArg int64, table, where string, args ...any) (int64, error) {
+	query := "SELECT COUNT(*) * ? FROM " + table
+	if where != "" {
+		query += " " + where
+	}
+	queryArgs := make([]any, 0, len(args)+1)
+	queryArgs = append(queryArgs, chargeArg)
+	queryArgs = append(queryArgs, args...)
+	var total int64
+	if err := tx.QueryRowContext(ctx, query, queryArgs...).Scan(&total); err != nil {
+		return 0, err
+	}
+	return total, nil
+}
+
 // mutationReceiptChargesTx returns the durable charge of the
 // ordinary mutation receipts: the fixed per-row charge plus the
 // exact stored response bytes, for both the account and the
 // aggregate budget. (Rows written by older code with an empty
 // response charge only the fixed row charge.)
 func mutationReceiptChargesTx(ctx context.Context, tx *sql.Tx, accountID string) (int64, int64, error) {
-	const receiptCharge = "COALESCE(SUM(? + length(response)), 0)"
-	var accountBytes, globalBytes int64
-	if err := tx.QueryRowContext(ctx,
-		"SELECT "+receiptCharge+" FROM mutation_receipts WHERE account_id = ?",
-		int64(mutationReceiptChargeBytes), accountID).Scan(&accountBytes); err != nil {
+	accountBytes, err := sumChargeTx(ctx, tx, "? + length(response)", int64(mutationReceiptChargeBytes), "mutation_receipts", "WHERE account_id = ?", accountID)
+	if err != nil {
 		return 0, 0, err
 	}
-	if err := tx.QueryRowContext(ctx,
-		"SELECT "+receiptCharge+" FROM mutation_receipts",
-		int64(mutationReceiptChargeBytes)).Scan(&globalBytes); err != nil {
+	globalBytes, err := sumChargeTx(ctx, tx, "? + length(response)", int64(mutationReceiptChargeBytes), "mutation_receipts", "")
+	if err != nil {
 		return 0, 0, err
 	}
 	return accountBytes, globalBytes, nil
@@ -333,7 +370,7 @@ func (s *Server) receiptAdmissionTx(ctx context.Context, tx *sql.Tx, accountID s
 func (s *Server) runDurableCleanup() {
 	ctx, cancel := s.cleanupContext()
 	defer cancel()
-	now := time.Now().Unix()
+	now := s.now().Unix()
 	cutoff := now - int64(receiptRetention/time.Second)
 	stmts := []struct {
 		sql  string

@@ -124,11 +124,9 @@ func putSaveDo(t *testing.T, h *svcHandle, token, saveID, key string, body []byt
 		if status != http.StatusTooManyRequests {
 			return status, header, data
 		}
-		wait := time.Second
-		if secs, convErr := strconv.Atoi(header.Get("Retry-After")); convErr == nil && secs > 0 {
-			wait = time.Duration(secs) * time.Second
-		}
-		time.Sleep(wait)
+		// Incidental pacing only: refill the buckets instead of
+		// sleeping out the advertised delay. See fastForwardLimiter.
+		h.fastForwardLimiter()
 	}
 	t.Fatal("save upload still rate limited after retries")
 	return 0, nil, nil
@@ -184,18 +182,16 @@ func assertPayload(t *testing.T, view saveView, want []byte) {
 func deleteSaveDo(t *testing.T, h *svcHandle, token, saveID, key string, body []byte) (int, []byte) {
 	t.Helper()
 	for attempt := 0; attempt < 20; attempt++ {
-		status, header, data, err := h.doRaw(http.MethodDelete, "/v1/saves/"+saveID, body, saveHeaders(token, h.epoch, key))
+		status, _, data, err := h.doRaw(http.MethodDelete, "/v1/saves/"+saveID, body, saveHeaders(token, h.epoch, key))
 		if err != nil {
 			t.Fatalf("delete save: %v", err)
 		}
 		if status != http.StatusTooManyRequests {
 			return status, data
 		}
-		wait := time.Second
-		if secs, convErr := strconv.Atoi(header.Get("Retry-After")); convErr == nil && secs > 0 {
-			wait = time.Duration(secs) * time.Second
-		}
-		time.Sleep(wait)
+		// Incidental pacing only: refill the buckets instead of
+		// sleeping out the advertised delay. See fastForwardLimiter.
+		h.fastForwardLimiter()
 	}
 	t.Fatal("save delete still rate limited after retries")
 	return 0, nil

@@ -58,7 +58,11 @@ func TestTradeOutcomeReadsAreRateLimited(t *testing.T) {
 	alice := mustCreateAccount(t, h, "alice", "alice-phone")
 	path := "/v1/trades/" + uuidpkg.New().String()
 	sawRateLimited := false
-	for i := 0; i < 80 && !sawRateLimited; i++ {
+	// The command bucket bursts 30 (normalAllowedErr) and refills
+	// 2/s, so a 429 must arrive well within this bound; the
+	// generous cap tolerates burst raises without masking a
+	// removed limiter (which would loop to the cap and fail).
+	for i := 0; i < 300 && !sawRateLimited; i++ {
 		status, _, _ := h.do(t, http.MethodGet, path, nil, authHeaders(alice.DeviceToken, ""))
 		if status == http.StatusTooManyRequests {
 			sawRateLimited = true
@@ -169,6 +173,7 @@ func TestDownloadSlotHeldThroughSlowDelivery(t *testing.T) {
 		entered: make(chan struct{}),
 		release: make(chan struct{}),
 	}
+	defer writer.unblock()
 	path := "/v1/sessions/" + frozen.sessionID + "/trade/parties/0"
 	req := httptest.NewRequest(http.MethodGet, path, nil)
 	req.Header.Set("Authorization", "Bearer "+alice.acct.DeviceToken)
@@ -187,7 +192,7 @@ func TestDownloadSlotHeldThroughSlowDelivery(t *testing.T) {
 	if held := len(h.srv.downloadSem); held != 1 {
 		t.Fatalf("slots held during slow delivery = %d, want 1", held)
 	}
-	close(writer.release)
+	writer.unblock()
 	select {
 	case <-done:
 	case <-time.After(10 * time.Second):

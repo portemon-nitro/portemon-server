@@ -69,6 +69,24 @@ type sessionContract struct {
 	Participants []contractParticipant `json:"participants"`
 }
 
+// sessionState is the internal lifecycle state of a frozen
+// session. It is never marshaled directly; sessionViewLocked
+// converts it to the wire string.
+type sessionState string
+
+const (
+	sessionActive  sessionState = "active"
+	sessionClosing sessionState = "closing"
+	sessionClosed  sessionState = "closed"
+)
+
+// kindIsBattleLike reports whether kind is battle or frontier.
+// contract.Kind stays a plain string: it is part of the wire
+// contract.
+func kindIsBattleLike(kind string) bool {
+	return kind == "battle" || kind == "frontier"
+}
+
 type contractParticipant struct {
 	Seat          int    `json:"seat"`
 	ParticipantID string `json:"participant_id"`
@@ -131,11 +149,11 @@ type presence struct {
 	reportRef     string
 	advertisement advertisement
 
-	plazaID   *string
-	plazaSlot *int
+	plazaID   string
+	plazaSlot int
 
-	groupID   *string
-	sessionID *string
+	groupID   string
+	sessionID string
 
 	closing     bool
 	closeReason string
@@ -144,7 +162,11 @@ type presence struct {
 
 	leaseDeadline time.Time
 
-	events           []storedEvent
+	events []storedEvent
+	// eventsHead is the offset of events[0] in its backing array,
+	// advanced by eviction reslicing and reset when append
+	// reallocates or the retained window is compacted.
+	eventsHead       int
 	bytes            int
 	lastSeq          int64
 	deliveredThrough int64
@@ -164,7 +186,10 @@ type onlineManager struct {
 	mu           sync.Mutex
 	nextPlazaSeq int64
 
-	byPresence      map[string]*presence
+	byPresence map[string]*presence
+	// byFacility indexes live presences by facility, which is
+	// immutable for a presence; it mirrors byPresence exactly.
+	byFacility      map[string]map[string]*presence
 	byAccount       map[string]string
 	closedPresences map[string]*presence
 	plazas          map[string]*plaza
@@ -176,10 +201,12 @@ type onlineManager struct {
 
 	consumedGroups map[string]consumedGroup
 
-	receipts        map[receiptKey]*storedReceipt
-	receiptBytes    int
-	receiptReserved int
-	receiptCounts   map[string]int
+	receipts               map[receiptKey]*storedReceipt
+	receiptBytes           int
+	receiptReserved        int
+	receiptReservedCount   int
+	receiptReservedPerAcct map[string]int
+	receiptCounts          map[string]int
 
 	pollByDevice map[string]uint64
 	pollCounter  uint64
@@ -187,18 +214,20 @@ type onlineManager struct {
 
 func newOnlineManager(srv *Server) *onlineManager {
 	return &onlineManager{
-		srv:             srv,
-		byPresence:      map[string]*presence{},
-		byAccount:       map[string]string{},
-		closedPresences: map[string]*presence{},
-		plazas:          map[string]*plaza{},
-		groups:          map[string]*group{},
-		requests:        map[string]*invitation{},
-		sessions:        map[string]*session{},
-		consumedGroups:  map[string]consumedGroup{},
-		receipts:        map[receiptKey]*storedReceipt{},
-		receiptCounts:   map[string]int{},
-		pollByDevice:    map[string]uint64{},
+		srv:                    srv,
+		byPresence:             map[string]*presence{},
+		byFacility:             map[string]map[string]*presence{},
+		byAccount:              map[string]string{},
+		closedPresences:        map[string]*presence{},
+		plazas:                 map[string]*plaza{},
+		groups:                 map[string]*group{},
+		requests:               map[string]*invitation{},
+		sessions:               map[string]*session{},
+		consumedGroups:         map[string]consumedGroup{},
+		receipts:               map[receiptKey]*storedReceipt{},
+		receiptReservedPerAcct: map[string]int{},
+		receiptCounts:          map[string]int{},
+		pollByDevice:           map[string]uint64{},
 	}
 }
 
@@ -300,6 +329,78 @@ func (s *Server) finishOnline(w http.ResponseWriter, r *http.Request, out online
 				slog.String("error", err.Error()))
 		}
 	}
+}
+
+// runOnlineRead is the read-only handler shape: it holds the
+// identity gate for gateCheck(false) and fn, then releases the
+// gate before finishOnline writes the response. fn must return
+// with the manager mutex unlocked; any close-work dispatch stays
+// inside fn so it keeps its original timing relative to encoding.
+func (s *Server) runOnlineRead(w http.ResponseWriter, r *http.Request, fn func(p principal) (onlineReply, error)) {
+	unlock := s.lockIdentity()
+	defer unlock()
+	p, gateErr, retry := s.gateCheck(r, false)
+	if gateErr != nil {
+		unlock()
+		s.finishOnline(w, r, onlineOutcome{err: gateErr, retryAfter: retry})
+		return
+	}
+	reply, err := fn(p)
+	out := onlineOutcome{status: reply.status, body: reply.body}
+	if err != nil {
+		out = onlineOutcome{err: err}
+	}
+	unlock()
+	s.finishOnline(w, r, out)
+}
+
+// runOnlineWrite is the receipt-backed handler shape: it holds the
+// identity gate for gateCheck(true), the idempotency key check, and
+// fn via withReceipt, then releases the gate before finishOnline
+// writes the response. fn must return with the manager mutex
+// unlocked; any close-work dispatch stays inside fn so it keeps its
+// original timing relative to encoding and to receipt storage.
+func (s *Server) runOnlineWrite(w http.ResponseWriter, r *http.Request, method string, rawBody []byte, fn func(p principal) (onlineReply, error)) {
+	s.runOnlineWriteCollected(w, r, method, rawBody, func(p principal, _ *[]closeWork) (onlineReply, error) {
+		return fn(p)
+	})
+}
+
+// runOnlineWriteCollected is runOnlineWrite for handlers that
+// collect sweep close work from their callback (including across a
+// requireMutualFriend unlock/copy-out/relock window inside fn) and
+// dispatch it after withReceipt returns, exactly as their previous
+// callbackWorks code did. fn appends to the collector and must
+// return with the manager mutex unlocked. Collected work is
+// dispatched before the gate is released and before finishOnline,
+// on both success and error; a receipt replay that never runs fn
+// collects nothing.
+func (s *Server) runOnlineWriteCollected(w http.ResponseWriter, r *http.Request, method string, rawBody []byte, fn func(p principal, works *[]closeWork) (onlineReply, error)) {
+	unlock := s.lockIdentity()
+	defer unlock()
+	p, gateErr, retry := s.gateCheck(r, true)
+	if gateErr != nil {
+		unlock()
+		s.finishOnline(w, r, onlineOutcome{err: gateErr, retryAfter: retry})
+		return
+	}
+	key, keyErr := onlineKey(r)
+	if keyErr != nil {
+		unlock()
+		s.finishOnline(w, r, onlineOutcome{err: keyErr})
+		return
+	}
+	var works []closeWork
+	reply, receiptErr := s.online.withReceipt(p, method, r.URL.Path, key, rawBody, func() (onlineReply, error) {
+		return fn(p, &works)
+	})
+	s.dispatchCloseWorks(works)
+	out := onlineOutcome{status: reply.status, body: reply.body}
+	if receiptErr != nil {
+		out = onlineOutcome{err: receiptErr}
+	}
+	unlock()
+	s.finishOnline(w, r, out)
 }
 
 func (s *Server) normalAllowedErr(p principal) (bool, int) {
@@ -404,10 +505,26 @@ func (m *onlineManager) notifyLocked(p *presence) {
 func (m *onlineManager) appendEventLocked(p *presence, typ string, payload []byte) {
 	copied := make([]byte, len(payload))
 	copy(copied, payload)
+	m.appendSharedEventLocked(p, typ, copied)
+}
+
+// appendSharedEventLocked stores the payload slice header without
+// copying. The caller must guarantee the payload is never mutated
+// after the call, so one backing array can be shared by every
+// member a session-scoped publish fans out to. Callers that hand
+// over a reusable or presence-owned buffer keep using
+// appendEventLocked, which copies.
+func (m *onlineManager) appendSharedEventLocked(p *presence, typ string, payload []byte) {
 	p.lastSeq++
-	event := storedEvent{seq: p.lastSeq, typ: typ, payload: copied}
+	event := storedEvent{seq: p.lastSeq, typ: typ, payload: payload}
+	// An append at full capacity reallocates and copies the live
+	// window to offset zero of the new backing array.
+	willReallocate := len(p.events) == cap(p.events)
 	p.events = append(p.events, event)
-	p.bytes += len(copied) + len(typ) + 32
+	if willReallocate {
+		p.eventsHead = 0
+	}
+	p.bytes += len(payload) + len(typ) + 32
 	for len(p.events) > maxQueuedEvents || p.bytes > maxQueuedBytes {
 		oldest := p.events[0]
 		p.bytes -= len(oldest.payload) + len(oldest.typ) + 32
@@ -415,8 +532,22 @@ func (m *onlineManager) appendEventLocked(p *presence, typ string, payload []byt
 		// by the backing array after reslicing.
 		p.events[0] = storedEvent{}
 		p.events = p.events[1:]
+		p.eventsHead++
 		if len(p.events) == 0 {
 			break
+		}
+	}
+	// Once the eviction head passes half of the backing capacity
+	// (eventsHead plus the capacity still reachable from
+	// events[0]), compact the retained window to a fresh backing
+	// array once. Copying preserves order, so events[0].seq stays
+	// the oldest retained sequence cursorStranded relies on.
+	if len(p.events) > 0 && p.eventsHead > 0 {
+		if backingCap := p.eventsHead + cap(p.events); p.eventsHead*2 > backingCap {
+			compacted := make([]storedEvent, len(p.events))
+			copy(compacted, p.events)
+			p.events = compacted
+			p.eventsHead = 0
 		}
 	}
 	m.notifyLocked(p)
@@ -437,8 +568,8 @@ func (m *onlineManager) appendInvalidationLocked(p *presence) {
 }
 
 func (m *onlineManager) invalidateFacilityLocked(facility, excludeID string) {
-	for _, pres := range m.byPresence {
-		if pres.facility != facility || pres.closing || pres.id == excludeID {
+	for _, pres := range m.byFacility[facility] {
+		if pres.closing || pres.id == excludeID {
 			continue
 		}
 		m.appendInvalidationLocked(pres)
@@ -449,16 +580,16 @@ func (m *onlineManager) statusOfLocked(p *presence) string {
 	if p.closing || p.closed {
 		return "closing"
 	}
-	if p.sessionID != nil {
-		if sess, ok := m.sessions[*p.sessionID]; ok {
+	if p.sessionID != "" {
+		if sess, ok := m.sessions[p.sessionID]; ok {
 			if sess.contract.Kind == "trade" {
 				return "in_trade"
 			}
 			return "in_battle"
 		}
 	}
-	if p.groupID != nil {
-		if grp, ok := m.groups[*p.groupID]; ok {
+	if p.groupID != "" {
+		if grp, ok := m.groups[p.groupID]; ok {
 			if grpMemberCount(grp) >= grp.capacity {
 				return "negotiating"
 			}
@@ -491,8 +622,8 @@ func (m *onlineManager) allocatePlazaLocked(pres *presence) {
 			if occupant == "" {
 				shard.slots[slot] = pres.id
 				shard.occupied++
-				pres.plazaID = strPtr(shard.id)
-				pres.plazaSlot = intPtr(slot)
+				pres.plazaID = shard.id
+				pres.plazaSlot = slot
 				return
 			}
 		}
@@ -503,20 +634,20 @@ func (m *onlineManager) allocatePlazaLocked(pres *presence) {
 	shard.occupied = 1
 	m.plazas[shard.id] = shard
 	m.plazaOrder = append(m.plazaOrder, shard)
-	pres.plazaID = strPtr(shard.id)
-	pres.plazaSlot = intPtr(0)
+	pres.plazaID = shard.id
+	pres.plazaSlot = 0
 }
 
 func (m *onlineManager) releasePlazaLocked(pres *presence) {
-	if pres.plazaID == nil || pres.plazaSlot == nil {
+	if pres.plazaID == "" {
 		return
 	}
-	shard, ok := m.plazas[*pres.plazaID]
+	shard, ok := m.plazas[pres.plazaID]
 	if !ok {
 		return
 	}
-	if shard.slots[*pres.plazaSlot] == pres.id {
-		shard.slots[*pres.plazaSlot] = ""
+	if shard.slots[pres.plazaSlot] == pres.id {
+		shard.slots[pres.plazaSlot] = ""
 		shard.occupied--
 	}
 	if shard.occupied <= 0 {
@@ -532,17 +663,23 @@ func (m *onlineManager) releasePlazaLocked(pres *presence) {
 }
 
 func (m *onlineManager) removePresenceLocked(pres *presence, now time.Time) {
-	if pres.plazaID != nil {
+	if pres.plazaID != "" {
 		m.releasePlazaLocked(pres)
 	}
 	delete(m.byPresence, pres.id)
+	if bucket, ok := m.byFacility[pres.facility]; ok {
+		delete(bucket, pres.id)
+		if len(bucket) == 0 {
+			delete(m.byFacility, pres.facility)
+		}
+	}
 	if m.byAccount[pres.accountID] == pres.id {
 		delete(m.byAccount, pres.accountID)
 	}
 	pres.closed = true
 	pres.closedAt = now
-	pres.groupID = nil
-	pres.sessionID = nil
+	pres.groupID = ""
+	pres.sessionID = ""
 	reason := pres.closeReason
 	if reason == "" {
 		reason = "user_leave"
@@ -585,7 +722,7 @@ func (m *onlineManager) sweepLocked(now time.Time) []closeWork {
 		}
 	}
 	for id, sess := range m.sessions {
-		if sess.state == "closed" && now.After(sess.closedAt.Add(closedRetention)) {
+		if sess.state == sessionClosed && now.After(sess.closedAt.Add(closedRetention)) {
 			delete(m.sessions, id)
 			for groupID, consumed := range m.consumedGroups {
 				if consumed.sessionID == id {
@@ -600,14 +737,14 @@ func (m *onlineManager) sweepLocked(now time.Time) []closeWork {
 		}
 	}
 	for _, sess := range m.sessions {
-		if sess.state == "active" && sess.frontier != nil && sess.frontier.phase != frontierPhaseTerminal {
+		if sess.state == sessionActive && sess.frontier != nil && sess.frontier.phase != frontierPhaseTerminal {
 			ch := sess.frontier
 			if !now.Before(ch.hardDeadline) || (ch.activeBattleID == "" && !now.Before(ch.progressDeadline)) {
 				works = append(works, m.closeSessionLocked(sess, "session_timeout"))
 				continue
 			}
 		}
-		if sess.state == "active" && sess.reservation == nil && !now.Before(sess.idleDeadline) {
+		if sess.state == sessionActive && sess.reservation == nil && !now.Before(sess.idleDeadline) {
 			works = append(works, m.closeSessionLocked(sess, "session_timeout"))
 		}
 	}
@@ -622,7 +759,7 @@ func (m *onlineManager) sweepLocked(now time.Time) []closeWork {
 		pres.closing = true
 		pres.closeReason = "presence_expired"
 		works = append(works, m.detachPresenceLocked(pres, now, "presence_expired")...)
-		if pres.sessionID == nil {
+		if pres.sessionID == "" {
 			m.removePresenceLocked(pres, now)
 		}
 	}
@@ -633,15 +770,15 @@ func (m *onlineManager) sweepLocked(now time.Time) []closeWork {
 // pending requests and closes its session, returning any close work.
 func (m *onlineManager) detachPresenceLocked(pres *presence, now time.Time, sessionReason string) []closeWork {
 	var works []closeWork
-	if pres.groupID != nil {
-		if grp, ok := m.groups[*pres.groupID]; ok {
+	if pres.groupID != "" {
+		if grp, ok := m.groups[pres.groupID]; ok {
 			if grp.leaderID == pres.id {
 				m.disbandGroupLocked(grp)
 			} else {
 				m.removeMemberLocked(grp, pres)
 			}
 		}
-		pres.groupID = nil
+		pres.groupID = ""
 	}
 	for _, affected := range m.cancelRequestsWhereLocked(func(req *invitation) bool {
 		return req.fromID == pres.id || req.toID == pres.id
@@ -650,8 +787,8 @@ func (m *onlineManager) detachPresenceLocked(pres *presence, now time.Time, sess
 			m.appendInvalidationLocked(other)
 		}
 	}
-	if pres.sessionID != nil {
-		if sess, ok := m.sessions[*pres.sessionID]; ok && sess.state == "active" {
+	if pres.sessionID != "" {
+		if sess, ok := m.sessions[pres.sessionID]; ok && sess.state == sessionActive {
 			works = append(works, m.closeSessionLocked(sess, sessionReason))
 		}
 	}
@@ -662,7 +799,7 @@ func (m *onlineManager) closeSessionLocked(sess *session, reason string) closeWo
 	if sess.frontier != nil {
 		m.markFrontierTerminalLocked(sess, frontierResultAborted)
 	}
-	sess.state = "closing"
+	sess.state = sessionClosing
 	reasonCopy := reason
 	sess.closeReason = &reasonCopy
 	payload, err := encodeOnline(struct {
@@ -672,7 +809,7 @@ func (m *onlineManager) closeSessionLocked(sess *session, reason string) closeWo
 	if err == nil {
 		for _, member := range sess.bindings {
 			if pres, ok := m.byPresence[member.PresenceID]; ok {
-				m.appendEventLocked(pres, "session_closed", payload)
+				m.appendSharedEventLocked(pres, "session_closed", payload)
 			}
 		}
 	}
@@ -685,15 +822,15 @@ func (m *onlineManager) closeSessionLocked(sess *session, reason string) closeWo
 }
 
 func (m *onlineManager) finalizeSessionCloseLocked(sess *session, now time.Time) {
-	sess.state = "closed"
+	sess.state = sessionClosed
 	sess.closedAt = now
 	sess.reservation = nil
 	for _, member := range sess.bindings {
 		pres, ok := m.byPresence[member.PresenceID]
-		if !ok || pres.sessionID == nil || *pres.sessionID != sess.id {
+		if !ok || pres.sessionID == "" || pres.sessionID != sess.id {
 			continue
 		}
-		pres.sessionID = nil
+		pres.sessionID = ""
 		if pres.closing {
 			m.removePresenceLocked(pres, now)
 		}
@@ -719,7 +856,7 @@ func (s *Server) dispatchCloseWorks(works []closeWork) {
 			}
 			continue
 		}
-		if work.Kind == "battle" || work.Kind == "frontier" {
+		if kindIsBattleLike(work.Kind) {
 			if work.Reservation == nil {
 				if err := s.finalizeSessionClose(work); err != nil {
 					s.log.Debug("finalize automatic session close skipped", slog.String("error", err.Error()))
@@ -743,25 +880,34 @@ func (s *Server) dispatchCloseWorks(works []closeWork) {
 
 // --- session operation provider surface ---
 
-func (s *Server) touchPresence(p principal, presenceID string) error {
+// withOnline runs fn with the manager mutex held, after sweeping
+// expired state, then unlocks and dispatches the sweep's close work
+// before returning fn's result. fn must not dispatch close work
+// itself: withOnline dispatches the sweep works exactly once.
+func withOnline[T any](s *Server, fn func(m *onlineManager) (T, error)) (T, error) {
 	m := s.online
 	m.mu.Lock()
 	works := m.sweepLocked(m.now())
-	pres := m.boundPresenceLocked(p, presenceID)
-	if pres == nil {
-		found, ok := m.byPresence[presenceID]
-		owned := ok && found.accountID == p.accountID && found.deviceID == p.deviceID
-		m.mu.Unlock()
-		s.dispatchCloseWorks(works)
-		if owned {
-			return conflictError("presence_expired", "presence is no longer live")
-		}
-		return notFoundError()
-	}
-	m.touchLocked(pres, m.now())
+	result, err := fn(m)
 	m.mu.Unlock()
 	s.dispatchCloseWorks(works)
-	return nil
+	return result, err
+}
+
+func (s *Server) touchPresence(p principal, presenceID string) error {
+	_, err := withOnline(s, func(m *onlineManager) (struct{}, error) {
+		pres := m.boundPresenceLocked(p, presenceID)
+		if pres == nil {
+			found, ok := m.byPresence[presenceID]
+			if ok && found.accountID == p.accountID && found.deviceID == p.deviceID {
+				return struct{}{}, conflictError("presence_expired", "presence is no longer live")
+			}
+			return struct{}{}, notFoundError()
+		}
+		m.touchLocked(pres, m.now())
+		return struct{}{}, nil
+	})
+	return err
 }
 
 func (m *onlineManager) bindingForLocked(p principal, sess *session) (sessionBinding, error) {
@@ -777,7 +923,7 @@ func (m *onlineManager) bindingForLocked(p principal, sess *session) (sessionBin
 	}
 	member := sess.bindings[seat]
 	pres, ok := m.byPresence[member.PresenceID]
-	if !ok || pres.closing || pres.deviceID != p.deviceID || pres.sessionID == nil || *pres.sessionID != sess.id {
+	if !ok || pres.closing || pres.deviceID != p.deviceID || pres.sessionID == "" || pres.sessionID != sess.id {
 		return sessionBinding{}, notFoundError()
 	}
 	return sessionBinding{
@@ -788,22 +934,13 @@ func (m *onlineManager) bindingForLocked(p principal, sess *session) (sessionBin
 }
 
 func (s *Server) sessionForMember(p principal, sessionID string) (sessionBinding, error) {
-	m := s.online
-	m.mu.Lock()
-	works := m.sweepLocked(m.now())
-	sess, ok := m.sessions[sessionID]
-	if !ok || sess.state != "active" {
-		m.mu.Unlock()
-		s.dispatchCloseWorks(works)
-		return sessionBinding{}, notFoundError()
-	}
-	binding, err := m.bindingForLocked(p, sess)
-	m.mu.Unlock()
-	s.dispatchCloseWorks(works)
-	if err != nil {
-		return sessionBinding{}, err
-	}
-	return binding, nil
+	return withOnline(s, func(m *onlineManager) (sessionBinding, error) {
+		sess, ok := m.sessions[sessionID]
+		if !ok || sess.state != sessionActive {
+			return sessionBinding{}, notFoundError()
+		}
+		return m.bindingForLocked(p, sess)
+	})
 }
 
 func sameReservation(a, b *sessionReservation) bool {
@@ -818,61 +955,46 @@ func (s *Server) reserveSessionOperation(p principal, sessionID, contractID, rev
 	if !canonicalUUID(operationID) {
 		return sessionReservation{}, invalidRequest("operation_id must be a canonical UUID")
 	}
-	m := s.online
-	m.mu.Lock()
-	works := m.sweepLocked(m.now())
-	sess, ok := m.sessions[sessionID]
-	if !ok {
-		m.mu.Unlock()
-		s.dispatchCloseWorks(works)
-		return sessionReservation{}, notFoundError()
-	}
-	if sess.state != "active" {
-		m.mu.Unlock()
-		s.dispatchCloseWorks(works)
-		return sessionReservation{}, conflictError("session_busy", "session is not active")
-	}
-	binding, err := m.bindingForLocked(p, sess)
-	if err != nil {
-		m.mu.Unlock()
-		s.dispatchCloseWorks(works)
-		return sessionReservation{}, err
-	}
-	if sess.contract.ID != contractID || sess.contract.Revision != revision {
-		m.mu.Unlock()
-		s.dispatchCloseWorks(works)
-		return sessionReservation{}, conflictError("contract_conflict", "session contract does not match")
-	}
-	if sess.reservation != nil {
-		if sess.reservation.OperationID == operationID {
-			reservation := cloneReservation(sess.reservation)
-			m.mu.Unlock()
-			s.dispatchCloseWorks(works)
-			if reservation != nil {
-				return *reservation, nil
+	return withOnline(s, func(m *onlineManager) (sessionReservation, error) {
+		sess, ok := m.sessions[sessionID]
+		if !ok {
+			return sessionReservation{}, notFoundError()
+		}
+		if sess.state != sessionActive {
+			return sessionReservation{}, conflictError("session_busy", "session is not active")
+		}
+		binding, err := m.bindingForLocked(p, sess)
+		if err != nil {
+			return sessionReservation{}, err
+		}
+		if sess.contract.ID != contractID || sess.contract.Revision != revision {
+			return sessionReservation{}, conflictError("contract_conflict", "session contract does not match")
+		}
+		if sess.reservation != nil {
+			if sess.reservation.OperationID == operationID {
+				reservation := cloneReservation(sess.reservation)
+				if reservation != nil {
+					return *reservation, nil
+				}
+				return sessionReservation{}, internalError()
 			}
+			return sessionReservation{}, conflictError("session_busy", "session already has an operation")
+		}
+		reservation := &sessionReservation{
+			ReservationID: uuid.New().String(),
+			SessionID:     sess.id,
+			ContractID:    sess.contract.ID,
+			Revision:      sess.contract.Revision,
+			OperationID:   operationID,
+			Binding:       binding,
+		}
+		sess.reservation = reservation
+		copied := cloneReservation(reservation)
+		if copied == nil {
 			return sessionReservation{}, internalError()
 		}
-		m.mu.Unlock()
-		s.dispatchCloseWorks(works)
-		return sessionReservation{}, conflictError("session_busy", "session already has an operation")
-	}
-	reservation := &sessionReservation{
-		ReservationID: uuid.New().String(),
-		SessionID:     sess.id,
-		ContractID:    sess.contract.ID,
-		Revision:      sess.contract.Revision,
-		OperationID:   operationID,
-		Binding:       binding,
-	}
-	sess.reservation = reservation
-	copied := cloneReservation(reservation)
-	m.mu.Unlock()
-	s.dispatchCloseWorks(works)
-	if copied == nil {
-		return sessionReservation{}, internalError()
-	}
-	return *copied, nil
+		return *copied, nil
+	})
 }
 
 func contractsEqual(a, b sessionContract) bool {
@@ -929,10 +1051,14 @@ func sameSideValue(a, b *int) bool {
 	return *a == *b
 }
 
+// publishLocked fans one session-scoped payload out to every
+// member presence. Every caller passes a freshly encoded buffer
+// that is never mutated after publishing (terminal hashes only
+// read it), so all members share the one backing array.
 func (m *onlineManager) publishLocked(sess *session, eventType string, payload []byte) {
 	for _, member := range sess.bindings {
 		if pres, ok := m.byPresence[member.PresenceID]; ok {
-			m.appendEventLocked(pres, eventType, payload)
+			m.appendSharedEventLocked(pres, eventType, payload)
 		}
 	}
 }
@@ -944,131 +1070,107 @@ func (s *Server) publishSessionEvent(binding sessionBinding, reservation *sessio
 	if !validEventPayload(payload) {
 		return invalidRequest("event payload must be a bounded JSON object")
 	}
-	m := s.online
-	m.mu.Lock()
-	works := m.sweepLocked(m.now())
-	var sess *session
-	if reservation != nil {
-		sess = m.sessions[reservation.SessionID]
-	} else {
-		for _, candidate := range m.sessions {
-			if candidate.contract.ID == binding.Contract.ID {
-				sess = candidate
-				break
+	_, err := withOnline(s, func(m *onlineManager) (struct{}, error) {
+		var sess *session
+		if reservation != nil {
+			sess = m.sessions[reservation.SessionID]
+		} else {
+			for _, candidate := range m.sessions {
+				if candidate.contract.ID == binding.Contract.ID {
+					sess = candidate
+					break
+				}
 			}
 		}
-	}
-	fail := func(err error) error {
-		m.mu.Unlock()
-		s.dispatchCloseWorks(works)
-		return err
-	}
-	if sess == nil || sess.state == "closed" {
-		return fail(notFoundError())
-	}
-	// Battle publications require an active session: expiry that
-	// sweeps this session closing at the publication boundary
-	// wins before any competing event is appended. (Trade
-	// publications are exempt: their durable row already won at
-	// SQL, so the event can only restate the recorded outcome.)
-	if (sess.contract.Kind == "battle" || sess.contract.Kind == "frontier") && sess.state != "active" {
-		return fail(conflictError("session_busy", "session is closing"))
-	}
-	if !contractsEqual(binding.Contract, sess.contract) || !sameSeatIdentities(binding.Members, sess.bindings) ||
-		binding.CallerSeat < 0 || binding.CallerSeat >= len(sess.bindings) {
-		return fail(conflictError("contract_conflict", "session binding does not match the frozen session"))
-	}
-	if reservation != nil {
-		if sess.reservation == nil || !sameReservation(sess.reservation, reservation) {
-			return fail(conflictError("session_busy", "session reservation does not match"))
+		if sess == nil || sess.state == sessionClosed {
+			return struct{}{}, notFoundError()
 		}
-	} else {
-		if sess.state != "active" || sess.reservation != nil {
-			return fail(conflictError("session_busy", "session is not available for a browse event"))
+		// Battle publications require an active session: expiry that
+		// sweeps this session closing at the publication boundary
+		// wins before any competing event is appended. (Trade
+		// publications are exempt: their durable row already won at
+		// SQL, so the event can only restate the recorded outcome.)
+		if kindIsBattleLike(sess.contract.Kind) && sess.state != sessionActive {
+			return struct{}{}, conflictError("session_busy", "session is closing")
 		}
-	}
-	m.publishLocked(sess, eventType, payload)
-	m.mu.Unlock()
-	s.dispatchCloseWorks(works)
-	return nil
+		if !contractsEqual(binding.Contract, sess.contract) || !sameSeatIdentities(binding.Members, sess.bindings) ||
+			binding.CallerSeat < 0 || binding.CallerSeat >= len(sess.bindings) {
+			return struct{}{}, conflictError("contract_conflict", "session binding does not match the frozen session")
+		}
+		if reservation != nil {
+			if sess.reservation == nil || !sameReservation(sess.reservation, reservation) {
+				return struct{}{}, conflictError("session_busy", "session reservation does not match")
+			}
+		} else {
+			if sess.state != sessionActive || sess.reservation != nil {
+				return struct{}{}, conflictError("session_busy", "session is not available for a browse event")
+			}
+		}
+		m.publishLocked(sess, eventType, payload)
+		return struct{}{}, nil
+	})
+	return err
 }
 
 func (s *Server) finishSessionOperation(reservation sessionReservation, terminalEvent []byte) error {
 	if !validEventPayload(terminalEvent) {
 		return invalidRequest("terminal event must be a bounded JSON object")
 	}
-	m := s.online
-	m.mu.Lock()
-	works := m.sweepLocked(m.now())
-	sess, ok := m.sessions[reservation.SessionID]
-	if !ok {
-		m.mu.Unlock()
-		s.dispatchCloseWorks(works)
-		return notFoundError()
-	}
-	hash := fmt.Sprintf("%x", sha256.Sum256(terminalEvent))
-	// An exact repeat finish is a no-op while the finished
-	// reservation is retained.
-	if sess.finishedReservation != nil && sameReservation(sess.finishedReservation, &reservation) &&
-		sess.finishedHash == hash {
-		if sess.state == "closed" || sess.reservation == nil || sameReservation(sess.reservation, &reservation) {
-			if sess.state != "closed" || sess.finishedViaFinish {
-				m.mu.Unlock()
-				s.dispatchCloseWorks(works)
-				return nil
+	_, err := withOnline(s, func(m *onlineManager) (struct{}, error) {
+		sess, ok := m.sessions[reservation.SessionID]
+		if !ok {
+			return struct{}{}, notFoundError()
+		}
+		hash := fmt.Sprintf("%x", sha256.Sum256(terminalEvent))
+		// An exact repeat finish is a no-op while the finished
+		// reservation is retained.
+		if sess.finishedReservation != nil && sameReservation(sess.finishedReservation, &reservation) &&
+			sess.finishedHash == hash {
+			if sess.state == sessionClosed || sess.reservation == nil || sameReservation(sess.reservation, &reservation) {
+				if sess.state != sessionClosed || sess.finishedViaFinish {
+					return struct{}{}, nil
+				}
 			}
 		}
-	}
-	fail := func(err error) error {
-		m.mu.Unlock()
-		s.dispatchCloseWorks(works)
-		return err
-	}
-	if sess.state == "closed" {
-		return fail(conflictError("session_busy", "session is closed"))
-	}
-	if sess.reservation == nil || !sameReservation(sess.reservation, &reservation) {
-		return fail(conflictError("session_busy", "session reservation does not match"))
-	}
-	now := m.now()
-	m.publishLocked(sess, "operation_finished", terminalEvent)
-	reservationCopy := cloneReservation(sess.reservation)
-	sess.finishedReservation = reservationCopy
-	sess.finishedHash = hash
-	sess.finishedViaFinish = true
-	if sess.state == "closing" {
-		m.finalizeSessionCloseLocked(sess, now)
-		m.mu.Unlock()
-		s.dispatchCloseWorks(works)
-		return nil
-	}
-	if sess.contract.Kind == "battle" {
-		sess.state = "closing"
-		sess.reservation = nil
-		m.finalizeSessionCloseLocked(sess, now)
-	} else {
-		sess.reservation = nil
-		sess.idleDeadline = now.Add(sessionIdleTimeout)
-	}
-	m.mu.Unlock()
-	s.dispatchCloseWorks(works)
-	return nil
+		if sess.state == sessionClosed {
+			return struct{}{}, conflictError("session_busy", "session is closed")
+		}
+		if sess.reservation == nil || !sameReservation(sess.reservation, &reservation) {
+			return struct{}{}, conflictError("session_busy", "session reservation does not match")
+		}
+		now := m.now()
+		m.publishLocked(sess, "operation_finished", terminalEvent)
+		reservationCopy := cloneReservation(sess.reservation)
+		sess.finishedReservation = reservationCopy
+		sess.finishedHash = hash
+		sess.finishedViaFinish = true
+		if sess.state == sessionClosing {
+			m.finalizeSessionCloseLocked(sess, now)
+			return struct{}{}, nil
+		}
+		if sess.contract.Kind == "battle" {
+			sess.state = sessionClosing
+			sess.reservation = nil
+			m.finalizeSessionCloseLocked(sess, now)
+		} else {
+			sess.reservation = nil
+			sess.idleDeadline = now.Add(sessionIdleTimeout)
+		}
+		return struct{}{}, nil
+	})
+	return err
 }
 
 func (s *Server) releaseSessionReservation(reservation sessionReservation) error {
-	m := s.online
-	m.mu.Lock()
-	works := m.sweepLocked(m.now())
-	sess, ok := m.sessions[reservation.SessionID]
-	if !ok || sess.reservation == nil || !sameReservation(sess.reservation, &reservation) {
-		m.mu.Unlock()
-		s.dispatchCloseWorks(works)
-		return conflictError("session_busy", "session reservation does not match")
-	}
-	sess.reservation = nil
-	m.mu.Unlock()
-	s.dispatchCloseWorks(works)
-	return nil
+	_, err := withOnline(s, func(m *onlineManager) (struct{}, error) {
+		sess, ok := m.sessions[reservation.SessionID]
+		if !ok || sess.reservation == nil || !sameReservation(sess.reservation, &reservation) {
+			return struct{}{}, conflictError("session_busy", "session reservation does not match")
+		}
+		sess.reservation = nil
+		return struct{}{}, nil
+	})
+	return err
 }
 
 func (s *Server) closeSession(sessionID, reason string) (closeWork, error) {
@@ -1077,51 +1179,39 @@ func (s *Server) closeSession(sessionID, reason string) (closeWork, error) {
 	default:
 		return closeWork{}, invalidRequest("close reason is invalid")
 	}
-	m := s.online
-	m.mu.Lock()
-	works := m.sweepLocked(m.now())
-	sess, ok := m.sessions[sessionID]
-	if !ok || sess.state != "active" {
-		m.mu.Unlock()
-		s.dispatchCloseWorks(works)
-		return closeWork{}, conflictError("session_busy", "session is not active")
+	work, err := withOnline(s, func(m *onlineManager) (closeWork, error) {
+		sess, ok := m.sessions[sessionID]
+		if !ok || sess.state != sessionActive {
+			return closeWork{}, conflictError("session_busy", "session is not active")
+		}
+		return m.closeSessionLocked(sess, reason), nil
+	})
+	if err != nil {
+		return closeWork{}, err
 	}
-	work := m.closeSessionLocked(sess, reason)
-	m.mu.Unlock()
-	s.dispatchCloseWorks(works)
 	return cloneCloseWork(work), nil
 }
 
 func (s *Server) finalizeSessionClose(work closeWork) error {
-	m := s.online
-	m.mu.Lock()
-	works := m.sweepLocked(m.now())
-	sess, ok := m.sessions[work.SessionID]
-	if !ok {
-		m.mu.Unlock()
-		s.dispatchCloseWorks(works)
-		return notFoundError()
-	}
-	if sess.state == "closed" {
-		m.mu.Unlock()
-		s.dispatchCloseWorks(works)
-		return nil
-	}
-	if sess.state != "closing" {
-		m.mu.Unlock()
-		s.dispatchCloseWorks(works)
-		return conflictError("session_busy", "session is not closing")
-	}
-	if sess.contract.Kind != work.Kind || sess.closeReason == nil || *sess.closeReason != work.Reason ||
-		!sameReservation(sess.reservation, work.Reservation) {
-		m.mu.Unlock()
-		s.dispatchCloseWorks(works)
-		return conflictError("contract_conflict", "close work does not match the closing session")
-	}
-	m.finalizeSessionCloseLocked(sess, m.now())
-	m.mu.Unlock()
-	s.dispatchCloseWorks(works)
-	return nil
+	_, err := withOnline(s, func(m *onlineManager) (struct{}, error) {
+		sess, ok := m.sessions[work.SessionID]
+		if !ok {
+			return struct{}{}, notFoundError()
+		}
+		if sess.state == sessionClosed {
+			return struct{}{}, nil
+		}
+		if sess.state != sessionClosing {
+			return struct{}{}, conflictError("session_busy", "session is not closing")
+		}
+		if sess.contract.Kind != work.Kind || sess.closeReason == nil || *sess.closeReason != work.Reason ||
+			!sameReservation(sess.reservation, work.Reservation) {
+			return struct{}{}, conflictError("contract_conflict", "close work does not match the closing session")
+		}
+		m.finalizeSessionCloseLocked(sess, m.now())
+		return struct{}{}, nil
+	})
+	return err
 }
 
 // --- maintenance and invalidation ---
@@ -1142,14 +1232,14 @@ func (s *Server) onlineMaintenanceLoop() {
 			// Trade sessions are retried too, including browse-only
 			// closes whose durable proof may not have landed yet.
 			for _, sess := range m.sessions {
-				if sess.state == "closing" && sess.reservation != nil {
+				if sess.state == sessionClosing && sess.reservation != nil {
 					works = append(works, cloneCloseWork(closeWork{
 						SessionID:   sess.id,
 						Kind:        sess.contract.Kind,
 						Reason:      reasonOr(sess.closeReason, "user_leave"),
 						Reservation: sess.reservation,
 					}))
-				} else if sess.state == "closing" && sess.contract.Kind == "trade" {
+				} else if sess.state == sessionClosing && sess.contract.Kind == "trade" {
 					works = append(works, cloneCloseWork(closeWork{
 						SessionID: sess.id,
 						Kind:      sess.contract.Kind,
@@ -1210,7 +1300,7 @@ func (s *Server) invalidateAccountLocked(accountID, deviceID string) []closeWork
 		pres.closing = true
 		pres.closeReason = "device_revoked"
 		works = append(works, m.detachPresenceLocked(pres, m.now(), "device_revoked")...)
-		if pres.sessionID == nil {
+		if pres.sessionID == "" {
 			m.removePresenceLocked(pres, m.now())
 		}
 	}
@@ -1277,14 +1367,14 @@ func ownBindingLocked(pres *presence) *ownBindingWire {
 		PlaythroughID: pres.playthroughID,
 		Facility:      pres.facility,
 	}
-	if pres.plazaID != nil {
-		binding.PlazaID = strPtr(*pres.plazaID)
+	if pres.plazaID != "" {
+		binding.PlazaID = strPtr(pres.plazaID)
 	}
-	if pres.groupID != nil {
-		binding.GroupID = strPtr(*pres.groupID)
+	if pres.groupID != "" {
+		binding.GroupID = strPtr(pres.groupID)
 	}
-	if pres.sessionID != nil {
-		binding.SessionID = strPtr(*pres.sessionID)
+	if pres.sessionID != "" {
+		binding.SessionID = strPtr(pres.sessionID)
 	}
 	return binding
 }
@@ -1417,11 +1507,20 @@ func (s *Server) createPresence(w http.ResponseWriter, r *http.Request) {
 				m.allocatePlazaLocked(pres)
 			}
 			m.byPresence[pres.id] = pres
+			if m.byFacility == nil {
+				m.byFacility = map[string]map[string]*presence{}
+			}
+			bucket, ok := m.byFacility[pres.facility]
+			if !ok {
+				bucket = map[string]*presence{}
+				m.byFacility[pres.facility] = bucket
+			}
+			bucket[pres.id] = pres
 			m.byAccount[p.accountID] = pres.id
 			m.invalidateFacilityLocked(pres.facility, pres.id)
 			var plazaID *string
-			if pres.plazaID != nil {
-				plazaID = strPtr(*pres.plazaID)
+			if pres.plazaID != "" {
+				plazaID = strPtr(pres.plazaID)
 			}
 			m.mu.Unlock()
 			body, encErr := encodeOnline(joinResponseWire{
@@ -1509,11 +1608,11 @@ func (s *Server) getPresenceSnapshot(w http.ResponseWriter, r *http.Request, pre
 			BootID:       s.bootID,
 			LastEventSeq: strconv.FormatInt(pres.lastSeq, 10),
 		}
-		if pres.groupID != nil {
-			snapshot.GroupID = strPtr(*pres.groupID)
+		if pres.groupID != "" {
+			snapshot.GroupID = strPtr(pres.groupID)
 		}
-		if pres.sessionID != nil {
-			snapshot.SessionID = strPtr(*pres.sessionID)
+		if pres.sessionID != "" {
+			snapshot.SessionID = strPtr(pres.sessionID)
 		}
 		snapshot.PlaythroughID = strPtr(pres.playthroughID)
 		m.mu.Unlock()
@@ -1577,15 +1676,15 @@ func (s *Server) putAdvertisement(w http.ResponseWriter, r *http.Request, presen
 				m.mu.Unlock()
 				return onlineReply{}, notFoundError()
 			}
-			if pres.sessionID != nil {
+			if pres.sessionID != "" {
 				m.mu.Unlock()
 				return onlineReply{}, conflictError("presence_busy", "presence is in an activity session")
 			}
 			m.touchLocked(pres, m.now())
 			pres.advertisement = cloneAdvertisement(*req.Advertisement)
 			var groupRevision *string
-			if pres.groupID != nil {
-				if grp, ok := m.groups[*pres.groupID]; ok {
+			if pres.groupID != "" {
+				if grp, ok := m.groups[pres.groupID]; ok {
 					grp.revision++
 					m.rebuildCandidateLocked(grp)
 					m.groupChangedLocked(grp)
@@ -1656,7 +1755,7 @@ func (s *Server) deletePresence(w http.ResponseWriter, r *http.Request, presence
 				pres.closing = true
 				pres.closeReason = "user_leave"
 				works = append(works, m.detachPresenceLocked(pres, m.now(), "user_leave")...)
-				if pres.sessionID == nil {
+				if pres.sessionID == "" {
 					m.removePresenceLocked(pres, m.now())
 				}
 			}

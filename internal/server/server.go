@@ -89,6 +89,20 @@ func (s *Server) setNow(fn func() time.Time) {
 
 const defaultSourceURL = "https://github.com/portemon-nitro/portemon-server"
 
+// normalizeBuildInfo fills empty BuildInfo fields with their defaults.
+func normalizeBuildInfo(build BuildInfo) BuildInfo {
+	if build.Version == "" {
+		build.Version = "dev"
+	}
+	if build.Commit == "" {
+		build.Commit = "unknown"
+	}
+	if build.SourceURL == "" {
+		build.SourceURL = defaultSourceURL
+	}
+	return build
+}
+
 // New verifies dependencies and the current schema, reads the durable
 // identity, and generates a fresh boot ID. It returns a fully usable
 // server or an error without side effects.
@@ -99,15 +113,7 @@ func New(cfg config.Config, db *sql.DB, log *slog.Logger, build BuildInfo) (*Ser
 	if log == nil {
 		log = slog.Default()
 	}
-	if build.Version == "" {
-		build.Version = "dev"
-	}
-	if build.Commit == "" {
-		build.Commit = "unknown"
-	}
-	if build.SourceURL == "" {
-		build.SourceURL = defaultSourceURL
-	}
+	build = normalizeBuildInfo(build)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	meta, err := store.ReadMeta(ctx, db, true)
@@ -125,7 +131,6 @@ func New(cfg config.Config, db *sql.DB, log *slog.Logger, build BuildInfo) (*Ser
 		build:        build,
 		meta:         meta,
 		bootID:       uuid.New().String(),
-		identityMu:   sync.Mutex{},
 		limiter:      newRateLimiter(),
 		uploadSem:    make(chan struct{}, 4),
 		downloadSem:  make(chan struct{}, 2),
@@ -152,7 +157,15 @@ func New(cfg config.Config, db *sql.DB, log *slog.Logger, build BuildInfo) (*Ser
 		rootCancel()
 		return nil, fmt.Errorf("server: recover trades: %w", err)
 	}
-	s.httpSrv = &http.Server{
+	s.httpSrv = s.httpServer(rootCtx)
+	// Maintenance starts only once Serve actually serves; a
+	// failed listener startup has no worker to join.
+	return s, nil
+}
+
+// httpServer builds the HTTP server bound to rootCtx.
+func (s *Server) httpServer(rootCtx context.Context) *http.Server {
+	return &http.Server{
 		Handler:           http.HandlerFunc(s.dispatch),
 		ReadHeaderTimeout: 5 * time.Second,
 		// Bound total socket I/O so a stalled body or response
@@ -167,9 +180,6 @@ func New(cfg config.Config, db *sql.DB, log *slog.Logger, build BuildInfo) (*Ser
 			return rootCtx
 		},
 	}
-	// Maintenance starts only once Serve actually serves; a
-	// failed listener startup has no worker to join.
-	return s, nil
 }
 
 // cleanupContext bounds postcommit and shutdown cleanup work. It
@@ -227,7 +237,7 @@ func (s *Server) Serve(ctx context.Context, listener net.Listener) error {
 	go func() {
 		select {
 		case <-ctx.Done():
-			shutdownCtx, shutdownCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			shutdownCtx, shutdownCancel := drainContext(ctx)
 			defer shutdownCancel()
 			if shutdownErr := s.Shutdown(shutdownCtx); shutdownErr != nil {
 				s.log.Error("server shutdown after context cancel failed", slog.String("error", shutdownErr.Error()))
@@ -244,7 +254,7 @@ func (s *Server) Serve(ctx context.Context, listener net.Listener) error {
 	// still run, and propagate its actual result: only a
 	// successful drain proves the caller may relinquish the
 	// borrowed database and service lock as a clean stop.
-	shutdownCtx, shutdownCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	shutdownCtx, shutdownCancel := drainContext(ctx)
 	shutdownErr := s.Shutdown(shutdownCtx)
 	shutdownCancel()
 	s.shutdownMu.Lock()
@@ -264,6 +274,25 @@ func (s *Server) Serve(ctx context.Context, listener net.Listener) error {
 	return nil
 }
 
+// drainContext bounds a shutdown drain under parent.
+func drainContext(parent context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(parent), 10*time.Second)
+}
+
+// awaitShutdown waits for done or ctx cancellation and, once done
+// closes, returns the shutdown result recorded under shutdownMu.
+func (s *Server) awaitShutdown(ctx context.Context, done chan struct{}) error {
+	select {
+	case <-done:
+		s.shutdownMu.Lock()
+		err := s.shutdownErr
+		s.shutdownMu.Unlock()
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 // Shutdown stops admission, cancels process-owned waits, drains
 // handlers, and joins the maintenance worker. Concurrent callers
 // all observe the same completion and result: the first caller
@@ -275,15 +304,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	if s.shutdownStarted {
 		done := s.shutdownDone
 		s.shutdownMu.Unlock()
-		select {
-		case <-done:
-			s.shutdownMu.Lock()
-			err := s.shutdownErr
-			s.shutdownMu.Unlock()
-			return err
-		case <-ctx.Done():
-			return ctx.Err()
-		}
+		return s.awaitShutdown(ctx, done)
 	}
 	s.shutdownStarted = true
 	done := s.shutdownDone
@@ -297,15 +318,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		close(done)
 	}()
 
-	select {
-	case <-done:
-		s.shutdownMu.Lock()
-		err := s.shutdownErr
-		s.shutdownMu.Unlock()
-		return err
-	case <-ctx.Done():
-		return ctx.Err()
-	}
+	return s.awaitShutdown(ctx, done)
 }
 
 func (s *Server) doShutdown(ctx context.Context) error {
@@ -364,7 +377,7 @@ func (s *Server) closeOnlineSessionsOnShutdown(ctx context.Context) {
 	m := s.online
 	m.mu.Lock()
 	for _, sess := range m.sessions {
-		if sess.state == "active" {
+		if sess.state == sessionActive {
 			_ = m.closeSessionLocked(sess, "server_shutdown")
 		}
 	}

@@ -95,6 +95,33 @@ func TestProtocolFixturesSyntheticClients(t *testing.T) {
 	}
 	view = mustGetSave(t, h, second.DeviceToken, fixture.SaveID, "")
 	assertPayload(t, view, payload)
+
+	// The shipped presence-join example is likewise secret-free
+	// and accepted once its playthrough and trainer are bound to
+	// a real player.
+	presenceData, err := os.ReadFile(filepath.Join("..", "..", "testdata", "protocol", "online", "presence-join.request.json")) // #nosec G304 -- test-only fixture path
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, prefix := range []string{"ptd_", "ptr_", "ptp_"} {
+		if strings.Contains(string(presenceData), prefix) {
+			t.Fatal("presence fixture contains credential-shaped material")
+		}
+	}
+	var presenceFixture map[string]any
+	decodeInto(t, presenceData, &presenceFixture)
+	if presenceFixture["facility"] != "union_room" || presenceFixture["trade_seq"] != "0" {
+		t.Fatalf("presence fixture shape = %v", presenceFixture)
+	}
+	alice := newOnlinePlayer(t, h, "Alice", "alice-phone", "Ally")
+	presenceFixture["playthrough_id"] = alice.playthrough
+	presenceFixture["profile"].(map[string]any)["trainer_name"] = alice.trainer
+	joinBody, err := json.Marshal(presenceFixture)
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, _, data = onlineDo(t, h, http.MethodPost, "/v1/presences", joinBody, mutationHeaders(alice.acct.DeviceToken, h.epoch, randomKey(t)))
+	expectStatus(t, "fixture-shaped join", status, http.StatusCreated, data)
 }
 
 func randomKey(t *testing.T) string {

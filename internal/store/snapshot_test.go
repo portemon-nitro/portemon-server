@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"testing"
 )
@@ -95,8 +96,12 @@ func TestSnapshotConsistentUnderWriters(t *testing.T) {
 	if manifest.ServiceID != meta.ServiceID || manifest.RecoveryEpoch != meta.RecoveryEpoch {
 		t.Errorf("manifest identity mismatch: %+v vs %+v", manifest, meta)
 	}
-	if manifest.SchemaVersion != "10" {
-		t.Errorf("schema_version = %q, want \"10\"", manifest.SchemaVersion)
+	migrations, err := currentMigrations()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := strconv.Itoa(len(migrations)); manifest.SchemaVersion != want {
+		t.Errorf("schema_version = %q, want %q (current migration count)", manifest.SchemaVersion, want)
 	}
 	if manifest.ServerCommit != "testcommit" {
 		t.Errorf("server_commit = %q", manifest.ServerCommit)

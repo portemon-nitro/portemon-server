@@ -383,6 +383,28 @@ func TestTerminalBoxAndDressUpSharing(t *testing.T) {
 	status, data = terminalPostKey(t, h, alice.DeviceToken, "/v1/terminal/boxes", changedBox, boxID)
 	expectStatus(t, "same publication id with a different box", status, http.StatusConflict, data)
 
+	// The key == publication_id binding is uniform at an
+	// exhausted budget and after capacity returns: an alias key
+	// can neither replay nor create, whatever a compact receipt
+	// happened to fit earlier.
+	h.srv.cfg.StorageBudgetBytes = review3GlobalCharges(t, h, alice.AccountID)
+	aliasKey := uuidpkg.New().String()
+	status, data = terminalPostKey(t, h, alice.DeviceToken, "/v1/terminal/boxes", boxBody, aliasKey)
+	if status != http.StatusBadRequest {
+		t.Fatalf("replay with alias key at quota = %d (%s), want 400: key must equal publication_id at every capacity", status, data)
+	}
+	h.srv.cfg.StorageBudgetBytes = 512 << 20
+	aliasID := uuidpkg.New().String()
+	aliasBody := terminalBoxBody(t, aliasID, "SharedTrainer", "AliasBox", 1, 2)
+	status, data = terminalPostKey(t, h, alice.DeviceToken, "/v1/terminal/boxes", aliasBody, aliasKey)
+	if status != http.StatusBadRequest {
+		t.Fatalf("new publication with alias key = %d (%s), want 400", status, data)
+	}
+	status, data = terminalGet(t, h, alice.DeviceToken, "/v1/terminal/boxes/"+aliasID)
+	if status != http.StatusNotFound {
+		t.Fatalf("alias-key publication was created: %d (%s)", status, data)
+	}
+
 	bobBoxID := uuidpkg.New().String()
 	bobBoxBody := terminalBoxBody(t, bobBoxID, "SharedTrainer", "BobBox", 2, 2)
 	status, data = terminalPost(t, h, bob.DeviceToken, "/v1/terminal/boxes", bobBoxBody)

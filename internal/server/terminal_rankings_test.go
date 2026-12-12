@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json/v2"
 	"net/http"
 	"strconv"
@@ -278,6 +279,45 @@ func TestTerminalWeeklyRankingsAndGeonet(t *testing.T) {
 		seen[record] = true
 	}
 
+	// Submission is a PUT on the week resource; other methods
+	// are refused without touching standings.
+	{
+		values := []string{"1", "2", "3"}
+		wire := make([]any, len(records))
+		for i := range records {
+			wire[i] = map[string]any{"record_id": records[i], "value": values[i]}
+		}
+		body, err := json.Marshal(map[string]any{
+			"profile":          terminalProfile("RankAlice", 1, 2),
+			"trainer_type":     1,
+			"birth_month":      1,
+			"favorite_species": 25,
+			"records":          wire,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		path := "/v1/terminal/rankings/" + strconv.FormatInt(week, 10)
+		methodStatus, _, methodData := onlineDo(t, h, http.MethodPost, path, body, mutationHeaders(alice.DeviceToken, h.epoch, randomKey(t)))
+		if methodStatus != http.StatusMethodNotAllowed {
+			t.Fatalf("POST rankings submit = %d (%s), want 405", methodStatus, methodData)
+		}
+	}
+
+	// Record values are canonical uint32 decimals; the largest
+	// value is admitted. A fourth account in its own groups
+	// carries this phase so the shared-group totals below stay
+	// exact.
+	dave := mustCreateAccount(t, h, "RankDave", "rank-dave-phone")
+	for _, bad := range []string{"4294967296", "-1", "010", "1.5", ""} {
+		bStatus, bData := terminalRankSubmit(t, h, dave.DeviceToken, week, "BoundTrainer", 3, 3, 200, records, []string{bad, "1", "1"})
+		if bStatus != http.StatusBadRequest {
+			t.Errorf("record value %q: status = %d, want 400 (body: %s)", bad, bStatus, bData)
+		}
+	}
+	bStatus, bData := terminalRankSubmit(t, h, dave.DeviceToken, week, "BoundTrainer", 3, 3, 200, records, []string{"4294967295", "1", "1"})
+	terminalExpectOK(t, "submit the largest uint32 value", bStatus, bData)
+
 	// Three accounts contribute once each under frozen group
 	// memberships: alice and bob share trainer type 1, birth
 	// month 1, and favorite species 25; carol stands alone in
@@ -412,36 +452,17 @@ func TestTerminalWeeklyRankingsAndGeonet(t *testing.T) {
 	if r, ok := terminalCountField(own, "region"); !ok || r != 0 {
 		t.Errorf("carol cleared region = %v, want 0", own["region"])
 	}
-}
 
-// Ranking submission is a PUT on the week resource; other
-// methods on that path are refused without touching standings.
-func TestTerminalRankingsSubmitRequiresPut(t *testing.T) {
-	h := startSvc(t, t.TempDir(), nil)
-	alice := mustCreateAccount(t, h, "RankMethodAlice", "rank-method-phone")
-	rankings := terminalRankingsGet(t, h, alice.DeviceToken)
-	week := terminalRankWeek(t, rankings)
-	records := terminalSelectedRecordIDs(t, rankings)
-	values := []string{"1", "2", "3"}
-	wire := make([]any, len(records))
-	for i := range records {
-		wire[i] = map[string]any{"record_id": records[i], "value": values[i]}
-	}
-	body, err := json.Marshal(map[string]any{
-		"profile":          terminalProfile("RankMethodAlice", 1, 2),
-		"trainer_type":     1,
-		"birth_month":      1,
-		"favorite_species": 25,
-		"records":          wire,
-	})
-	if err != nil {
+	// Ranking rows past the retained weeks are purged by the
+	// bounded cleanup.
+	clock.Set(giftEpoch.Add(24*time.Hour + 5*7*24*time.Hour))
+	h.srv.runDurableCleanup()
+	var remaining int
+	if err := h.srv.db.QueryRowContext(context.Background(),
+		"SELECT COUNT(*) FROM terminal_rankings WHERE week = ?", week).Scan(&remaining); err != nil {
 		t.Fatal(err)
 	}
-	path := "/v1/terminal/rankings/" + strconv.FormatInt(week, 10)
-	status, _, data := onlineDo(t, h, http.MethodPost, path, body, mutationHeaders(alice.DeviceToken, h.epoch, randomKey(t)))
-	if status != http.StatusMethodNotAllowed {
-		t.Fatalf("POST rankings submit = %d (%s), want 405", status, data)
+	if remaining != 0 {
+		t.Fatalf("ranking rows for week %d after cleanup = %d, want 0", week, remaining)
 	}
-	status, data = terminalRankSubmit(t, h, alice.DeviceToken, week, "RankMethodAlice", 1, 1, 25, records, values)
-	expectStatus(t, "PUT rankings submit", status, http.StatusOK, data)
 }
