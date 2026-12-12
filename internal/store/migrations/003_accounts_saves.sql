@@ -85,7 +85,7 @@ CREATE TABLE mutation_receipts (
 	"key" TEXT NOT NULL,
 	request_hash BLOB NOT NULL CHECK (length(request_hash) = 32),
 	status INTEGER NOT NULL,
-	response BLOB NOT NULL,
+	response BLOB NOT NULL CHECK (length(response) > 0),
 	created_at INTEGER NOT NULL,
 	PRIMARY KEY (account_id, device_id, method, path, "key")
 ) STRICT;

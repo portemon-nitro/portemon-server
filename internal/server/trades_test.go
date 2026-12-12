@@ -1067,13 +1067,14 @@ func TestTradePartyLimitsAndOwnershipGuards(t *testing.T) {
 func TestTradeCreateCancelQuotaAndReservationCleanup(t *testing.T) {
 	dir := t.TempDir()
 	cfg := testConfig(dir)
-	cfg.StorageBudgetBytes = 8192
+	cfg.StorageBudgetItems = 8
 	h := startSvcCfg(t, dir, nil, cfg)
 	alice, bob, frozen, aliceClient, bobClient := startTradeClients(t, h, "union_room")
 
-	// Repeated aborted rounds with no offers still consume the
-	// fixed per-round ledger charge, so the budget eventually
-	// refuses a new round before any confirmation could fail on it.
+	// Repeated aborted rounds with no offers still consume one
+	// item per participant row (two per round), so the budget
+	// eventually refuses a new round before any confirmation
+	// could fail on it.
 	partyRevision := map[*onlinePlayer]string{alice: "1", bob: "1"}
 	clients := map[*onlinePlayer]*coopClient{alice: aliceClient, bob: bobClient}
 	quotaHit := false

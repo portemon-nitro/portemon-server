@@ -299,7 +299,7 @@ func (s *Server) createTowerChallenge(w http.ResponseWriter, r *http.Request, pl
 		}
 		digestSum := sha256.Sum256(snapshotBytes)
 		digest := hex.EncodeToString(digestSum[:])
-		headroom := int64(len(snapshotBytes)) + towerChallengeReserve + towerRowChargeBytes + metadataGrowthHeadroom
+		headroom := int64(len(snapshotBytes)) + metadataGrowthHeadroom
 		if reserveErr := s.checkPhysicalReserveFor(headroom); reserveErr != nil {
 			return mutationReply{}, reserveErr
 		}
@@ -315,10 +315,10 @@ func (s *Server) createTowerChallenge(w http.ResponseWriter, r *http.Request, pl
 			`INSERT INTO tower_challenges
 			 (id, account_id, playthrough_id, creation_epoch, rank, room, mode, state, request_hash,
 			  snapshot, snapshot_sha256, created_at, expires_at, terminal_at, result_json, result_sha256,
-			  result_hash, result_key, published_team_id, reserved_charge)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, NULL, ?)`,
+			  result_hash, result_key, published_team_id)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, NULL)`,
 			challengeID, p.accountID, playthroughID, s.meta.RecoveryEpoch, rank, room, mode,
-			requestHash[:], snapshotBytes, digest, now, expiresAt, int64(towerChallengeReserve)); insertErr != nil {
+			requestHash[:], snapshotBytes, digest, now, expiresAt); insertErr != nil {
 			return mutationReply{}, insertErr
 		}
 		resp := towerResponseFromSnapshot(playthroughID, snap, digest, "open", s.meta.RecoveryEpoch, now, expiresAt, false)

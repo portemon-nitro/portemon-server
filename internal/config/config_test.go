@@ -17,7 +17,7 @@ var envKeys = []string{
 	"PORTEMON_PUBLIC_URL",
 	"PORTEMON_LOG_LEVEL",
 	"PORTEMON_TRUSTED_PROXIES",
-	"PORTEMON_STORAGE_BUDGET_BYTES",
+	"PORTEMON_STORAGE_BUDGET_ITEMS",
 }
 
 // unsetPortemon clears every PORTEMON_* variable for the duration of a test.

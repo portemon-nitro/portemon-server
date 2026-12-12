@@ -126,7 +126,7 @@ belong to startup recovery.
 Per-feature limits compose into one machine budget (see
 `docs/deployment.md` for the measured envelope): live/closed
 presences, sessions, battles, queued event bytes, receipts,
-concurrent large transfers, and the logical storage budget are
+concurrent large transfers, and the logical item budget are
 all bounded in code, evicted queue entries are cleared rather
 than retained by backing arrays, and the container carries
 `GOMEMLIMIT` plus operator-set memory/CPU ceilings so admission

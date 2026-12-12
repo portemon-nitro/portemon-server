@@ -506,11 +506,11 @@ func (s *Server) putTerminalGeonet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	key := r.Header.Get("Idempotency-Key")
-	// Clearing is a pre-funded withdrawal: the location row
-	// carried its clear-receipt reserve since opt-in, so the
-	// clear (delete row + full receipt) always reduces the
-	// logical charge and is admitted under the emergency
-	// reserve via receiptReclamation, even at exhausted budgets.
+	// Clearing is a withdrawal: the location row is one item
+	// and its clear receipt is one item, so the clear (delete
+	// row + full receipt) never increases the item count and
+	// is admitted under the emergency reserve via
+	// receiptReclamation, even at exhausted budgets.
 	// The full receipt is retained so a delayed retry of an
 	// earlier clear cannot undo a newer location. Setting a
 	// location is discretionary growth under receiptFull.
@@ -555,7 +555,7 @@ func (s *Server) putTerminalGeonet(w http.ResponseWriter, r *http.Request) {
 			return mutationReply{}, encErr
 		}
 		// Clearing is admitted by writeOnce's reclamation
-		// pass against the pre-funded reserve; setting a
+		// pass (the deleted row offsets the receipt item); setting a
 		// location is admitted by its ordinary receipt pass
 		// over the final state. No discretionary quota gate
 		// may stand between the user and withdrawal.

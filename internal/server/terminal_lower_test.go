@@ -106,13 +106,13 @@ func TestTerminalProfileValidationAndAttribution(t *testing.T) {
 func TestTerminalQuotaLimitsAndReserve(t *testing.T) {
 	dir := t.TempDir()
 	cfg := testConfig(dir)
-	cfg.StorageBudgetBytes = 14000
+	cfg.StorageBudgetItems = 3
 	h := startSvcCfg(t, dir, nil, cfg)
 	installGiftClock(h, giftEpoch.Add(time.Hour))
 	alice := mustCreateAccount(t, h, "QuotaAlice", "quota-alice-phone")
 
-	// Each box charges its publication base plus payload and
-	// profile bytes against the shared budget; the budget
+	// Each box charges one item against the shared budget;
+	// the budget
 	// refuses further growth with no partial row.
 	published := 0
 	for published < 10 {

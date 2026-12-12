@@ -22,18 +22,6 @@ import (
 // device, or playthrough identifier.
 
 const (
-	terminalPublicationChargeBase = 4096
-	terminalViewChargeBytes       = 512
-	terminalRankingChargeBytes    = 1024
-	terminalGeonetChargeBytes     = 1024
-	// A location row pre-funds the full receipt its later
-	// {country:0,region:0} clear must store (the clear body is
-	// the constant 24-byte `{"country":0,"region":0}` reply;
-	// 32 bytes leaves slack): clearing therefore always reduces
-	// the logical charge and stays admissible at exhausted
-	// budgets under the emergency reserve (receiptReclamation).
-	terminalGeonetClearReserveBytes = mutationReceiptChargeBytes + 32
-
 	terminalMaxActivePerKind  = 20
 	terminalMaxRowsPerAccount = 256
 	terminalMaxViewsPerItem   = 1000
@@ -76,48 +64,46 @@ var terminalVideoFormats = map[string]bool{
 	"flat_single": true, "flat_double": true, "multi": true,
 }
 
-// terminalChargesTx returns the durable storage charge for
-// terminal publications, distinct views and saves, weekly
-// ranking rows, and the voluntary location row: a fixed charge
-// per publication plus its exact profile and payload bytes, a
-// fixed charge per view row charged to the viewer, and fixed
-// per-row charges for rankings and location. Both the account
-// and the aggregate budget consume the same charge.
-func terminalChargesTx(ctx context.Context, tx *sql.Tx, accountID string) (int64, int64, error) {
-	accountPub, err := sumChargeTx(ctx, tx, "? + length(payload) + length(CAST(profile_json AS BLOB))", int64(terminalPublicationChargeBase), "terminal_publications", "WHERE owner_account_id = ?", accountID)
-	if err != nil {
+// terminalItemCountsTx returns the item count for terminal
+// publications, distinct views and saves, weekly ranking
+// rows, and the voluntary location row: one item per row in
+// each table (views charged to the viewer), for the account
+// and globally.
+func terminalItemCountsTx(ctx context.Context, tx *sql.Tx, accountID string) (int64, int64, error) {
+	var accountPub, globalPub int64
+	if err := tx.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM terminal_publications WHERE owner_account_id = ?", accountID).Scan(&accountPub); err != nil {
 		return 0, 0, err
 	}
-	globalPub, err := sumChargeTx(ctx, tx, "? + length(payload) + length(CAST(profile_json AS BLOB))", int64(terminalPublicationChargeBase), "terminal_publications", "")
-	if err != nil {
+	if err := tx.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM terminal_publications").Scan(&globalPub); err != nil {
 		return 0, 0, err
 	}
-	accountViews, err := countChargeTx(ctx, tx, int64(terminalViewChargeBytes), "terminal_views", "WHERE viewer_account_id = ?", accountID)
-	if err != nil {
+	var accountViews, globalViews int64
+	if err := tx.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM terminal_views WHERE viewer_account_id = ?", accountID).Scan(&accountViews); err != nil {
 		return 0, 0, err
 	}
-	globalViews, err := countChargeTx(ctx, tx, int64(terminalViewChargeBytes), "terminal_views", "")
-	if err != nil {
+	if err := tx.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM terminal_views").Scan(&globalViews); err != nil {
 		return 0, 0, err
 	}
-	accountRank, err := countChargeTx(ctx, tx, int64(terminalRankingChargeBytes), "terminal_rankings", "WHERE account_id = ?", accountID)
-	if err != nil {
+	var accountRank, globalRank int64
+	if err := tx.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM terminal_rankings WHERE account_id = ?", accountID).Scan(&accountRank); err != nil {
 		return 0, 0, err
 	}
-	globalRank, err := countChargeTx(ctx, tx, int64(terminalRankingChargeBytes), "terminal_rankings", "")
-	if err != nil {
+	if err := tx.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM terminal_rankings").Scan(&globalRank); err != nil {
 		return 0, 0, err
 	}
-	// Each location row also carries its clear-receipt reserve,
-	// so the pre-funded withdrawal charge is visible to every
-	// admission in both budgets from opt-in time onward.
-	geonetRowCharge := int64(terminalGeonetChargeBytes) + int64(terminalGeonetClearReserveBytes)
-	accountGeo, err := countChargeTx(ctx, tx, geonetRowCharge, "terminal_geonet", "WHERE account_id = ?", accountID)
-	if err != nil {
+	var accountGeo, globalGeo int64
+	if err := tx.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM terminal_geonet WHERE account_id = ?", accountID).Scan(&accountGeo); err != nil {
 		return 0, 0, err
 	}
-	globalGeo, err := countChargeTx(ctx, tx, geonetRowCharge, "terminal_geonet", "")
-	if err != nil {
+	if err := tx.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM terminal_geonet").Scan(&globalGeo); err != nil {
 		return 0, 0, err
 	}
 	return accountPub + accountViews + accountRank + accountGeo,

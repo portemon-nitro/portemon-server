@@ -152,6 +152,24 @@ func parseUUIDCursor(r *http.Request) (string, *apiError) {
 	return after, nil
 }
 
+// parseFriendCodeCursor validates the friends cursor, whose values
+// are friend codes rather than UUIDs. An absent parameter means the
+// first page; a present-but-empty or malformed value is refused.
+// normalizeFriendCode uppercases its input, and stored friend codes
+// are uppercase, so a normalized cursor compares correctly against
+// the stored codes and round-trips through next_after.
+func parseFriendCodeCursor(r *http.Request) (string, *apiError) {
+	values := r.URL.Query()
+	if _, present := values["after"]; !present {
+		return "", nil
+	}
+	code, ok := normalizeFriendCode(values.Get("after"))
+	if !ok {
+		return "", invalidRequest("after must be a friend code")
+	}
+	return code, nil
+}
+
 // mutualAccountSet returns the mutual-friend rows for accountID
 // together with their account IDs as a lookup set.
 func (s *Server) mutualAccountSet(ctx context.Context, accountID string) (map[string]bool, []friendIdentity, error) {
@@ -257,9 +275,10 @@ func (s *Server) listOnlineFriends(w http.ResponseWriter, r *http.Request, prese
 		s.writeError(w, r, limitErr)
 		return
 	}
-	after := ""
-	if _, present := r.URL.Query()["after"]; present {
-		after = r.URL.Query().Get("after")
+	after, afterErr := parseFriendCodeCursor(r)
+	if afterErr != nil {
+		s.writeError(w, r, afterErr)
+		return
 	}
 	unlock := s.lockIdentity()
 	defer unlock()
@@ -302,8 +321,18 @@ func (s *Server) listOnlineFriends(w http.ResponseWriter, r *http.Request, prese
 		}
 		m.touchLocked(viewer, m.now())
 		page := friendListWire{Friends: []friendRowWire{}}
+		// Empty-page envelopes are measured once, with and without a
+		// reserved cursor (a twelve-symbol friend code, the fixed
+		// length of every next_after this handler emits). A cursor is
+		// reserved whenever further entries remain beyond the
+		// candidate, so the maxOutcomeBodyLimit cap holds for the
+		// final body including next_after; the first entry is always
+		// accepted, matching history pagination.
+		withCursor := page
+		withCursor.NextAfter = strPtr("000000000000")
+		accumulator := pageEntryAccumulator{envelopes: measurePageEnvelopes(page, withCursor)}
 		remaining := false
-		for _, row := range mutuals {
+		for idx, row := range mutuals {
 			if after != "" && row.friendCode <= after {
 				continue
 			}
@@ -318,7 +347,13 @@ func (s *Server) listOnlineFriends(w http.ResponseWriter, r *http.Request, prese
 					entry.Participant = &view
 				}
 			}
+			entrySize := encodedEntrySize(entry)
+			if !accumulator.accepts(entrySize, idx < len(mutuals)-1) {
+				remaining = true
+				break
+			}
 			page.Friends = append(page.Friends, entry)
+			accumulator.add(entrySize)
 		}
 		if remaining && len(page.Friends) > 0 {
 			page.NextAfter = strPtr(page.Friends[len(page.Friends)-1].FriendCode)

@@ -373,16 +373,16 @@ func TestLegacyTradeHistoryCoherentWithFirstGTSCommit(t *testing.T) {
 
 // --- R02: withdrawal of visibility at capacity ---
 
-func review3GlobalCharges(t *testing.T, h *svcHandle, accountID string) int64 {
+func review3GlobalItems(t *testing.T, h *svcHandle, accountID string) int64 {
 	t.Helper()
 	var global int64
 	err := store.Write(context.Background(), h.db, func(tx *sql.Tx) error {
-		_, globalBytes, chargesErr := domainChargesTx(context.Background(), tx, accountID)
-		global = globalBytes
-		return chargesErr
+		_, globalItems, countsErr := domainItemCountsTx(context.Background(), tx, accountID)
+		global = globalItems
+		return countsErr
 	})
 	if err != nil {
-		t.Fatalf("read global charges: %v", err)
+		t.Fatalf("read global items: %v", err)
 	}
 	return global
 }
@@ -411,7 +411,7 @@ func TestTerminalWithdrawalAtCapacity(t *testing.T) {
 	// discretionary growth is admissible anywhere.
 	bobSave := uuidpkg.New().String()
 	mustPutSave(t, h, bob, bobSave, randomKey(t), saveBody(t, "0", "0", []byte("bob-fill-payload")))
-	h.srv.cfg.StorageBudgetBytes = review3GlobalCharges(t, h, alice.AccountID)
+	h.srv.cfg.StorageBudgetItems = review3GlobalItems(t, h, alice.AccountID)
 	var free atomic.Int64
 	free.Store(emergencyReserveBytes)
 	h.srv.freeSpace = func() (int64, error) { return free.Load(), nil }
@@ -959,8 +959,8 @@ func BenchmarkDomainChargesMixedDomains(b *testing.B) {
 				VALUES (?, ?, ?, ?, 'svc', ?, 'heartgold', 'eng', ?, '1', 1, zeroblob(4096), ?, 'gen4-gift-v1')`, accountID, playthroughID, fmt.Sprintf("bench-gift-%d", i), uuidpkg.New().String(), epoch, int64(i), hash(i+7000)); err != nil {
 				return err
 			}
-			if err := exec(`INSERT INTO tower_challenges (id, account_id, playthrough_id, creation_epoch, rank, room, mode, state, request_hash, snapshot, snapshot_sha256, created_at, expires_at, terminal_at, reserved_charge)
-				VALUES (?, ?, ?, ?, 1, 1, 'ranked', 'abandoned', ?, zeroblob(4096), ?, 1, 9999999999, 2, 0)`, uuidpkg.New().String(), accountID, playthroughID, epoch, hash(i+8000), strings.Repeat("a", 64)); err != nil {
+			if err := exec(`INSERT INTO tower_challenges (id, account_id, playthrough_id, creation_epoch, rank, room, mode, state, request_hash, snapshot, snapshot_sha256, created_at, expires_at, terminal_at)
+				VALUES (?, ?, ?, ?, 1, 1, 'ranked', 'abandoned', ?, zeroblob(4096), ?, 1, 9999999999, 2)`, uuidpkg.New().String(), accountID, playthroughID, epoch, hash(i+8000), strings.Repeat("a", 64)); err != nil {
 				return err
 			}
 			tradeID := uuidpkg.New().String()
@@ -986,12 +986,12 @@ func BenchmarkDomainChargesMixedDomains(b *testing.B) {
 		if txnErr != nil {
 			b.Fatal(txnErr)
 		}
-		accountBytes, globalBytes, chargesErr := domainChargesTx(ctx, tx, accountID)
+		accountItems, globalItems, countsErr := domainItemCountsTx(ctx, tx, accountID)
 		_ = tx.Rollback()
-		if chargesErr != nil {
-			b.Fatal(chargesErr)
+		if countsErr != nil {
+			b.Fatal(countsErr)
 		}
-		sink += accountBytes + globalBytes
+		sink += accountItems + globalItems
 	}
 }
 

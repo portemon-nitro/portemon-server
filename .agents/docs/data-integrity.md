@@ -129,44 +129,39 @@ RPO, and operators reconcile bans issued after that snapshot.
 
 ## Bounded retention
 
-Retention is bounded by logical byte budgets, a physical
+Retention is bounded by logical item budgets, a physical
 free-space reserve, and bounded ephemeral cleanup — one
-account of the rules:
+account of the rules: one item per retained row in each charged
+table, counted against a per-account cap (16384 items) and the
+configured total item budget (`PORTEMON_STORAGE_BUDGET_ITEMS`).
 
 - **Logical budgets.** Save payloads keep the newest five
-  revisions per playthrough under per-account and total caps.
-  Trade rounds charge 4096 bytes of metadata from creation
-  (including empty, aborted, and indeterminate rounds), the
-  actual selected-record bytes, and the manifest — reserved at
-  the 128 KiB worst case while offers are accepted, retained at
-  actual size after the decision, and split between the two
-  participant accounts by seat. Quota refusal happens before a
-  round or offer is accepted (all charged accounts checked), so
-  a later confirmation never fails on a new discretionary
-  charge. Gift receipts charge 4096 bytes plus the exact stored
-  template bytes per receipt against the same account and
-  aggregate budgets, with a per-account receipt count cap; an
+  revisions per playthrough under per-account and total caps
+  (one item per retained save version). Trade rounds charge
+  one item per trade participant row from creation (including
+  empty, aborted, and indeterminate rounds), to that seat's
+  account. Quota refusal happens before a round or offer is
+  accepted (all charged accounts checked), so a later
+  confirmation never fails on a new discretionary item. Gift
+  receipts charge one item per receipt against the same
+  account and aggregate budgets, with a per-account receipt
+  count cap; an
   existing receipt replays without new growth, so a refused
   claim leaves no partial row and a retry under an exhausted
   budget still returns the stored entitlement. Gift receipts
   are lifetime history for their playthrough (including after
   the save is deleted) and are never pruned to make room.
-- **Exchange ledger.** Listings charge 4096 bytes per row plus
-  exact stored record and preview bytes; operations charge
-  4096 per row plus the full stored decision bytes, including
-  the payloads embedded in the decision, because the decision
-  is a second persisted representation of those bytes; the
-  fixed row charge already covers the application
-  acknowledgement columns, so acknowledging adds no charge.
+- **Exchange ledger.** Listings charge one item per row to
+  the owner; operations charge one item per row to the acting
+  account. Acknowledging an operation updates its existing
+  row, so it adds no item.
   New operations are admitted only within the per-account
   operation cap after reserving one completion row per
   outstanding listing, so terminal settlement always has its
-  reserved slot. A deposit is admitted only if the aggregate
-  budget also covers the worst-case eventual incoming record
-  and one terminal decision, so a committed claim or withdrawal
-  never needs a new discretionary charge; exchanges charge the
-  buyer, and terminal completions are exempt from quota and
-  reserve refusal. Operation rows are capped per account;
+  reserved slot, so a committed claim or withdrawal never
+  needs a new discretionary item; exchanges charge the buyer,
+  and terminal completions are exempt from quota and reserve
+  refusal. Operation rows are capped per account;
   committed decisions are never pruned. The abort fence is
   not an operation row: a cancel presents the original
   request's exact bytes, the server verifies their digest,
@@ -201,16 +196,15 @@ account of the rules:
   is the first supported write format (no deployment ever
   accepted a pre-generation journal), so exact legacy write
   retries and cancels are unsupported, not adapted to.
-- **Terminal publications.** A publication charges 4096 bytes
-  plus its exact profile and canonical payload bytes to the
-  publisher, a view or save row charges 512 bytes to the
-  viewer, and ranking and location rows charge 1024 bytes each,
-  all inside the same account and aggregate budgets. Active
+- **Terminal publications.** A publication charges one item
+  to the publisher, a view row charges one item to the viewer,
+  and ranking and location rows charge one item each, all
+  inside the same account and aggregate budgets. Active
   publications cap at 20 per kind per account with a 256-row
   retained total, views cap at 1000 distinct viewers per item
   and 4096 rows per viewer, and ranking rows are retained for
   the current and three previous weeks. A location row also
-  pre-funds the full receipt its later clear must store, so
+  offsets the one receipt item its later clear stores, so
   clearing is a net-negative (reclamation) transition.
   Publications expire 90
   days after upload (views never extend retention); owner
@@ -224,18 +218,13 @@ account of the rules:
   banned-owned record is invisible before any purge runs.
   Publication rows are display data only and never carry the
   trade ledger or any ownership entitlement.
-- **Tower challenges and teams.** A rank row charges 1024
-  bytes; a challenge charges 4096 bytes plus its exact frozen
-  snapshot bytes, and while it is open it also carries the
-  reserved worst-case terminal growth (8 KiB result plus
-  16 KiB optional team), released at the terminal decision in
-  favour of the actual result bytes; a published team charges
-  4096 bytes plus its exact team and profile bytes. All of it
-  sits in the same account and aggregate budgets, summed once
+- **Tower challenges and teams.** A rank row, a challenge
+  row, and a published team row charge one item each. All of
+  it sits in the same account and aggregate budgets, summed once
   into the shared aggregate. Creation is refused on quota or
   physical reserve before any row lands; the terminal result
-  is pre-reserved, so it never fails on a new discretionary
-  charge, and rank update, optional publication (including
+  adds no new row, so it never fails on a new discretionary
+  item, and rank update, optional publication (including
   atomic oldest-team replacement at the twenty-team cap), and
   the committed outcome land in one transaction. Open
   challenges expire after thirty days with no inferred result;
@@ -261,11 +250,11 @@ account of the rules:
   backup staging/cache, and restore headroom are operational
   budgets sized from measured disk capacity (see
   `docs/deployment.md` and `docs/backup-and-recovery.md`).
-  Logical budgets are not disk budgets: save payload bytes
-  exclude indexes, metadata, and table growth.
-- **Mutation receipts.** Ordinary receipts charge 4096 bytes
-  per row plus their exact stored response bytes in the same
-  budgets, admitted (with the physical reserve) inside the
+  Item budgets are not disk budgets: row counts exclude
+  payload sizes, indexes, metadata, and table growth.
+- **Mutation receipts.** Ordinary receipts charge one item
+  per row in the same budgets, admitted (with the physical
+  reserve) inside the
   mutation transaction before commit; a retry replays the
   stored reply and never re-runs the effect. That full receipt
   is mandatory for mutable operations, however small (Geonet

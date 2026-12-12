@@ -18,7 +18,6 @@ import (
 
 const (
 	maxPayloadBytes      = 8 << 20
-	maxAccountPayload    = 64 << 20
 	maxLiveHeads         = 20
 	maxPlaythroughIDs    = 1024
 	retainedRevisions    = 5

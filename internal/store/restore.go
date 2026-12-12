@@ -45,8 +45,7 @@ type RestoreResult struct {
 }
 
 // restoreMarker is the durable record of an interrupted restore. The
-// service ID is stored in compact (hyphen-less) hex form; it is
-// normalized back to canonical form when the marker is read.
+// service ID is stored in canonical UUID form.
 type restoreMarker struct {
 	Format            string `json:"format"`
 	OperationID       string `json:"operation_id"`
@@ -144,18 +143,6 @@ func isCanonicalUUID(value string) bool {
 	return err == nil && parsed.String() == value && !parsed.IsZero()
 }
 
-func compactUUID(value string) string {
-	return strings.ReplaceAll(value, "-", "")
-}
-
-func normalizeServiceID(value string) string {
-	decoded, err := hex.DecodeString(value)
-	if err != nil || len(decoded) != 16 || hex.EncodeToString(decoded) != value {
-		return value
-	}
-	return value[0:8] + "-" + value[8:12] + "-" + value[12:16] + "-" + value[16:20] + "-" + value[20:32]
-}
-
 // Restore replaces the database in dataDir with a verified copy of the
 // snapshot in snapshotDir, preserving service_id and installing one
 // fresh recovery epoch with provenance. The caller must already hold
@@ -184,29 +171,33 @@ func Restore(ctx context.Context, dataDir, snapshotDir, confirmServiceID string,
 }
 
 // loadSnapshotSource validates one completed snapshot directory and its
-// manifest, returning the manifest and the declared schema version.
-func loadSnapshotSource(snapshotDir string, migrations []migration) (Manifest, int, error) {
+// manifest. The snapshot must be at this binary's current schema
+// version; older or newer snapshots are rejected.
+func loadSnapshotSource(snapshotDir string, migrations []migration) (Manifest, error) {
 	for _, name := range []string{"portemon.db", "manifest.json"} {
 		info, err := os.Lstat(filepath.Join(snapshotDir, name))
 		if err != nil {
-			return Manifest{}, 0, fmt.Errorf("store: inspect snapshot %s: %w", name, err)
+			return Manifest{}, fmt.Errorf("store: inspect snapshot %s: %w", name, err)
 		}
 		if !info.Mode().IsRegular() {
-			return Manifest{}, 0, fmt.Errorf("store: snapshot %s is not a regular file", name)
+			return Manifest{}, fmt.Errorf("store: snapshot %s is not a regular file", name)
 		}
 	}
 	manifest, err := readManifest(snapshotDir)
 	if err != nil {
-		return Manifest{}, 0, err
+		return Manifest{}, err
 	}
 	declared, err := strconv.Atoi(manifest.SchemaVersion)
 	if err != nil {
-		return Manifest{}, 0, errors.New("store: snapshot manifest schema_version is invalid")
+		return Manifest{}, errors.New("store: snapshot manifest schema_version is invalid")
 	}
 	if declared > len(migrations) {
-		return Manifest{}, 0, fmt.Errorf("store: snapshot schema version %d is newer than this binary supports (%d)", declared, len(migrations))
+		return Manifest{}, fmt.Errorf("store: snapshot schema version %d is newer than this binary supports (%d)", declared, len(migrations))
 	}
-	return manifest, declared, nil
+	if declared != len(migrations) {
+		return Manifest{}, fmt.Errorf("store: snapshot schema version %d does not match this binary's schema version (%d)", declared, len(migrations))
+	}
+	return manifest, nil
 }
 
 // stageSnapshotCopy removes staging left by a restore that stopped
@@ -258,7 +249,7 @@ func freshRestore(ctx context.Context, dataDir, snapshotDir, confirmServiceID st
 	if err != nil {
 		return RestoreResult{}, err
 	}
-	manifest, declared, err := loadSnapshotSource(snapshotDir, migrations)
+	manifest, err := loadSnapshotSource(snapshotDir, migrations)
 	if err != nil {
 		return RestoreResult{}, err
 	}
@@ -283,7 +274,7 @@ func freshRestore(ctx context.Context, dataDir, snapshotDir, confirmServiceID st
 		}
 	}()
 
-	targetEpoch, restoredAt, err := stageRestoredDatabase(ctx, stagedPath, manifest, declared, migrations, carriedHistory)
+	targetEpoch, restoredAt, err := stageRestoredDatabase(ctx, stagedPath, manifest, migrations, carriedHistory)
 	if err != nil {
 		return RestoreResult{}, err
 	}
@@ -322,7 +313,7 @@ func freshRestore(ctx context.Context, dataDir, snapshotDir, confirmServiceID st
 	marker := restoreMarker{
 		Format:            restoreMarkerFormat,
 		OperationID:       operationID,
-		ServiceID:         compactUUID(manifest.ServiceID),
+		ServiceID:         manifest.ServiceID,
 		SourceEpoch:       manifest.RecoveryEpoch,
 		TargetEpoch:       targetEpoch,
 		SnapshotSHA256:    manifest.DBSHA256,
@@ -364,10 +355,11 @@ func freshRestore(ctx context.Context, dataDir, snapshotDir, confirmServiceID st
 	}, nil
 }
 
-// stageRestoredDatabase migrates the staged copy forward and, in one
-// transaction, installs the new recovery epoch and its provenance row.
-// It returns the target epoch and the restore timestamp.
-func stageRestoredDatabase(ctx context.Context, stagedPath string, manifest Manifest, declared int, migrations []migration, carriedHistory []restoreHistoryRow) (string, string, error) {
+// stageRestoredDatabase verifies the staged copy is at the current
+// schema version and, in one transaction, installs the new recovery
+// epoch and its provenance row. It returns the target epoch and the
+// restore timestamp.
+func stageRestoredDatabase(ctx context.Context, stagedPath string, manifest Manifest, migrations []migration, carriedHistory []restoreHistoryRow) (string, string, error) {
 	db, err := Open(ctx, stagedPath)
 	if err != nil {
 		return "", "", fmt.Errorf("store: open staged database: %w", err)
@@ -383,7 +375,7 @@ func stageRestoredDatabase(ctx context.Context, stagedPath string, manifest Mani
 	if err != nil {
 		return fail(err)
 	}
-	if err := verifyMigrationPrefix(applied, migrations, declared); err != nil {
+	if err := verifyMigrationPrefix(applied, migrations, len(migrations)); err != nil {
 		return fail(err)
 	}
 	if err := checkDB(ctx, db, false); err != nil {
@@ -393,12 +385,8 @@ func stageRestoredDatabase(ctx context.Context, stagedPath string, manifest Mani
 	if err != nil {
 		return fail(err)
 	}
-	if meta.ServiceID != manifest.ServiceID || meta.RecoveryEpoch != manifest.RecoveryEpoch || meta.SchemaVersion != declared {
+	if meta.ServiceID != manifest.ServiceID || meta.RecoveryEpoch != manifest.RecoveryEpoch || meta.SchemaVersion != len(migrations) {
 		return fail(fmt.Errorf("store: staged database metadata %+v does not match the snapshot manifest", meta))
-	}
-
-	if err := Migrate(ctx, db); err != nil {
-		return fail(err)
 	}
 
 	targetEpoch := uuid.New().String()
@@ -755,7 +743,7 @@ func resumeRestore(ctx context.Context, dataDir, snapshotDir, confirmServiceID s
 	if confirmServiceID != marker.ServiceID {
 		return RestoreResult{}, errors.New("store: resume confirmation does not match the recorded operation service ID")
 	}
-	manifest, _, err := loadSnapshotSource(snapshotDir, migrations)
+	manifest, err := loadSnapshotSource(snapshotDir, migrations)
 	if err != nil {
 		return RestoreResult{}, err
 	}
@@ -823,13 +811,12 @@ func readRestoreMarker(dataDir string) (restoreMarker, error) {
 		return restoreMarker{}, fmt.Errorf("store: read restore marker: %w", err)
 	}
 	var marker restoreMarker
-	if err := json.Unmarshal(data, &marker); err != nil {
+	if err := json.Unmarshal(data, &marker, json.RejectUnknownMembers(true)); err != nil {
 		return restoreMarker{}, fmt.Errorf("store: restore marker is not interpretable; marker retained: %w", err)
 	}
 	if marker.Format != restoreMarkerFormat || marker.OperationID == "" {
 		return restoreMarker{}, errors.New("store: restore marker is not interpretable; marker retained")
 	}
-	marker.ServiceID = normalizeServiceID(marker.ServiceID)
 	for _, value := range []string{marker.ServiceID, marker.SourceEpoch, marker.TargetEpoch} {
 		if !isCanonicalUUID(value) {
 			return restoreMarker{}, errors.New("store: restore marker contains a non-canonical UUID; marker retained")

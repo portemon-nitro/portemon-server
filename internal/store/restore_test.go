@@ -267,9 +267,9 @@ func restoreHistory(t *testing.T, path string) (rows []struct {
 
 var uuidPattern = regexp.MustCompile(`[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}`)
 
-// markerTargetEpoch extracts the one UUID in the marker that is neither
-// the source nor the previous epoch: the epoch the interrupted
-// operation assigned before it stopped.
+// markerTargetEpoch extracts the one UUID in the marker that is not
+// among known (the source epoch and the canonical service ID): the
+// epoch the interrupted operation assigned before it stopped.
 func markerTargetEpoch(t *testing.T, dataDir string, known ...string) string {
 	t.Helper()
 	data, err := os.ReadFile(restoreMarkerPath(dataDir)) // #nosec G304 -- test-only temp path
@@ -511,7 +511,7 @@ func TestRestoreIntoEmptyDataDir(t *testing.T) {
 	}
 }
 
-func TestRestoreOldSchemaSnapshotMigratesForward(t *testing.T) {
+func TestRestoreOldSchemaSnapshotRejected(t *testing.T) {
 	ctx := context.Background()
 	dataDir, livePath, meta := newRestoreDataDir(t, "current-row")
 
@@ -523,30 +523,23 @@ func TestRestoreOldSchemaSnapshotMigratesForward(t *testing.T) {
 	}
 
 	acquireRestoreLocks(t, dataDir)
-	result, err := Restore(ctx, dataDir, snapDir, meta.ServiceID, false)
-	if err != nil {
-		t.Fatal(err)
+	if _, err := Restore(ctx, dataDir, snapDir, meta.ServiceID, false); err == nil {
+		t.Fatal("restore of an old-schema snapshot succeeded, want rejection")
+	} else if !strings.Contains(err.Error(), "snapshot schema version 1 does not match") {
+		t.Errorf("restore error = %v, want old-schema rejection", err)
 	}
-	if result.SourceEpoch != meta.RecoveryEpoch {
-		t.Errorf("source_epoch = %q, want %q", result.SourceEpoch, meta.RecoveryEpoch)
+	if _, err := os.Stat(restoreMarkerPath(dataDir)); !os.IsNotExist(err) {
+		t.Errorf("rejected restore left a marker behind (err=%v)", err)
 	}
 	after := restoreMetaAt(t, livePath, true)
-	migrations, err := currentMigrations()
-	if err != nil {
-		t.Fatal(err)
+	if after.ServiceID != meta.ServiceID || after.RecoveryEpoch != meta.RecoveryEpoch {
+		t.Errorf("identity changed after rejected restore: %+v -> %+v", meta, after)
 	}
-	if after.SchemaVersion != len(migrations) {
-		t.Errorf("restored schema version = %d, want current %d after forward migration", after.SchemaVersion, len(migrations))
+	if labels := restoreLabels(t, livePath); !slices.Equal(labels, []string{"current-row"}) {
+		t.Errorf("labels = %v after rejected restore, want live rows untouched", labels)
 	}
-	if after.ServiceID != meta.ServiceID {
-		t.Errorf("service_id changed: %q -> %q", meta.ServiceID, after.ServiceID)
-	}
-	if labels := restoreLabels(t, livePath); !slices.Equal(labels, []string{"from-old-snapshot"}) {
-		t.Errorf("labels = %v, want old snapshot contents", labels)
-	}
-	history := restoreHistory(t, livePath)
-	if len(history) != 1 || history[0].SnapshotHash != manifest.DBSHA256 {
-		t.Errorf("history = %+v, want one row bound to the old snapshot hash %q", history, manifest.DBSHA256)
+	if got := len(restoreHistory(t, livePath)); got != 0 {
+		t.Errorf("restore history rows = %d after rejected restore, want 0", got)
 	}
 }
 
@@ -1010,7 +1003,7 @@ func TestRestoreCrashAfterMarkerResumesWithSameEpoch(t *testing.T) {
 	if err := RequireNoRestore(dataDir); err == nil {
 		t.Fatal("startup check allowed a post-marker crash state")
 	}
-	targetEpoch := markerTargetEpoch(t, dataDir, meta.RecoveryEpoch)
+	targetEpoch := markerTargetEpoch(t, dataDir, meta.RecoveryEpoch, meta.ServiceID)
 	if targetEpoch == meta.RecoveryEpoch {
 		t.Fatal("marker target epoch equals the source epoch")
 	}
@@ -1069,7 +1062,7 @@ func TestRestoreCrashAfterSidecarsResumes(t *testing.T) {
 	dataDir, livePath, snapDir, meta := crashFixture(t)
 	runRestoreCrashChild(t, "after-sidecars", dataDir, snapDir, meta.ServiceID)
 
-	targetEpoch := markerTargetEpoch(t, dataDir, meta.RecoveryEpoch)
+	targetEpoch := markerTargetEpoch(t, dataDir, meta.RecoveryEpoch, meta.ServiceID)
 	if _, err := os.Stat(livePath + "-wal"); !os.IsNotExist(err) {
 		t.Errorf("old WAL sidecar still present after sidecar-cleanup crash point (err=%v)", err)
 	}
@@ -1098,7 +1091,7 @@ func TestRestoreCrashAfterRenameResumesWithoutSecondEpoch(t *testing.T) {
 	dataDir, livePath, snapDir, meta := crashFixture(t)
 	runRestoreCrashChild(t, "after-rename", dataDir, snapDir, meta.ServiceID)
 
-	targetEpoch := markerTargetEpoch(t, dataDir, meta.RecoveryEpoch)
+	targetEpoch := markerTargetEpoch(t, dataDir, meta.RecoveryEpoch, meta.ServiceID)
 	// The rename already published the target; startup is still
 	// blocked by the marker until resume finishes the operation.
 	if err := RequireNoRestore(dataDir); err == nil {
@@ -1135,7 +1128,7 @@ func TestRestoreResumeWithNeitherStageNorTargetFailsClosed(t *testing.T) {
 	ctx := context.Background()
 	dataDir, livePath, snapDir, meta := crashFixture(t)
 	runRestoreCrashChild(t, "after-marker", dataDir, snapDir, meta.ServiceID)
-	_ = markerTargetEpoch(t, dataDir, meta.RecoveryEpoch)
+	_ = markerTargetEpoch(t, dataDir, meta.RecoveryEpoch, meta.ServiceID)
 
 	// Remove every staged candidate under the data directory while
 	// keeping the active database, its sidecars, the locks, the
@@ -1212,7 +1205,7 @@ func TestRestoreHookErrorAfterMarkerKeepsMarkerForResume(t *testing.T) {
 	if err := RequireNoRestore(dataDir); err == nil {
 		t.Fatal("marker missing after post-marker failure")
 	}
-	targetEpoch := markerTargetEpoch(t, dataDir, meta.RecoveryEpoch)
+	targetEpoch := markerTargetEpoch(t, dataDir, meta.RecoveryEpoch, meta.ServiceID)
 
 	restoreHook = nil
 	result, err := Restore(ctx, dataDir, snapDir, meta.ServiceID, true)

@@ -11,7 +11,7 @@ decoder detects encryption from the Gen 4 stored-data terminator word
 once; the stored checksum over words 8..136 then verifies the result.
 Raw archive bytes and card presentation text are never written out:
 only factual generation fields, provenance, and per-path SHA-256
-digests reach the catalog and manifest.
+digests reach the catalog.
 """
 
 import argparse
@@ -580,31 +580,9 @@ def main():
     ordered = sorted(gifts, key=lambda g: (priority(g), g["gift_id"]))
     rotation_ids = [g["gift_id"] for g in ordered]
 
-    for e in entries:
-        for internal in ("_campaign", "_campaign_slug", "_parsed", "_template", "_decoded", "_rel"):
-            e.pop(internal, None)
     for g in gifts:
         for internal in ("_disposition", "_template", "_decoded"):
             g.pop(internal, None)
-    # Manifest provenance/evidence wording without card text.
-    manifest = {
-        "source_archive": "projectpokemon/EventsGallery",
-        "source_commit": "f1f3095183ee54dca63216164adb1f278714ec55",
-        "archive_tarball_sha256": archive_sha,
-        "decoder": "scripts/extract_gift_catalog.py (offline Python decoder implementing pinned PKHeX PCD/PGT semantics)",
-        "pkhex_commit": "cd20cbed02fb817663cd52ee711418a5d4563a4c",
-        "rights_disposition": (
-            "No LICENSE file exists at the pinned EventsGallery root, so no lawful basis to "
-            "redistribute raw WC4/PCD blobs or card presentation text was found. This catalog "
-            "commits only normalized factual generation fields decoded from each source file, "
-            "with per-path SHA-256 provenance and classification in this manifest."
-        ),
-        "candidate_path_count": len(entries),
-        "file_candidate_count": sum(1 for e in entries if e["disposition"] != "directory"),
-        "supplemental_gift_count": len(supplement.get("gifts", [])),
-        "supplemental_sources": supplement.get("sources", []),
-        "entries": entries,
-    }
     rotation = {
         "epoch": "2026-01-05T00:00:00Z",
         "revisions": [{"effective_week": 0, "ordered_gift_ids": rotation_ids}],
@@ -616,7 +594,7 @@ def main():
     # output: an existing rotation.json in the output directory
     # is preserved verbatim (its revisions may already have
     # taken effect) after validating every scheduled ID against
-    # the generated gift set. Rebuilding templates/manifest
+    # the generated gift set. Rebuilding templates
     # never rewrites effective schedule history.
     existing_rotation = out / "rotation.json"
     if existing_rotation.is_file():
@@ -628,10 +606,11 @@ def main():
                     return 1
         rotation = preserved
     out.mkdir(parents=True, exist_ok=True)
-    for name, payload in (("manifest.json", manifest), ("rotation.json", rotation), ("templates.json", templates)):
+    for name, payload in (("rotation.json", rotation), ("templates.json", templates)):
         text = json.dumps(payload, indent=1, sort_keys=True, ensure_ascii=False) + "\n"
         (out / name).write_text(text, encoding="utf-8")
-    print(f"classified {len(entries)} paths ({manifest['file_candidate_count']} files); scheduled {len(rotation_ids)} gifts")
+    file_candidate_count = sum(1 for e in entries if e["disposition"] != "directory")
+    print(f"classified {len(entries)} paths ({file_candidate_count} files); scheduled {len(rotation_ids)} gifts")
     return 0
 
 

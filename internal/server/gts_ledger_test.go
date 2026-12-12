@@ -222,7 +222,7 @@ func FuzzGTSDepositEnvelope(f *testing.F) {
 		if _, err := validateGTSCommon(req.gtsCommonRequest); err != nil {
 			return
 		}
-		if _, _, err := validateGTSMon(req.Mon); err != nil {
+		if _, _, _, _, err := validateGTSMonFull(req.Mon); err != nil {
 			return
 		}
 		if _, err := validateGTSWanted(req.Wanted); err != nil {

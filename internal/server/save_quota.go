@@ -83,60 +83,60 @@ func (s *Server) checkEmergencyReserve() error {
 	return nil
 }
 
-// domainChargesTx sums the logical storage charge of every
-// charged domain for one account and globally: save payloads,
-// synchronous trades, gift receipts, exchange rows (including
-// held listing reserves), terminal publications and views,
-// tower ranks, challenges, and teams, and mutation receipts
-// (fixed charge per row plus any stored response bytes). It is
-// the single aggregate the quota check and admission
+// maxAccountItems caps the items counted for one account in the
+// shared aggregate.
+const maxAccountItems = 16384
+
+// domainItemCountsTx sums the item count of every charged domain
+// for one account and globally: one item per row in each charged
+// table. It is the single aggregate the quota check and admission
 // projections compare with the account cap and the configured
-// budget.
-func domainChargesTx(ctx context.Context, tx *sql.Tx, accountID string) (int64, int64, error) {
-	var accountBytes, globalBytes int64
+// item budget.
+func domainItemCountsTx(ctx context.Context, tx *sql.Tx, accountID string) (int64, int64, error) {
+	var accountItems, globalItems int64
 	if err := tx.QueryRowContext(ctx,
-		"SELECT COALESCE(SUM(length(payload)), 0) FROM save_versions WHERE account_id = ?", accountID).Scan(&accountBytes); err != nil {
+		"SELECT COUNT(*) FROM save_versions WHERE account_id = ?", accountID).Scan(&accountItems); err != nil {
 		return 0, 0, err
 	}
 	if err := tx.QueryRowContext(ctx,
-		"SELECT COALESCE(SUM(length(payload)), 0) FROM save_versions").Scan(&globalBytes); err != nil {
+		"SELECT COUNT(*) FROM save_versions").Scan(&globalItems); err != nil {
 		return 0, 0, err
 	}
-	charges := []func(context.Context, *sql.Tx, string) (int64, int64, error){
-		tradeChargesTx,
-		giftChargesTx,
-		gtsChargesTx,
-		terminalChargesTx,
-		towerChargesTx,
-		mutationReceiptChargesTx,
+	counters := []func(context.Context, *sql.Tx, string) (int64, int64, error){
+		tradeItemCountsTx,
+		giftItemCountsTx,
+		gtsItemCountsTx,
+		terminalItemCountsTx,
+		towerItemCountsTx,
+		mutationReceiptItemCountsTx,
 	}
-	for _, charge := range charges {
-		account, global, err := charge(ctx, tx, accountID)
+	for _, counter := range counters {
+		account, global, err := counter(ctx, tx, accountID)
 		if err != nil {
 			return 0, 0, err
 		}
-		accountBytes += account
-		globalBytes += global
+		accountItems += account
+		globalItems += global
 	}
-	return accountBytes, globalBytes, nil
+	return accountItems, globalItems, nil
 }
 
 func (s *Server) checkQuotasTx(ctx context.Context, tx *sql.Tx, accountID string, budget int64) error {
-	// Physical admission: never let logical charges consume the
+	// Physical admission: never let logical item counts consume the
 	// reserve needed for WAL, terminal transactions, and
 	// recovery on a small shared filesystem.
 	if err := s.checkPhysicalReserve(); err != nil {
 		return err
 	}
-	accountBytes, globalBytes, err := domainChargesTx(ctx, tx, accountID)
+	accountItems, globalItems, err := domainItemCountsTx(ctx, tx, accountID)
 	if err != nil {
 		return err
 	}
-	if accountBytes > maxAccountPayload {
-		return quotaError("account save payload limit reached")
+	if accountItems > maxAccountItems {
+		return quotaError("account item limit reached")
 	}
-	if globalBytes > budget {
-		return quotaError("storage budget reached")
+	if globalItems > budget {
+		return quotaError("item budget reached")
 	}
 	return nil
 }

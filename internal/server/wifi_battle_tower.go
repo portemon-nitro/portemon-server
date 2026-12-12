@@ -10,12 +10,7 @@ package server
 // publishers appear only through their public trainer profile.
 
 const (
-	towerRankChargeBytes    = 1024
-	towerRowChargeBytes     = 4096
-	towerResultReserveBytes = 8192
-	towerTeamReserveBytes   = 16384
-	towerChallengeReserve   = towerResultReserveBytes + towerTeamReserveBytes
-	towerMaxActiveTeams     = 20
+	towerMaxActiveTeams = 20
 	// towerMaxActiveChallenges bounds simultaneously open
 	// challenges per account across all playthroughs (ranked,
 	// practice, and old-epoch indeterminate alike), separately

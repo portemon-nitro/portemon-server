@@ -14,7 +14,7 @@ import (
 
 func metadataFromJSON(text string) (storedSaveMetadata, error) {
 	var meta storedSaveMetadata
-	if err := json.Unmarshal([]byte(text), &meta); err != nil {
+	if err := json.Unmarshal([]byte(text), &meta, json.RejectUnknownMembers(true)); err != nil {
 		return meta, err
 	}
 	return meta, nil

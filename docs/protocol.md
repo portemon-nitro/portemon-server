@@ -192,10 +192,11 @@ well-formed absent or pruned revision returns 404.
 
 Only the newest five payload revisions per playthrough are retained.
 Per account: at most 20 live save heads, 1024 playthrough identities
-(including tombstones and unsynced identities), and 64 MiB of retained
-payload bytes. The configured total logical payload budget
-(`PORTEMON_STORAGE_BUDGET_BYTES`, default 2147483648) also bounds
-growth. Quotas are computed after proposed pruning inside the write
+(including tombstones and unsynced identities), and 16384 items in
+the shared account aggregate (one item per retained save version
+and per row in the other charged domains). The configured total
+item budget (`PORTEMON_STORAGE_BUDGET_ITEMS`, default 131072)
+also bounds growth. Quotas are computed after proposed pruning inside the write
 transaction; a refusal leaves the old head untouched. At most four
 upload bodies are read concurrently process-wide; when full, uploads
 return 503 `upload_busy` with `Retry-After: 5`.
@@ -436,10 +437,9 @@ visible rosters together and clear the round; one-sided refreshes
 are staged invisibly, and no new round starts before the barrier.
 Negotiation expires fifteen minutes after creation; settlement
 must complete within five minutes of the terminal decision or the
-session closes. Retained trade bytes share the save storage
-budgets: 4096 bytes of metadata per round from creation, actual
-selected-record bytes, the manifest (worst-case 128 KiB reserved
-while negotiating), split between the two accounts by seat.
+session closes. Retained trade rows share the item budgets: one
+item per trade participant row from creation (including empty,
+aborted, and indeterminate rounds), charged to that seat's account.
 
 Events to bound participants carry identifiers and state only:
 `trade_parties_ready`, `trade_cursor`, `trade_created`,
@@ -764,7 +764,7 @@ and no legality of the record is promised.
   identity (no preflight ever succeeded) is `404` and fences
   nothing. No operation
   row is written for a fence, so fencing is never refused by
-  the operation cap or the logical budgets (the counter bump
+  the operation cap or the item budgets (the counter bump
   is admitted under the emergency physical reserve), and
   arbitrarily many attempts may be fenced at an unchanged head.
   Against an existing operation with a matching hash the cancel
@@ -828,12 +828,12 @@ pre-mutation rejection) are described with the synchronous
 protocol in `docs/game-integration.md`. Example payloads live
 under `testdata/protocol/gts/`.
 
-Quota: deposits are admitted only with projected headroom for
-the eventual fulfilled record and terminal decision, charged at
-exact stored bytes plus 4096 per listing/operation row against
-the shared account and aggregate budgets. Exchanges charge the
-buyer. Committed terminal claims and withdrawals are never
-refused for a new discretionary charge, and neither is the
+Quota: one item per listing row (charged to its owner) and per
+operation row (charged to the acting account) against the shared
+account and aggregate budgets; a deposit additionally reserves
+the operation slot its eventual completion will take. Exchanges
+charge the buyer. Committed terminal claims and withdrawals are
+never refused for a new discretionary item, and neither is the
 generation fence for a request that never committed (an
 in-place attempt-generation bump under the emergency physical
 reserve; it writes no row). A banned publisher's
@@ -923,9 +923,9 @@ the same id with different bytes is `409 idempotency_conflict`.
 No receipt row is stored for a publication: this guarantee
 lasts exactly while the publication row is retained, and after
 retention purge the same id is simply a new publication.
-Creation charges the publication (4096 plus exact payload and
-profile bytes) against the shared account and aggregate
-budgets and the physical reserve; refusals publish nothing.
+Creation charges one item for the publication row against the
+shared account and aggregate budgets and the physical reserve;
+refusals publish nothing.
 Each account holds at most 20 active publications per kind
 (90-day retention from upload, never extended by views) and at
 most 256 retained rows in total.
@@ -956,7 +956,7 @@ most 256 retained rows in total.
 - `POST /v1/terminal/boxes/{id}/view`,
   `POST /v1/terminal/dress-up/{id}/view`, and
   `POST /v1/terminal/videos/{video_number}/view` record the
-  first view by an account (512 bytes charged to the viewer,
+  first view by an account (one item charged to the viewer,
   at most 1000 distinct viewers per item and 4096 viewer rows
   per account); repeats and the publisher's own view change
   nothing, and a view refused for quota records nothing.
@@ -999,7 +999,7 @@ totals there too.
   the week (`409 ranking_group_changed` afterwards), and a
   resubmission keeps the largest value per record, so one
   account contributes at most once per record and week. Rows
-  charge 1024 bytes each against the shared budgets; the
+  charge one item each against the shared budgets; the
   current and three previous weeks are retained and older rows
   are removed by bounded cleanup.
 - `PUT /v1/terminal/geonet` `{country, region}` records the
@@ -1011,9 +1011,9 @@ totals there too.
   returns the caller's own selection plus aggregated counts of
   non-banned opted-in locations; no account appears by name.
   A publication's profile location is exactly what its
-  uploader submitted. The location row charges 1024 bytes plus
-  a pre-funded reserve for its own later clear receipt, so
-  clearing stays possible at exhausted capacity while a
+  uploader submitted. The location row is one item; clearing
+  it deletes that row and stores one receipt item, so clearing
+  stays possible at exhausted capacity while a
   delayed retry of an earlier clear still cannot undo a newer
   location.
 
@@ -1141,13 +1141,11 @@ same transaction), visible for ninety days. Teams are display
 and local-battle data, never collectible records; publishing
 moves no ownership and no trade sequence.
 
-Storage charges (shared account and aggregate budgets): 1024
-bytes per rank row, 4096 bytes plus exact snapshot bytes per
-challenge, 4096 bytes plus exact team and profile bytes per
-published team. Creating a challenge additionally reserves
-the maximum result (8 KiB) and optional team (16 KiB) growth
-and passes the physical free-space reserve; the terminal
-result itself is never refused a new discretionary charge, so
+Item charges (shared account and aggregate budgets): one item
+per rank row, per challenge row, and per published team row.
+Creating a challenge additionally passes the physical
+free-space reserve; the terminal result adds no new row and is
+never refused a new discretionary item, so
 rank update, optional publication, and the committed outcome
 land atomically or not at all.
 

@@ -219,7 +219,7 @@ func TestWifiTowerQuotaReserveAndTeamCap(t *testing.T) {
 	// with no partial state.
 	dir := t.TempDir()
 	cfg := testConfig(dir)
-	cfg.StorageBudgetBytes = 45000
+	cfg.StorageBudgetItems = 5
 	h := startSvcCfg(t, dir, nil, cfg)
 	installGiftClock(h, giftEpoch.Add(5*time.Hour))
 	alice := mustCreateAccount(t, h, "QuotaAlice", "tower-quota-alice-phone")
@@ -253,9 +253,9 @@ func TestWifiTowerQuotaReserveAndTeamCap(t *testing.T) {
 	}
 	h.stop()
 
-	// Physical reserve: a challenge pre-reserves its terminal
-	// growth, so its publishing result still commits below the
-	// reserve while new challenges are refused.
+	// Physical reserve: a publishing result is a terminal
+	// decision, so it still commits below the reserve while
+	// new challenges (discretionary growth) are refused.
 	dir2 := t.TempDir()
 	h2 := startSvc(t, dir2, nil)
 	installGiftClock(h2, giftEpoch.Add(5*time.Hour))

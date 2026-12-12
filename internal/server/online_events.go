@@ -39,28 +39,60 @@ func receiptHash(rawBody []byte) [32]byte {
 	return sha256.Sum256(rawBody)
 }
 
+// deleteReceiptLocked removes a stored receipt and unwinds its
+// byte and per-account count accounting. The caller must hold
+// the manager mutex. The key's FIFO queue entry is left in place
+// for purgeReceiptsLocked to skip as absent.
+func (m *onlineManager) deleteReceiptLocked(key receiptKey, receipt *storedReceipt) {
+	delete(m.receipts, key)
+	m.receiptBytes -= len(receipt.reply.body)
+	if m.receiptCounts[receipt.account] > 0 {
+		m.receiptCounts[receipt.account]--
+	}
+	if m.receiptCounts[receipt.account] == 0 {
+		delete(m.receiptCounts, receipt.account)
+	}
+}
+
+// purgeReceiptsLocked drops expired receipts from the front of
+// the FIFO queue. All receipts share receiptTTL from insert, so
+// expiry order matches insert order: pop while the head receipt
+// exists and is expired, skip absent (lazily deleted) keys, and
+// stop at the first non-expired receipt. The caller must hold
+// the manager mutex.
 func (m *onlineManager) purgeReceiptsLocked(now time.Time) {
-	for key, receipt := range m.receipts {
-		if !now.Before(receipt.expires) {
-			delete(m.receipts, key)
-			m.receiptBytes -= len(receipt.reply.body)
-			if m.receiptCounts[receipt.account] > 0 {
-				m.receiptCounts[receipt.account]--
-			}
-			if m.receiptCounts[receipt.account] == 0 {
-				delete(m.receiptCounts, receipt.account)
-			}
+	for len(m.receiptOrder) > 0 {
+		key := m.receiptOrder[0]
+		receipt, ok := m.receipts[key]
+		if !ok {
+			m.receiptOrder[0] = receiptKey{}
+			m.receiptOrder = m.receiptOrder[1:]
+			continue
 		}
+		if now.Before(receipt.expires) {
+			break
+		}
+		m.receiptOrder[0] = receiptKey{}
+		m.receiptOrder = m.receiptOrder[1:]
+		m.deleteReceiptLocked(key, receipt)
+	}
+	if len(m.receiptOrder) == 0 {
+		m.receiptOrder = nil
 	}
 }
 
 // receiptReplayLocked returns the retained reply for key when
 // its digest matches hash, or a conflict when the same key was
-// used with different request bytes. The caller must hold the
-// manager mutex and must already have purged expired receipts.
+// used with different request bytes. An expired receipt is a
+// miss and is lazily deleted, so replay never depends on purge
+// having reached it. The caller must hold the manager mutex.
 func (m *onlineManager) receiptReplayLocked(key receiptKey, hash [32]byte) (onlineReply, bool, *apiError) {
 	receipt, ok := m.receipts[key]
 	if !ok {
+		return onlineReply{}, false, nil
+	}
+	if !m.now().Before(receipt.expires) {
+		m.deleteReceiptLocked(key, receipt)
 		return onlineReply{}, false, nil
 	}
 	if receipt.hash != hash {
@@ -190,6 +222,7 @@ func (m *onlineManager) withReceipt(p principal, method, path, key string, rawBo
 		expires: m.now().Add(receiptTTL),
 		account: p.accountID,
 	}
+	m.receiptOrder = append(m.receiptOrder, lookupKey)
 	m.receiptBytes += len(storedBody)
 	m.receiptCounts[p.accountID]++
 	return reply, nil

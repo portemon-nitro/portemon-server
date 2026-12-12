@@ -17,24 +17,23 @@ import (
 )
 
 const (
-	giftReceiptChargeBase     = 4096
 	maxGiftReceiptsPerAccount = 4096
 	maxGiftListLimit          = 20
 )
 
-// giftChargesTx returns the durable storage charge for gift
-// receipts: a fixed per-receipt charge plus the exact stored
-// template bytes, for both the account and the aggregate budget.
-func giftChargesTx(ctx context.Context, tx *sql.Tx, accountID string) (int64, int64, error) {
-	accountBytes, err := sumChargeTx(ctx, tx, "? + length(template)", int64(giftReceiptChargeBase), "gift_receipts", "WHERE account_id = ?", accountID)
-	if err != nil {
+// giftItemCountsTx returns the item count for gift receipts: one
+// item per receipt row, for the account and globally.
+func giftItemCountsTx(ctx context.Context, tx *sql.Tx, accountID string) (int64, int64, error) {
+	var accountItems, globalItems int64
+	if err := tx.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM gift_receipts WHERE account_id = ?", accountID).Scan(&accountItems); err != nil {
 		return 0, 0, err
 	}
-	globalBytes, err := sumChargeTx(ctx, tx, "? + length(template)", int64(giftReceiptChargeBase), "gift_receipts", "")
-	if err != nil {
+	if err := tx.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM gift_receipts").Scan(&globalItems); err != nil {
 		return 0, 0, err
 	}
-	return accountBytes, globalBytes, nil
+	return accountItems, globalItems, nil
 }
 
 type giftActiveResponse struct {
@@ -365,7 +364,7 @@ func (s *Server) claimGift(w http.ResponseWriter, r *http.Request, playthroughID
 		s.writeError(w, r, invalidRequest("rotation_revision must be a canonical decimal string"))
 		return
 	}
-	budget := storageBudget(s.cfg.StorageBudgetBytes)
+	budget := itemBudget(s.cfg.StorageBudgetItems)
 	// The entitlement (account, playthrough, gift) is the
 	// idempotency contract, not this claim's key or bytes: the
 	// entitlement row carries no request-key binding, so the

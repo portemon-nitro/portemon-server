@@ -573,8 +573,9 @@ func TestTradePartySettlementRetryAndOfferReplay(t *testing.T) {
 func TestTradeCreateChargesBothSeatsQuota(t *testing.T) {
 	h := startSvc(t, t.TempDir(), nil)
 	alice, bob, frozen, _, _ := startTradeClients(t, h, "union_room")
-	// Bob sits just below the per-account payload cap.
-	nearCap := maxAccountPayload - 1024
+	// Bob sits exactly at the per-account item cap: one item per
+	// save_versions row, seeded directly so the cap is reached
+	// without paying the payload bytes item counting ignores.
 	saveID := uuidpkg.New().String()
 	if _, err := h.db.ExecContext(context.Background(),
 		"INSERT INTO playthroughs (account_id, playthrough_id, trade_seq, active_trade_id) VALUES (?, ?, 0, NULL)",
@@ -586,10 +587,27 @@ func TestTradeCreateChargesBothSeatsQuota(t *testing.T) {
 		bob.acct.AccountID, saveID, time.Now().Unix()); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := h.db.ExecContext(context.Background(),
+	seedTx, seedErr := h.db.BeginTx(context.Background(), nil)
+	if seedErr != nil {
+		t.Fatal(seedErr)
+	}
+	defer func() { _ = seedTx.Rollback() }()
+	seedStmt, seedErr := seedTx.PrepareContext(context.Background(),
 		`INSERT INTO save_versions (account_id, save_id, revision, payload, sha256, game_id, save_schema, payload_codec, metadata_json, trade_seq, device_id, created_at)
-		 VALUES (?, ?, 1, zeroblob(?), ?, 'g', 's', 'c', '{}', 0, ?, ?)`,
-		bob.acct.AccountID, saveID, nearCap, make([]byte, 32), bob.acct.DeviceID, time.Now().Unix()); err != nil {
+		 VALUES (?, ?, ?, zeroblob(1), ?, 'g', 's', 'c', '{}', 0, ?, ?)`)
+	if seedErr != nil {
+		t.Fatal(seedErr)
+	}
+	for revision := 1; revision <= maxAccountItems; revision++ {
+		if _, err := seedStmt.ExecContext(context.Background(),
+			bob.acct.AccountID, saveID, revision, make([]byte, 32), bob.acct.DeviceID, time.Now().Unix()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := seedStmt.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := seedTx.Commit(); err != nil {
 		t.Fatal(err)
 	}
 	tradeID := uuidpkg.New().String()
@@ -1017,10 +1035,9 @@ func TestGTSResponsesReleaseGateAndTransactionBeforeWrite(t *testing.T) {
 	}
 }
 
-// Exchange charges count the full stored decision bytes (the
-// decision is a second persisted representation of its payloads),
-// and new-operation admission reserves one completion slot per
-// outstanding listing.
+// Exchange charges count items: one per listing row and one per
+// operation row. New-operation admission additionally reserves
+// one completion slot per outstanding listing.
 func TestGTSChargesAndOperationSlotsReserveCompletion(t *testing.T) {
 	h := startSvc(t, t.TempDir(), nil)
 	owner := mustCreateAccount(t, h, "ChargeOwner", "charge-owner-phone")
@@ -1038,25 +1055,16 @@ func TestGTSChargesAndOperationSlotsReserveCompletion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	accountCharge, _, chargeErr := gtsChargesTx(ctx, tx, owner.AccountID)
-	if chargeErr != nil {
-		t.Fatal(chargeErr)
-	}
-	var decisionLen, offeredLen, previewLen int64
-	if err := tx.QueryRowContext(ctx, "SELECT length(decision) FROM gts_operations WHERE id = ?", operationID).Scan(&decisionLen); err != nil {
-		t.Fatal(err)
-	}
-	if err := tx.QueryRowContext(ctx,
-		"SELECT length(offered_blob), length(offered_preview_json) FROM gts_listings WHERE id = ?", listingID).Scan(&offeredLen, &previewLen); err != nil {
-		t.Fatal(err)
+	accountItems, _, countsErr := gtsItemCountsTx(ctx, tx, owner.AccountID)
+	if countsErr != nil {
+		t.Fatal(countsErr)
 	}
 	if err := tx.Rollback(); err != nil {
 		t.Fatal(err)
 	}
-	want := int64(gtsRowChargeBytes) + offeredLen + previewLen + int64(gtsDepositProjectionReserveBytes) +
-		int64(gtsRowChargeBytes) + decisionLen
-	if accountCharge != want {
-		t.Fatalf("exchange charge = %d, want %d (listing bytes + reserve + full decision bytes)", accountCharge, want)
+	// One deposit operation and one listing row count 2 items.
+	if accountItems != 2 {
+		t.Fatalf("exchange item count = %d, want 2 (one listing item + one operation item)", accountItems)
 	}
 
 	// At 4095 recorded operations the final slot must stay

@@ -17,7 +17,7 @@ import (
 // validated in full at startup; an invalid catalog prevents serving
 // rather than offering a partial or fabricated gift.
 
-//go:embed gift_catalog/hgss/rotation.json gift_catalog/hgss/templates.json gift_catalog/hgss/manifest.json
+//go:embed gift_catalog/hgss/rotation.json gift_catalog/hgss/templates.json
 var giftCatalogFS embed.FS
 
 const giftSchemaVersion = "gen4-gift-v1"

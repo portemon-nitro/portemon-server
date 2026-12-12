@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/portemon-nitro/portemon-server/internal/config"
 	uuidpkg "github.com/portemon-nitro/portemon-server/internal/uuid"
 )
 
@@ -387,13 +388,13 @@ func TestTerminalBoxAndDressUpSharing(t *testing.T) {
 	// exhausted budget and after capacity returns: an alias key
 	// can neither replay nor create, whatever a compact receipt
 	// happened to fit earlier.
-	h.srv.cfg.StorageBudgetBytes = review3GlobalCharges(t, h, alice.AccountID)
+	h.srv.cfg.StorageBudgetItems = review3GlobalItems(t, h, alice.AccountID)
 	aliasKey := uuidpkg.New().String()
 	status, data = terminalPostKey(t, h, alice.DeviceToken, "/v1/terminal/boxes", boxBody, aliasKey)
 	if status != http.StatusBadRequest {
 		t.Fatalf("replay with alias key at quota = %d (%s), want 400: key must equal publication_id at every capacity", status, data)
 	}
-	h.srv.cfg.StorageBudgetBytes = 512 << 20
+	h.srv.cfg.StorageBudgetItems = config.DefaultStorageBudgetItems
 	aliasID := uuidpkg.New().String()
 	aliasBody := terminalBoxBody(t, aliasID, "SharedTrainer", "AliasBox", 1, 2)
 	status, data = terminalPostKey(t, h, alice.DeviceToken, "/v1/terminal/boxes", aliasBody, aliasKey)

@@ -95,7 +95,7 @@ only `PORTEMON_DATA_DIR=/data` and `PORTEMON_LISTEN=0.0.0.0:8080`.
 | `PORTEMON_LISTEN` | no | `127.0.0.1:8080` | Explicit IP bind and port; loopback for local development, `0.0.0.0:8080` inside the container network |
 | `PORTEMON_TRUSTED_PROXIES` | no | empty | Comma-separated proxy IPs/CIDRs whose `X-Forwarded-For` is honored for admission identity; a loopback peer is always trusted, nothing else is by default |
 | `PORTEMON_PUBLIC_URL` | no | empty | HTTPS origin, no path/query/fragment/credentials |
-| `PORTEMON_STORAGE_BUDGET_BYTES` | no | 512 MiB | Logical budget shared by saves, trade rounds, gift receipts, and asynchronous exchange listings/operations, sized from measured disk capacity |
+| `PORTEMON_STORAGE_BUDGET_ITEMS` | no | 131072 | Item budget shared by saves, trade rounds, gift receipts, and asynchronous exchange listings/operations (one item per retained row); size it from measured disk capacity |
 | `PORTEMON_LOG_LEVEL` | no | `info` | `debug`, `info`, `warn`, or `error` |
 
 Trusted-proxy contract: only the immediate configured peer's
@@ -120,7 +120,7 @@ refuses gracefully (`429`/`503`) instead of relying on OOM:
 | Queued event bytes per presence | 128 KiB | `online.go` |
 | Concurrent large uploads / downloads | 4 / 2 | `server.go` |
 | Ephemeral receipts | 4096 entries, 8 MiB total | `online.go` |
-| Default logical storage budget | 512 MiB | `internal/config` |
+| Default item budget | 131072 items | `internal/config` |
 | Terminal publications | 20 active per kind per account, 90-day retention, 256 KiB max canonical payload (512 KiB video request bodies) | `terminal_content.go` |
 | Terminal views / rankings / location | 1000 distinct viewers per item, 4096 viewer rows per account; 4 retained ranking weeks; one location row per account | `terminal_content.go`, `terminal_rankings.go` |
 | Wi-Fi tower challenges / teams | 1 open challenge per playthrough, 20 active challenges per account, 256 retained challenges and 20 active teams per account; 30-day challenge expiry, 90-day team visibility | `wifi_battle_tower.go` |
@@ -132,7 +132,7 @@ Sample container ceilings (see `deploy/compose.example.yml`):
 the measured VM — budget for the whole host (Caddy, OS, snapshot
 and restic memory), not just the Go heap — and re-measured
 before public traffic. Likewise size
-`PORTEMON_STORAGE_BUDGET_BYTES` from measured free disk minus
+`PORTEMON_STORAGE_BUDGET_ITEMS` from measured free disk minus
 snapshots, restore headroom, backup staging/cache, Docker/log
 growth, and the reserve above.
 

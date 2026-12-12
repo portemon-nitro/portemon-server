@@ -2,8 +2,7 @@
 
 This directory holds the immutable embedded catalog used by the gift
 endpoints: `templates.json` (normalized factual generation fields per
-gift variant), `rotation.json` (the editable weekly schedule), and
-`manifest.json` (the per-path source accounting).
+gift variant) and `rotation.json` (the editable weekly schedule).
 
 ## Source archive
 
@@ -11,7 +10,7 @@ gift variant), `rotation.json` (the editable weekly schedule), and
 - Commit: f1f3095183ee54dca63216164adb1f278714ec55
 - Tree converted: `Released/Gen 4/Wondercards/{ENG,JPN,KOR,FRE,GER,ITA,SPA}`
   recursively (590 WC4 files plus 13 directory entries = 603 candidate
-  paths, each classified in `manifest.json`).
+  paths).
 - Tarball fetch (curl; git-https is not used):
 
       curl -sL -o events.tar.gz https://codeload.github.com/projectpokemon/EventsGallery/tar.gz/f1f3095183ee54dca63216164adb1f278714ec55
@@ -37,12 +36,9 @@ to verify reproducibility:
 Distributions with no archived card (currently the Ranger Manaphy
 Egg) are first-class curated source input in
 `scripts/gift_supplement.json`: the extractor merges them into the
-generated catalog deterministically, recomputes their template
-digests, and records them under `supplemental_sources` in the
-manifest as a separate classification — never as a fabricated
-archive path or hash. The 603-path archive accounting is
-unchanged by supplements. A rebuild therefore reproduces the
-committed `templates.json` and `manifest.json` byte-for-byte,
+generated catalog deterministically and recomputes their template
+digests — never as a fabricated archive path or hash. A rebuild
+therefore reproduces the committed `templates.json` byte-for-byte,
 including the egg, whose ability is 93 (Hydration, Manaphy's
 only ability; 67 is Torrent) per the pinned PKHeX PGT ManaphyEgg
 conversion and HGSS constants.
@@ -68,8 +64,8 @@ text was found. Accordingly this catalog commits only normalized
 factual generation fields (species/form/level/ball/trainer ids/
 gender/nature/ability/PID and IV policies/moves/held item/ribbons/
 fateful flag/friendship/egg state, and item/course ids) with full
-provenance, per-path SHA-256 digests, and dispositions in
-`manifest.json`. No raw archive blobs and no card text are included.
+provenance and template SHA-256 digests. No raw archive blobs and
+no card text are included.
 
 ## Editing the schedule
 

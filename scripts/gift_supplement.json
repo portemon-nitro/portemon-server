@@ -1,5 +1,5 @@
 {
- "description": "Curated supplemental gift records merged into the generated catalog by scripts/extract_gift_catalog.py. These distributions have no standalone archived card in the pinned EventsGallery tarball, so they are maintained here as first-class source input instead of hand-edited into generated output. Archive-path accounting in manifest.json is unchanged by supplements.",
+ "description": "Curated supplemental gift records merged into the generated catalog by scripts/extract_gift_catalog.py. These distributions have no standalone archived card in the pinned EventsGallery tarball, so they are maintained here as first-class source input instead of hand-edited into generated output.",
  "gifts": [
   {
    "campaign": "Pokemon Ranger Manaphy Egg",

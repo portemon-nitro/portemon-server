@@ -417,7 +417,7 @@ func TestGTSQuotaAndModeration(t *testing.T) {
 	{
 		dir := t.TempDir()
 		cfg := testConfig(dir)
-		cfg.StorageBudgetBytes = 512 << 10
+		cfg.StorageBudgetItems = 24
 		h := startSvcCfg(t, dir, nil, cfg)
 		seller := mustCreateAccount(t, h, "QuotaSeller", "quota-seller-phone")
 		buyer := mustCreateAccount(t, h, "QuotaBuyer", "quota-buyer-phone")
@@ -458,9 +458,9 @@ func TestGTSQuotaAndModeration(t *testing.T) {
 			t.Fatalf("quota-refused deposit left an own listing behind")
 		}
 		// A fresh account's deposits are refused once the
-		// exhausted aggregate (held per-listing reserves count
-		// toward both budgets, not only actual bytes) has no
-		// room for another deposit's charge plus its reserve.
+		// exhausted aggregate (listings and operations count
+		// one item per row toward both budgets) has no room
+		// for another deposit's two items.
 		fresh := mustCreateAccount(t, h, "QuotaFresh", "quota-fresh-phone")
 		freshRefused := false
 		for attempt := 0; attempt < 4 && !freshRefused; attempt++ {
@@ -650,24 +650,24 @@ func TestGTSAggregateChargesIncludeTerminalAndTower(t *testing.T) {
 	var savesAccount, savesGlobal int64
 	err := store.Write(context.Background(), h.db, func(tx *sql.Tx) error {
 		var err error
-		accountTotal, globalTotal, err = domainChargesTx(context.Background(), tx, seller.AccountID)
+		accountTotal, globalTotal, err = domainItemCountsTx(context.Background(), tx, seller.AccountID)
 		if err != nil {
 			return err
 		}
-		terminalAccount, terminalGlobal, err = terminalChargesTx(context.Background(), tx, seller.AccountID)
+		terminalAccount, terminalGlobal, err = terminalItemCountsTx(context.Background(), tx, seller.AccountID)
 		if err != nil {
 			return err
 		}
-		towerAccount, towerGlobal, err = towerChargesTx(context.Background(), tx, seller.AccountID)
+		towerAccount, towerGlobal, err = towerItemCountsTx(context.Background(), tx, seller.AccountID)
 		if err != nil {
 			return err
 		}
 		if err := tx.QueryRowContext(context.Background(),
-			"SELECT COALESCE(SUM(length(payload)), 0) FROM save_versions WHERE account_id = ?", seller.AccountID).Scan(&savesAccount); err != nil {
+			"SELECT COUNT(*) FROM save_versions WHERE account_id = ?", seller.AccountID).Scan(&savesAccount); err != nil {
 			return err
 		}
 		return tx.QueryRowContext(context.Background(),
-			"SELECT COALESCE(SUM(length(payload)), 0) FROM save_versions").Scan(&savesGlobal)
+			"SELECT COUNT(*) FROM save_versions").Scan(&savesGlobal)
 	})
 	if err != nil {
 		t.Fatal(err)

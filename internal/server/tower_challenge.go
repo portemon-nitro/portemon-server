@@ -64,11 +64,6 @@ type towerChallengeRow struct {
 	resultHash      []byte
 	resultKey       sql.NullString
 	publishedTeamID sql.NullString
-	// The legacy abandon_hash/abandon_key columns are not
-	// selected: abandon is contracted by challenge identity
-	// (receiptResourceIdentity), so no key/hash binding is
-	// read or written for it. The columns stay in the schema
-	// as unused nullable history.
 }
 
 const towerChallengeColumns = `id, account_id, playthrough_id, creation_epoch, rank, room, mode, state,
@@ -143,36 +138,36 @@ func towerResponseFromRow(ch towerChallengeRow, now int64, currentEpoch string) 
 	return towerResponseFromSnapshot(ch.playthroughID, snap, ch.snapshotSHA256, state, ch.creationEpoch, ch.createdAt, ch.expiresAt, false), nil
 }
 
-// towerChargesTx returns the durable charge for tower ranks,
-// challenges (with the open-challenge reserve for its eventual
-// result and optional team), and published teams. It is summed
-// exactly once into the shared aggregate in checkQuotasTx.
-func towerChargesTx(ctx context.Context, tx *sql.Tx, accountID string) (int64, int64, error) {
-	accountRank, err := countChargeTx(ctx, tx, int64(towerRankChargeBytes), "tower_ranks", "WHERE account_id = ?", accountID)
-	if err != nil {
+// towerItemCountsTx returns the item count for tower ranks,
+// challenges, and published teams: one item per row in each
+// table, for the account and globally. It is summed exactly
+// once into the shared aggregate in checkQuotasTx.
+func towerItemCountsTx(ctx context.Context, tx *sql.Tx, accountID string) (int64, int64, error) {
+	var accountRank, globalRank int64
+	if err := tx.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM tower_ranks WHERE account_id = ?", accountID).Scan(&accountRank); err != nil {
 		return 0, 0, err
 	}
-	globalRank, err := countChargeTx(ctx, tx, int64(towerRankChargeBytes), "tower_ranks", "")
-	if err != nil {
+	if err := tx.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM tower_ranks").Scan(&globalRank); err != nil {
 		return 0, 0, err
 	}
-	const challengeExpr = "? + length(snapshot) + " +
-		"CASE WHEN state = 'open' THEN reserved_charge ELSE length(CAST(COALESCE(result_json, '') AS BLOB)) END"
-	accountChallenges, err := sumChargeTx(ctx, tx, challengeExpr, int64(towerRowChargeBytes), "tower_challenges", "WHERE account_id = ?", accountID)
-	if err != nil {
+	var accountChallenges, globalChallenges int64
+	if err := tx.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM tower_challenges WHERE account_id = ?", accountID).Scan(&accountChallenges); err != nil {
 		return 0, 0, err
 	}
-	globalChallenges, err := sumChargeTx(ctx, tx, challengeExpr, int64(towerRowChargeBytes), "tower_challenges", "")
-	if err != nil {
+	if err := tx.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM tower_challenges").Scan(&globalChallenges); err != nil {
 		return 0, 0, err
 	}
-	const teamExpr = "? + length(CAST(team_json AS BLOB)) + length(CAST(profile_json AS BLOB))"
-	accountTeams, err := sumChargeTx(ctx, tx, teamExpr, int64(towerRowChargeBytes), "tower_teams", "WHERE owner_account_id = ?", accountID)
-	if err != nil {
+	var accountTeams, globalTeams int64
+	if err := tx.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM tower_teams WHERE owner_account_id = ?", accountID).Scan(&accountTeams); err != nil {
 		return 0, 0, err
 	}
-	globalTeams, err := sumChargeTx(ctx, tx, teamExpr, int64(towerRowChargeBytes), "tower_teams", "")
-	if err != nil {
+	if err := tx.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM tower_teams").Scan(&globalTeams); err != nil {
 		return 0, 0, err
 	}
 	return accountRank + accountChallenges + accountTeams,

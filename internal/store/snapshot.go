@@ -195,7 +195,7 @@ func verifySnapshotDB(ctx context.Context, path string) (Meta, error) {
 // before any database bytes are trusted.
 func parseManifest(data []byte) (Manifest, error) {
 	var manifest Manifest
-	if err := json.Unmarshal(data, &manifest); err != nil {
+	if err := json.Unmarshal(data, &manifest, json.RejectUnknownMembers(true)); err != nil {
 		return Manifest{}, fmt.Errorf("store: parse snapshot manifest: %w", err)
 	}
 	if manifest.Format != SnapshotFormat {

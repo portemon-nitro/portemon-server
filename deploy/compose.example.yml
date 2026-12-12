@@ -28,7 +28,7 @@ services:
       PORTEMON_TRUSTED_PROXIES: <proxy-ip>
       # Size from measured filesystem capacity minus snapshots,
       # restore headroom, backup staging, and the reserve.
-      PORTEMON_STORAGE_BUDGET_BYTES: "536870912"
+      PORTEMON_STORAGE_BUDGET_ITEMS: "131072"
       # Soft Go heap target; pair with the hard limits below and
       # measure actual RSS before enabling public traffic.
       GOMEMLIMIT: 256MiB

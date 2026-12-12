@@ -32,9 +32,6 @@ CREATE TABLE tower_challenges (
 	result_hash BLOB CHECK (result_hash IS NULL OR length(result_hash) = 32),
 	result_key TEXT,
 	published_team_id TEXT,
-	abandon_hash BLOB CHECK (abandon_hash IS NULL OR length(abandon_hash) = 32),
-	abandon_key TEXT,
-	reserved_charge INTEGER NOT NULL CHECK (reserved_charge >= 0),
 	CHECK (expires_at > created_at),
 	CHECK ((state = 'open') = (terminal_at IS NULL)),
 	FOREIGN KEY (account_id, playthrough_id) REFERENCES playthroughs (account_id, playthrough_id)

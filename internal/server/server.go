@@ -120,8 +120,8 @@ func New(cfg config.Config, db *sql.DB, log *slog.Logger, build BuildInfo) (*Ser
 	if err != nil {
 		return nil, fmt.Errorf("server: verify schema: %w", err)
 	}
-	if cfg.StorageBudgetBytes <= 0 {
-		cfg.StorageBudgetBytes = config.DefaultStorageBudgetBytes
+	if cfg.StorageBudgetItems <= 0 {
+		cfg.StorageBudgetItems = config.DefaultStorageBudgetItems
 	}
 	rootCtx, rootCancel := context.WithCancel(context.Background())
 	s := &Server{

@@ -30,7 +30,7 @@ type mutationReply struct {
 	// publication or tower challenge), as opposed to resolving
 	// an inert replay of an existing record. writeOnce is the
 	// single admission owner: for receiptDomainOwned operations
-	// it requires the post-mutation charges to fit both logical
+	// it requires the post-mutation item counts to fit both logical
 	// budgets exactly when this is set, so a new write can never
 	// land over quota, while a replay commits at any capacity.
 	// Full-receipt operations always admit their final domain
@@ -40,11 +40,6 @@ type mutationReply struct {
 }
 
 const receiptRetention = 7 * 24 * time.Hour
-
-// mutationReceiptChargeBytes is the fixed logical charge of one
-// receipt row, on top of any stored response bytes, in the shared
-// account and aggregate budgets (see domainChargesTx).
-const mutationReceiptChargeBytes = 4096
 
 // receiptMode selects how writeOnce makes a mutation idempotent.
 // The distinction is ownership, made explicit at every call site:
@@ -80,7 +75,7 @@ const (
 	// with it. A NEW discretionary domain write
 	// (newDomainWrite) is admitted by writeOnce against both
 	// logical budgets in its single post-mutation aggregate
-	// pass; a pre-funded terminal decision (a tower result)
+	// pass; a terminal decision that adds no row (a tower result)
 	// and an inert replay need no new logical admission.
 	// Callers must be able to point at the durable fields that
 	// establish the binding; a row that merely exists is not a
@@ -162,10 +157,8 @@ func (s *Server) writeOnce(ctx context.Context, p principal, method, path, key s
 				if !bytes.Equal(storedHash, requestHash[:]) {
 					return conflictError("idempotency_conflict", "idempotency key was used with different request bytes")
 				}
-				if len(storedBody) > 0 {
-					reply = mutationReply{status: storedStatus, body: storedBody}
-					return nil
-				}
+				reply = mutationReply{status: storedStatus, body: storedBody}
+				return nil
 			} else {
 				// Expired: fall through and let the mutation guards decide.
 				if _, execErr := tx.ExecContext(ctx,
@@ -177,14 +170,14 @@ func (s *Server) writeOnce(ctx context.Context, p principal, method, path, key s
 		} else if !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
-		// Reclamation admission compares the post-mutation charge
+		// Reclamation admission compares the post-mutation item count
 		// against the pre-mutation one, captured before fn runs.
 		var beforeAccount, beforeGlobal int64
 		if mode == receiptReclamation {
-			var chargeErr error
-			beforeAccount, beforeGlobal, chargeErr = domainChargesTx(ctx, tx, p.accountID)
-			if chargeErr != nil {
-				return chargeErr
+			var countsErr error
+			beforeAccount, beforeGlobal, countsErr = domainItemCountsTx(ctx, tx, p.accountID)
+			if countsErr != nil {
+				return countsErr
 			}
 		}
 		result, cbErr := fn(tx)
@@ -209,36 +202,37 @@ func (s *Server) writeOnce(ctx context.Context, p principal, method, path, key s
 			// single admission owner for new discretionary
 			// growth: a newDomainWrite must fit both logical
 			// budgets in this one post-mutation aggregate
-			// pass, while a pre-funded terminal decision and
+			// pass, while a terminal decision that adds no row and
 			// an inert replay commit at any capacity.
 			if result.newDomainWrite {
-				accountBytes, globalBytes, chargesErr := domainChargesTx(ctx, tx, p.accountID)
-				if chargesErr != nil {
-					return chargesErr
+				accountItems, globalItems, countsErr := domainItemCountsTx(ctx, tx, p.accountID)
+				if countsErr != nil {
+					return countsErr
 				}
-				budget := storageBudget(s.cfg.StorageBudgetBytes)
-				if accountBytes > maxAccountPayload || globalBytes > budget {
-					return quotaError("storage budget reached")
+				budget := itemBudget(s.cfg.StorageBudgetItems)
+				if accountItems > maxAccountItems || globalItems > budget {
+					return quotaError("item budget reached")
 				}
 			}
 			reply = result
 			return nil
 		}
-		charge := int64(mutationReceiptChargeBytes) + int64(len(result.body))
+		// One prospective item for the pending receipt row.
+		items := int64(1)
 		if mode == receiptReclamation {
-			if err := s.reclamationAdmissionTx(ctx, tx, p.accountID, charge, beforeAccount, beforeGlobal); err != nil {
+			if err := s.reclamationAdmissionTx(ctx, tx, p.accountID, items, beforeAccount, beforeGlobal); err != nil {
 				return err
 			}
 		} else {
 			// Full-body receipt: its growth is admitted in this
 			// transaction (physical reserve for the body, shared
-			// logical budgets for body plus fixed charge) before
+			// logical budgets for the one prospective item) before
 			// the mutation commits, so a committed operation never
-			// leaves an uncharged receipt behind. This is the one
+			// leaves an uncounted receipt behind. This is the one
 			// aggregate pass for the whole mutation: the callback's
 			// final domain state is admitted together with the
 			// pending receipt, and refusal rolls everything back.
-			if err := s.receiptAdmissionTx(ctx, tx, p.accountID, charge, int64(len(result.body))); err != nil {
+			if err := s.receiptAdmissionTx(ctx, tx, p.accountID, items, int64(len(result.body))); err != nil {
 				return err
 			}
 		}
@@ -259,105 +253,63 @@ func (s *Server) writeOnce(ctx context.Context, p principal, method, path, key s
 	return reply, nil
 }
 
-// sumChargeTx returns COALESCE(SUM(expr), 0) over table,
-// optionally restricted by where (which carries its own ?
-// placeholders bound from args). When chargeArg is non-nil it
-// binds the first ? in expr, ahead of any where args.
-func sumChargeTx(ctx context.Context, tx *sql.Tx, expr string, chargeArg any, table, where string, args ...any) (int64, error) {
-	query := "SELECT COALESCE(SUM(" + expr + "), 0) FROM " + table
-	if where != "" {
-		query += " " + where
-	}
-	queryArgs := make([]any, 0, len(args)+1)
-	if chargeArg != nil {
-		queryArgs = append(queryArgs, chargeArg)
-	}
-	queryArgs = append(queryArgs, args...)
-	var total int64
-	if err := tx.QueryRowContext(ctx, query, queryArgs...).Scan(&total); err != nil {
-		return 0, err
-	}
-	return total, nil
-}
-
-// countChargeTx returns COUNT(*) * chargeArg over table,
-// optionally restricted by where. It is the constant-charge
-// counterpart of sumChargeTx: for a fixed per-row charge it is
-// arithmetically identical to COALESCE(SUM(?), 0), including
-// zero for an empty set.
-func countChargeTx(ctx context.Context, tx *sql.Tx, chargeArg int64, table, where string, args ...any) (int64, error) {
-	query := "SELECT COUNT(*) * ? FROM " + table
-	if where != "" {
-		query += " " + where
-	}
-	queryArgs := make([]any, 0, len(args)+1)
-	queryArgs = append(queryArgs, chargeArg)
-	queryArgs = append(queryArgs, args...)
-	var total int64
-	if err := tx.QueryRowContext(ctx, query, queryArgs...).Scan(&total); err != nil {
-		return 0, err
-	}
-	return total, nil
-}
-
-// mutationReceiptChargesTx returns the durable charge of the
-// ordinary mutation receipts: the fixed per-row charge plus the
-// exact stored response bytes, for both the account and the
-// aggregate budget. (Rows written by older code with an empty
-// response charge only the fixed row charge.)
-func mutationReceiptChargesTx(ctx context.Context, tx *sql.Tx, accountID string) (int64, int64, error) {
-	accountBytes, err := sumChargeTx(ctx, tx, "? + length(response)", int64(mutationReceiptChargeBytes), "mutation_receipts", "WHERE account_id = ?", accountID)
-	if err != nil {
+// mutationReceiptItemCountsTx returns the item count of the
+// ordinary mutation receipts: one item per receipt row, for
+// both the account and the aggregate budget.
+func mutationReceiptItemCountsTx(ctx context.Context, tx *sql.Tx, accountID string) (int64, int64, error) {
+	var accountItems, globalItems int64
+	if err := tx.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM mutation_receipts WHERE account_id = ?", accountID).Scan(&accountItems); err != nil {
 		return 0, 0, err
 	}
-	globalBytes, err := sumChargeTx(ctx, tx, "? + length(response)", int64(mutationReceiptChargeBytes), "mutation_receipts", "")
-	if err != nil {
+	if err := tx.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM mutation_receipts").Scan(&globalItems); err != nil {
 		return 0, 0, err
 	}
-	return accountBytes, globalBytes, nil
+	return accountItems, globalItems, nil
 }
 
 // reclamationAdmissionTx admits the receipt of a
 // storage-releasing mutation: the small emergency reserve must
-// hold, and either the post-mutation charges plus the receipt
+// hold, and either the post-mutation item counts plus the receipt
 // fit the normal budgets, or the mutation genuinely reduced
-// both charges relative to before it ran.
-func (s *Server) reclamationAdmissionTx(ctx context.Context, tx *sql.Tx, accountID string, charge, beforeAccount, beforeGlobal int64) error {
+// both counts relative to before it ran.
+func (s *Server) reclamationAdmissionTx(ctx context.Context, tx *sql.Tx, accountID string, items, beforeAccount, beforeGlobal int64) error {
 	if err := s.checkEmergencyReserve(); err != nil {
 		return err
 	}
-	accountBytes, globalBytes, err := domainChargesTx(ctx, tx, accountID)
+	accountItems, globalItems, err := domainItemCountsTx(ctx, tx, accountID)
 	if err != nil {
 		return err
 	}
-	if accountBytes+charge <= maxAccountPayload && globalBytes+charge <= storageBudget(s.cfg.StorageBudgetBytes) {
+	if accountItems+items <= maxAccountItems && globalItems+items <= itemBudget(s.cfg.StorageBudgetItems) {
 		return nil
 	}
-	if accountBytes+charge <= beforeAccount && globalBytes+charge <= beforeGlobal {
+	if accountItems+items <= beforeAccount && globalItems+items <= beforeGlobal {
 		return nil
 	}
-	return quotaError("storage budget reached")
+	return quotaError("item budget reached")
 }
 
 // receiptAdmissionTx is the single growth gate for receipt rows,
 // evaluated inside the caller's transaction after the mutation
 // callback: the physical reserve must cover headroom further
 // bytes, and the shared account and aggregate budgets must cover
-// charge further logical bytes (the pending row is not yet in
-// the charges the aggregate sums).
-func (s *Server) receiptAdmissionTx(ctx context.Context, tx *sql.Tx, accountID string, charge, headroom int64) error {
+// that many further items (the pending row is not yet in
+// the counts the aggregate sums).
+func (s *Server) receiptAdmissionTx(ctx context.Context, tx *sql.Tx, accountID string, items, headroom int64) error {
 	if err := s.checkPhysicalReserveFor(headroom); err != nil {
 		return err
 	}
-	accountBytes, globalBytes, err := domainChargesTx(ctx, tx, accountID)
+	accountItems, globalItems, err := domainItemCountsTx(ctx, tx, accountID)
 	if err != nil {
 		return err
 	}
-	if accountBytes+charge > maxAccountPayload {
-		return quotaError("account storage limit reached")
+	if accountItems+items > maxAccountItems {
+		return quotaError("account item limit reached")
 	}
-	if globalBytes+charge > storageBudget(s.cfg.StorageBudgetBytes) {
-		return quotaError("storage budget reached")
+	if globalItems+items > itemBudget(s.cfg.StorageBudgetItems) {
+		return quotaError("item budget reached")
 	}
 	return nil
 }

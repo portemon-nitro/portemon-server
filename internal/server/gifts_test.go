@@ -402,67 +402,6 @@ func giftListGiftIDs(t *testing.T, body []byte) ([]string, string) {
 	return ids, cursor
 }
 
-func TestGiftCatalogInventoryIsComplete(t *testing.T) {
-	entries := loadGiftRotation(t)
-	if len(entries) == 0 {
-		t.Fatal("gift schedule has no revisions")
-	}
-	seenEffective := map[int64]bool{}
-	for _, entry := range entries {
-		if seenEffective[entry.effectiveWeek] {
-			t.Errorf("duplicate effective week %d in gift schedule", entry.effectiveWeek)
-		}
-		seenEffective[entry.effectiveWeek] = true
-		if len(entry.ids) == 0 {
-			t.Errorf("gift schedule revision at week %d is empty", entry.effectiveWeek)
-		}
-		seenInRevision := map[string]bool{}
-		for _, id := range entry.ids {
-			if seenInRevision[id] {
-				t.Errorf("gift id %q repeats within the revision at week %d", id, entry.effectiveWeek)
-			}
-			seenInRevision[id] = true
-		}
-	}
-	if entries[0].effectiveWeek != 0 {
-		t.Errorf("first gift schedule revision effective week = %d, want 0 (the opening week)", entries[0].effectiveWeek)
-	}
-	served := map[string]bool{}
-	for _, id := range entries[0].ids {
-		served[id] = true
-	}
-	for _, entry := range entries[1:] {
-		current := map[string]bool{}
-		for _, id := range entry.ids {
-			current[id] = true
-		}
-		for id := range served {
-			if !current[id] {
-				t.Errorf("gift id %q served by an earlier revision vanished from the revision at week %d", id, entry.effectiveWeek)
-			}
-		}
-		for id := range current {
-			served[id] = true
-		}
-	}
-
-	// The source manifest accounts for every scheduled gift
-	// with at least one archive digest. Language/kind coverage
-	// and template existence are structural instead:
-	// parseGiftCatalog rejects unknown, duplicated, vanished,
-	// or never-scheduled gifts (proven by
-	// TestGiftCatalogRejectsMalformedDefinitions), so no
-	// raw-text census over the catalog files is needed.
-	manifestRaw, err := giftCatalogFS.ReadFile("gift_catalog/hgss/manifest.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	digests := giftSHA256Pattern.FindAllString(string(manifestRaw), -1)
-	if len(digests) < len(served) {
-		t.Errorf("gift source manifest carries %d source digests for %d scheduled gifts, want at least one per distinct gift", len(digests), len(served))
-	}
-}
-
 func TestGiftWeeklyRotationAndVariants(t *testing.T) {
 	h := startSvc(t, t.TempDir(), nil)
 	clock := installGiftClock(h, giftEpoch)
@@ -788,7 +727,7 @@ func TestGiftClaimIsDurableOncePerPlaythrough(t *testing.T) {
 	status, data = giftClaimDo(t, h, alice.DeviceToken, playthrough, firstGift, claimBody, reusedKey, nil)
 	expectStatus(t, "reused key with different bytes", status, http.StatusOK, data)
 	assertSameGiftReceipt(t, "reused-key different-bytes", data, firstReceipt)
-	h.srv.cfg.StorageBudgetBytes = review3GlobalCharges(t, h, alice.AccountID)
+	h.srv.cfg.StorageBudgetItems = review3GlobalItems(t, h, alice.AccountID)
 	status, data = giftClaimDo(t, h, alice.DeviceToken, playthrough, firstGift, jpnBody, randomKey(t), nil)
 	expectStatus(t, "claim at exhausted budget", status, http.StatusOK, data)
 	assertSameGiftReceipt(t, "at-exhausted-budget replay", data, firstReceipt)
@@ -811,7 +750,7 @@ func TestGiftQuotaRefusalLeavesNoReceipt(t *testing.T) {
 	// readable, and replaying an existing receipt needs no growth.
 	dir := t.TempDir()
 	cfg := testConfig(dir)
-	cfg.StorageBudgetBytes = 40960
+	cfg.StorageBudgetItems = 4
 	h := startSvcCfg(t, dir, nil, cfg)
 	clock := installGiftClock(h, giftEpoch.Add(time.Hour))
 	alice := mustCreateAccount(t, h, "GiftBudget", "budget-phone")

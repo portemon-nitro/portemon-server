@@ -188,11 +188,11 @@ func (s *Server) writeRateLimited(w http.ResponseWriter, r *http.Request, retryA
 	s.writeError(w, r, rateLimitedError())
 }
 
-func storageBudget(cfgBudget int64) int64 {
+func itemBudget(cfgBudget int64) int64 {
 	if cfgBudget > 0 {
 		return cfgBudget
 	}
-	return config.DefaultStorageBudgetBytes
+	return config.DefaultStorageBudgetItems
 }
 
 func canonicalUUID(value string) bool {

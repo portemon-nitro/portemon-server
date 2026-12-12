@@ -30,19 +30,19 @@ type Config struct {
 	Listen             string
 	PublicURL          string
 	LogLevel           slog.Level
-	StorageBudgetBytes int64
+	StorageBudgetItems int64
 	// TrustedProxies are the exact peer IPs/CIDRs whose
 	// X-Forwarded-For header may be honored for admission
 	// identity. Empty trusts no proxy beyond a loopback peer.
 	TrustedProxies []netip.Prefix
 }
 
-// DefaultStorageBudgetBytes bounds total retained save payload bytes
-// when PORTEMON_STORAGE_BUDGET_BYTES is not supplied. It is sized
-// for the small shared host: operators must set the budget from
-// measured filesystem capacity including snapshots and restore
-// headroom (see docs/deployment.md).
-const DefaultStorageBudgetBytes int64 = 512 << 20
+// DefaultStorageBudgetItems bounds total retained items when
+// PORTEMON_STORAGE_BUDGET_ITEMS is not supplied. It is sized for
+// the small shared host: operators
+// must set the budget from measured filesystem capacity including
+// snapshots and restore headroom (see docs/deployment.md).
+const DefaultStorageBudgetItems int64 = 131072
 
 var knownKeys = map[string]bool{
 	"PORTEMON_MODE":                 true,
@@ -50,7 +50,7 @@ var knownKeys = map[string]bool{
 	"PORTEMON_LISTEN":               true,
 	"PORTEMON_PUBLIC_URL":           true,
 	"PORTEMON_LOG_LEVEL":            true,
-	"PORTEMON_STORAGE_BUDGET_BYTES": true,
+	"PORTEMON_STORAGE_BUDGET_ITEMS": true,
 	"PORTEMON_TRUSTED_PROXIES":      true,
 }
 
@@ -94,7 +94,7 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 
-	budget, err := parseStorageBudget()
+	budget, err := parseItemBudget()
 	if err != nil {
 		return Config{}, err
 	}
@@ -110,7 +110,7 @@ func Load() (Config, error) {
 		Listen:             listen,
 		PublicURL:          publicURL,
 		LogLevel:           level,
-		StorageBudgetBytes: budget,
+		StorageBudgetItems: budget,
 		TrustedProxies:     trustedProxies,
 	}, nil
 }
@@ -165,11 +165,11 @@ func parseLogLevel() (slog.Level, error) {
 	return level, nil
 }
 
-func parseStorageBudget() (int64, error) {
-	budgetValue := envOr("PORTEMON_STORAGE_BUDGET_BYTES", strconv.FormatInt(DefaultStorageBudgetBytes, 10))
+func parseItemBudget() (int64, error) {
+	budgetValue := envOr("PORTEMON_STORAGE_BUDGET_ITEMS", strconv.FormatInt(DefaultStorageBudgetItems, 10))
 	budget, err := strconv.ParseInt(budgetValue, 10, 64)
 	if err != nil || budget <= 0 {
-		return 0, fmt.Errorf("config: PORTEMON_STORAGE_BUDGET_BYTES must be a positive decimal integer")
+		return 0, fmt.Errorf("config: PORTEMON_STORAGE_BUDGET_ITEMS must be a positive decimal integer")
 	}
 	return budget, nil
 }

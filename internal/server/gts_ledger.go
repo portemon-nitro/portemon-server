@@ -21,17 +21,6 @@ import (
 // sequence and never form a second chain.
 
 const (
-	gtsRowChargeBytes = 4096
-
-	// A deposit pre-reserves the worst-case growth its eventual
-	// fulfilment and terminal completion can still add: the
-	// largest incoming record (with preview/metadata slack) and
-	// one largest bounded operation decision. The reserve is an
-	// admission projection at deposit time; committed terminal
-	// transitions themselves are never quota-refused.
-	gtsIncomingReserveBytes          = maxTradeRecordBytes + gtsRowChargeBytes
-	gtsFutureOperationReserveBytes   = gtsOperationBodyLimit + gtsRowChargeBytes
-	gtsDepositProjectionReserveBytes = gtsIncomingReserveBytes + gtsFutureOperationReserveBytes
 	gtsMaxOperationsPerAccount       = 4096
 	gtsMaxOutstandingListingsPerAcct = 1024
 	gtsOperationBodyLimit            = 96 << 10
@@ -336,48 +325,27 @@ func loadGTSOperationTx(ctx context.Context, tx *sql.Tx, operationID string) (gt
 	return op, true, nil
 }
 
-// gtsChargesTx returns the durable storage charge for exchange
-// rows: a fixed charge per listing and operation row plus exact
-// stored bytes. A listing charges its held record bytes at raw
-// size; an operation charges the full stored decision bytes,
-// including the base64 payloads embedded in the decision,
-// because those bytes are a second persisted representation —
-// charging only the decision bytes outside the embedded
-// payloads would discount bytes the database actually retains.
-// The fixed per-row charge already covers the application
-// acknowledgement columns, so acknowledging an operation never
-// adds a new charge. An outstanding listing also holds its
-// deposit-time projection reserve in this charge — the
-// worst-case incoming record plus one future terminal operation
-// while open, and the future operation alone once fulfilled —
-// so later admissions in any domain see the reserved growth
-// already committed against both budgets. The reserve releases
-// at the terminal transition in favour of the actual operation
-// charge, which is why claim and withdrawal never face a new
-// discretionary charge.
-func gtsChargesTx(ctx context.Context, tx *sql.Tx, accountID string) (int64, int64, error) {
-	listingCharge := fmt.Sprintf(`COALESCE(SUM(%d + length(offered_blob)
-		+ COALESCE(length(incoming_blob), 0) + length(CAST(offered_preview_json AS BLOB))
-		+ COALESCE(length(CAST(incoming_preview_json AS BLOB)), 0)
-		+ CASE state WHEN 'open' THEN %d WHEN 'fulfilled' THEN %d ELSE 0 END), 0)`,
-		int64(gtsRowChargeBytes), int64(gtsDepositProjectionReserveBytes), int64(gtsFutureOperationReserveBytes))
+// gtsItemCountsTx returns the item count for exchange rows: one
+// item per listing row (owner account) and per operation row
+// (acting account), globally and for the account. Acknowledging
+// an operation updates its existing row, so it adds no item.
+func gtsItemCountsTx(ctx context.Context, tx *sql.Tx, accountID string) (int64, int64, error) {
 	var accountListings, globalListings int64
 	if err := tx.QueryRowContext(ctx,
-		"SELECT "+listingCharge+" FROM gts_listings WHERE owner_account_id = ?", accountID).Scan(&accountListings); err != nil {
+		"SELECT COUNT(*) FROM gts_listings WHERE owner_account_id = ?", accountID).Scan(&accountListings); err != nil {
 		return 0, 0, err
 	}
 	if err := tx.QueryRowContext(ctx,
-		"SELECT "+listingCharge+" FROM gts_listings").Scan(&globalListings); err != nil {
+		"SELECT COUNT(*) FROM gts_listings").Scan(&globalListings); err != nil {
 		return 0, 0, err
 	}
-	opCharge := fmt.Sprintf(`COALESCE(SUM(%d + length(decision)), 0)`, int64(gtsRowChargeBytes))
 	var accountOps, globalOps int64
 	if err := tx.QueryRowContext(ctx,
-		`SELECT `+opCharge+` FROM gts_operations WHERE account_id = ?`, accountID).Scan(&accountOps); err != nil {
+		"SELECT COUNT(*) FROM gts_operations WHERE account_id = ?", accountID).Scan(&accountOps); err != nil {
 		return 0, 0, err
 	}
 	if err := tx.QueryRowContext(ctx,
-		`SELECT `+opCharge+` FROM gts_operations`).Scan(&globalOps); err != nil {
+		"SELECT COUNT(*) FROM gts_operations").Scan(&globalOps); err != nil {
 		return 0, 0, err
 	}
 	return accountListings + accountOps, globalListings + globalOps, nil
