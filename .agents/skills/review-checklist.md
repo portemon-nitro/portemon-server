@@ -102,6 +102,11 @@ Also look for:
   `internal/store/migrations`. Ledger checksum is SHA-256 over file bytes, written in the
   same transaction as the migration. Edited history, gaps, and newer-than-binary schemas
   are fatal. Domain SQL stays parameterized and inside `store.Write`.
+- **Widened unique keys.** When a migration adds a dimension to a unique key or primary
+  key, re-derive every slot-replacement/delete/update predicate from the new key
+  definition — dropping an existing dimension silently widens replacement to rows in
+  other dimensions that must be retained. Test same-slot replacement and
+  cross-dimension retention.
 - **Publication.** Publish only complete durable state: snapshot through `VACUUM INTO` a
   private staging area, verify (integrity, foreign keys, metadata), sync files and
   directory, then rename. Never copy live database/WAL files; a failed snapshot leaves
