@@ -20,29 +20,31 @@ import (
 // private ownership checkpoints.
 
 const (
-	tradeManifestFormat   = "portemon-trade-manifest-v1"
+	tradeManifestFormat   = "portemon-trade-manifest-v2"
 	maxTradeManifestBytes = 128 << 10
 	maxTradeRecordBytes   = 16 << 10
-	tradeRecordSchema     = "gen4-mon-v1"
+	tradeRecordSchema     = "gen4-mon-v2"
 )
 
 // manifestOfferInput is one detached public offer: values copied out
 // of the durable rows, with record bytes owned by the caller.
 type manifestOfferInput struct {
-	Seat          int
-	PartyRevision int64
-	PartySlot     int
-	MonSchema     string
-	MonBlob       []byte
+	Seat                 int
+	PartyRevision        int64
+	PartySlot            int
+	MonSchema            string
+	MonBlob              []byte
+	RequiredCapabilities []string
 }
 
 type manifestOfferWire struct {
-	Seat          int    `json:"seat"`
-	PartyRevision string `json:"party_revision"`
-	PartySlot     int    `json:"party_slot"`
-	MonSchema     string `json:"mon_schema"`
-	MonBase64     string `json:"mon_base64"`
-	SHA256        string `json:"sha256"`
+	Seat                 int      `json:"seat"`
+	PartyRevision        string   `json:"party_revision"`
+	PartySlot            int      `json:"party_slot"`
+	MonSchema            string   `json:"mon_schema"`
+	MonBase64            string   `json:"mon_base64"`
+	SHA256               string   `json:"sha256"`
+	RequiredCapabilities []string `json:"required_capabilities"`
 }
 
 type tradeManifestWire struct {
@@ -92,14 +94,19 @@ func encodeTradeManifest(serviceID, recoveryEpoch, tradeID string, revision int6
 			offer.MonSchema == "" || len(offer.MonBlob) == 0 || len(offer.MonBlob) > maxTradeRecordBytes {
 			return nil, zero, fmt.Errorf("trade manifest offer %d is malformed", seat)
 		}
+		required, capsErr := validateCapabilitySet(offer.RequiredCapabilities, maxRecordCapabilities)
+		if capsErr != nil {
+			return nil, zero, fmt.Errorf("trade manifest offer %d requirements are malformed", seat)
+		}
 		sum := sha256.Sum256(offer.MonBlob)
 		wire.Offers = append(wire.Offers, manifestOfferWire{
-			Seat:          seat,
-			PartyRevision: strconv.FormatInt(offer.PartyRevision, 10),
-			PartySlot:     offer.PartySlot,
-			MonSchema:     offer.MonSchema,
-			MonBase64:     base64.StdEncoding.EncodeToString(offer.MonBlob),
-			SHA256:        hex.EncodeToString(sum[:]),
+			Seat:                 seat,
+			PartyRevision:        strconv.FormatInt(offer.PartyRevision, 10),
+			PartySlot:            offer.PartySlot,
+			MonSchema:            offer.MonSchema,
+			MonBase64:            base64.StdEncoding.EncodeToString(offer.MonBlob),
+			SHA256:               hex.EncodeToString(sum[:]),
+			RequiredCapabilities: required,
 		})
 	}
 	body, err := json.Marshal(wire)

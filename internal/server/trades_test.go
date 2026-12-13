@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -24,7 +25,7 @@ import (
 // the cooperating client additionally models the local journal and
 // escrow a game client must keep outside the server.
 
-const tradeMonSchema = "gen4-mon-v1"
+const tradeMonSchema = "gen4-mon-v2"
 
 // The durable exchange owner must provide this surface; the
 // scenarios below exercise it through HTTP, and these references
@@ -49,9 +50,10 @@ var (
 )
 
 type tradeSlotWire struct {
-	Slot      int    `json:"slot"`
-	MonBase64 string `json:"mon_base64"`
-	SHA256    string `json:"sha256"`
+	Slot                 int      `json:"slot"`
+	MonBase64            string   `json:"mon_base64"`
+	SHA256               string   `json:"sha256"`
+	RequiredCapabilities []string `json:"required_capabilities"`
 }
 
 type tradePartyAck struct {
@@ -101,12 +103,13 @@ type tradeParticipantView struct {
 }
 
 type tradeOfferView struct {
-	Seat          int    `json:"seat"`
-	PartyRevision string `json:"party_revision"`
-	PartySlot     int    `json:"party_slot"`
-	MonSchema     string `json:"mon_schema"`
-	MonBase64     string `json:"mon_base64"`
-	SHA256        string `json:"sha256"`
+	Seat                 int      `json:"seat"`
+	PartyRevision        string   `json:"party_revision"`
+	PartySlot            int      `json:"party_slot"`
+	MonSchema            string   `json:"mon_schema"`
+	MonBase64            string   `json:"mon_base64"`
+	SHA256               string   `json:"sha256"`
+	RequiredCapabilities []string `json:"required_capabilities"`
 }
 
 type tradeSummaryView struct {
@@ -213,9 +216,10 @@ func tradePartyBodySchema(expectedRevision string, settledTradeID *string, trade
 	slots := make([]tradeSlotWire, len(records))
 	for i, record := range records {
 		slots[i] = tradeSlotWire{
-			Slot:      i,
-			MonBase64: base64.StdEncoding.EncodeToString(record),
-			SHA256:    tradeSlotSHAHex(record),
+			Slot:                 i,
+			MonBase64:            base64.StdEncoding.EncodeToString(record),
+			SHA256:               tradeSlotSHAHex(record),
+			RequiredCapabilities: []string{},
 		}
 	}
 	body, err := json.Marshal(map[string]any{
@@ -767,7 +771,7 @@ func TestTradeDurableDecisionRetriesRacesAndOfferChange(t *testing.T) {
 		t.Fatalf("both offers = %+v, want prepared with manifest", summary)
 	}
 	manifest := decodeTradeManifest(t, summary)
-	if manifest["format"] != "portemon-trade-manifest-v1" || manifest["trade_id"] != tradeID ||
+	if manifest["format"] != "portemon-trade-manifest-v2" || manifest["trade_id"] != tradeID ||
 		manifest["service_id"] != h.serviceID || manifest["recovery_epoch"] != h.epoch {
 		t.Fatalf("manifest header = %+v", manifest)
 	}
@@ -1031,7 +1035,7 @@ func TestTradePartyLimitsAndOwnershipGuards(t *testing.T) {
 	raw, _ := json.Marshal(map[string]any{
 		"expected_party_revision": "1", "settled_trade_id": nil, "trade_seq": "0",
 		"local_save_sha256": aliceClient.localSaveSHA, "mon_schema": tradeMonSchema,
-		"party": []tradeSlotWire{{Slot: 0, MonBase64: base64.StdEncoding.EncodeToString(records[0]), SHA256: strings.Repeat("0", 64)}},
+		"party": []tradeSlotWire{{Slot: 0, MonBase64: base64.StdEncoding.EncodeToString(records[0]), SHA256: strings.Repeat("0", 64), RequiredCapabilities: []string{}}},
 	})
 	status, data = putTradePartyRaw(t, h, alice.acct.DeviceToken, frozen.sessionID, raw)
 	expectTradeStatusIn(t, "digest mismatch", status, data, 400, 422)
@@ -1043,14 +1047,14 @@ func TestTradePartyLimitsAndOwnershipGuards(t *testing.T) {
 	raw, _ = json.Marshal(map[string]any{
 		"expected_party_revision": "1", "settled_trade_id": nil, "trade_seq": "0",
 		"local_save_sha256": aliceClient.localSaveSHA, "mon_schema": tradeMonSchema,
-		"party": []tradeSlotWire{{Slot: 0, MonBase64: unpadded, SHA256: tradeSlotSHAHex(unpaddedRecord)}},
+		"party": []tradeSlotWire{{Slot: 0, MonBase64: unpadded, SHA256: tradeSlotSHAHex(unpaddedRecord), RequiredCapabilities: []string{}}},
 	})
 	status, data = putTradePartyRaw(t, h, alice.acct.DeviceToken, frozen.sessionID, raw)
 	expectTradeStatusIn(t, "unpadded base64", status, data, 400)
 	raw, _ = json.Marshal(map[string]any{
 		"expected_party_revision": "1", "settled_trade_id": nil, "trade_seq": "0",
 		"local_save_sha256": aliceClient.localSaveSHA, "mon_schema": tradeMonSchema,
-		"party": []tradeSlotWire{{Slot: 1, MonBase64: base64.StdEncoding.EncodeToString(records[0]), SHA256: tradeSlotSHAHex(records[0])}},
+		"party": []tradeSlotWire{{Slot: 1, MonBase64: base64.StdEncoding.EncodeToString(records[0]), SHA256: tradeSlotSHAHex(records[0]), RequiredCapabilities: []string{}}},
 	})
 	status, data = putTradePartyRaw(t, h, alice.acct.DeviceToken, frozen.sessionID, raw)
 	expectTradeStatusIn(t, "non-contiguous slots", status, data, 400)
@@ -1217,8 +1221,8 @@ func FuzzTradeManifest(f *testing.F) {
 		}
 		body, digest, err := encodeTradeManifest(serviceID, epoch, tradeID, revision, "2030-01-01T00:00:00Z", contract,
 			[]manifestOfferInput{
-				{Seat: 0, PartyRevision: 1, PartySlot: slotA, MonSchema: tradeMonSchema, MonBlob: []byte(blobA)},
-				{Seat: 1, PartyRevision: 2, PartySlot: slotB, MonSchema: tradeMonSchema, MonBlob: []byte(blobB)},
+				{Seat: 0, PartyRevision: 1, PartySlot: slotA, MonSchema: tradeMonSchema, MonBlob: []byte(blobA), RequiredCapabilities: []string{}},
+				{Seat: 1, PartyRevision: 2, PartySlot: slotB, MonSchema: tradeMonSchema, MonBlob: []byte(blobB), RequiredCapabilities: []string{"species.gen5@1"}},
 			})
 		if err != nil {
 			return
@@ -1230,4 +1234,172 @@ func FuzzTradeManifest(f *testing.F) {
 			t.Fatalf("manifest digest does not bind the encoded bytes")
 		}
 	})
+}
+
+// TestTradeSummaryScanKeepsRequirementsWithoutBlobs proves the
+// summary-only participant scan returns each selected record's
+// requirement sidecar while never loading the record bytes, so
+// history projection works even with the blobs absent.
+func TestTradeSummaryScanKeepsRequirementsWithoutBlobs(t *testing.T) {
+	h := startSvc(t, t.TempDir(), nil)
+	alice, bob, frozen, aliceClient, bobClient := startTradeClients(t, h, "union_room")
+	tradeID := uuidpkg.New().String()
+	_, summary := mustCreateTrade(t, h, alice, frozen, tradeID)
+	summary = mustOfferTrade(t, h, alice.acct.DeviceToken, tradeID, "0", "1", 0, aliceClient.records()[0])
+	summary = mustOfferTrade(t, h, bob.acct.DeviceToken, tradeID, summary.Revision, "1", 0, bobClient.records()[0])
+	if summary.State != "prepared" {
+		t.Fatalf("round state = %q, want prepared", summary.State)
+	}
+	ctx := context.Background()
+	row, err := loadTradeWithCols(ctx, h.db, tradeID, false)
+	if err != nil {
+		t.Fatalf("summary-only load: %v", err)
+	}
+	for seat, participant := range row.participants {
+		if participant.monBlob != nil {
+			t.Errorf("seat %d summary scan loaded the record blob", seat)
+		}
+		if participant.monRequirements == nil || len(participant.monRequirements) != 0 {
+			t.Errorf("seat %d requirements = %v, want an explicit empty set", seat, participant.monRequirements)
+		}
+	}
+	// Rewriting the stored blobs changes nothing for the
+	// summary scan, which never selects them; the full load
+	// proves the rewrite landed.
+	if _, err := h.db.ExecContext(ctx, "UPDATE trade_participants SET mon_blob = X'00' WHERE trade_id = ?", tradeID); err != nil {
+		t.Fatalf("rewrite participant blobs: %v", err)
+	}
+	full, err := loadTradeWithCols(ctx, h.db, tradeID, true)
+	if err != nil {
+		t.Fatalf("full load: %v", err)
+	}
+	for seat, participant := range full.participants {
+		if len(participant.monBlob) != 1 {
+			t.Fatalf("seat %d full-load blob = %d bytes, want the rewritten single byte", seat, len(participant.monBlob))
+		}
+	}
+	row, err = loadTradeWithCols(ctx, h.db, tradeID, false)
+	if err != nil {
+		t.Fatalf("summary-only load after blob rewrite: %v", err)
+	}
+	for seat, participant := range row.participants {
+		if participant.monBlob != nil {
+			t.Errorf("seat %d summary scan loaded the rewritten blob", seat)
+		}
+		if participant.monRequirements == nil {
+			t.Errorf("seat %d lost its requirement sidecar in the summary scan", seat)
+		}
+	}
+	wire := buildTradeSummary(row, alice.acct.AccountID, h.epoch)
+	if wire.ManifestBase64 == nil {
+		t.Fatal("summary lost the retained manifest")
+	}
+	if len(wire.Offers) != 0 {
+		t.Fatalf("summary offers = %d, want none once a manifest exists", len(wire.Offers))
+	}
+}
+
+// TestQualifiedTradeSizeBounds checks the worst-case composed
+// sizes stay inside their envelope bounds and the encoders refuse
+// oversized compositions: six maximal records with maximal
+// requirement lists fit the party limit, two maximal offers fit
+// the manifest limit, a decision over the operation limit is
+// refused, and the cancel envelope allowance derives from the
+// operation limit so a maximal original always fits.
+func TestQualifiedTradeSizeBounds(t *testing.T) {
+	longCaps := make([]string, 32)
+	for i := range longCaps {
+		longCaps[i] = fmt.Sprintf("cap%02d.%s@1", i, strings.Repeat("x", 80))
+	}
+	slices.Sort(longCaps)
+	canonical, err := json.Marshal(longCaps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(canonical) > 3169 {
+		t.Fatalf("fixture requirement list = %d bytes, want within the record bound", len(canonical))
+	}
+	maxBlob := make([]byte, maxTradeRecordBytes)
+	for i := range maxBlob {
+		maxBlob[i] = byte(i)
+	}
+	// Party: six maximal records with maximal lists.
+	var slots []map[string]any
+	for i := 0; i < 6; i++ {
+		slots = append(slots, map[string]any{
+			"slot": i, "mon_base64": base64.StdEncoding.EncodeToString(maxBlob),
+			"sha256": tradeSlotSHAHex(maxBlob), "required_capabilities": longCaps,
+		})
+	}
+	partyBody, err := json.Marshal(map[string]any{
+		"expected_party_revision": "0", "settled_trade_id": nil, "trade_seq": "0",
+		"local_save_sha256": strings.Repeat("a", 64), "mon_schema": tradeMonSchema, "party": slots,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(partyBody) > maxPartyBodyLimit {
+		t.Fatalf("maximal party body = %d bytes, over the %d limit", len(partyBody), maxPartyBodyLimit)
+	}
+	var partyReq tradePartyRequestWire
+	if err := decodeJSONBytes(partyBody, &partyReq); err != nil {
+		t.Fatalf("maximal party decode: %v", err)
+	}
+	if _, err := validateTradePartyRequest(partyReq); err != nil {
+		t.Fatalf("maximal party refused: %v", err)
+	}
+	// Manifest: two maximal offers with maximal lists encode and
+	// digest within the manifest bound.
+	contract := sessionContract{
+		ID: "contract-1", Revision: "1", Facility: "union_room", Kind: "trade", Format: "trade",
+		Ruleset:      "private",
+		Capabilities: map[string]string{},
+		Participants: []contractParticipant{
+			{Seat: 0, ParticipantID: "p0", Battlers: []int{}},
+			{Seat: 1, ParticipantID: "p1", Battlers: []int{}},
+		},
+	}
+	manifestBody, digest, err := encodeTradeManifest("svc", "epoch",
+		"11111111-1111-4111-8111-111111111111", 2, "2030-01-01T00:00:00Z", contract,
+		[]manifestOfferInput{
+			{Seat: 0, PartyRevision: 1, PartySlot: 0, MonSchema: tradeMonSchema, MonBlob: maxBlob, RequiredCapabilities: longCaps},
+			{Seat: 1, PartyRevision: 1, PartySlot: 0, MonSchema: tradeMonSchema, MonBlob: maxBlob, RequiredCapabilities: longCaps},
+		})
+	if err != nil {
+		t.Fatalf("maximal manifest refused: %v", err)
+	}
+	if len(manifestBody) > maxTradeManifestBytes {
+		t.Fatalf("maximal manifest = %d bytes, over the %d limit", len(manifestBody), maxTradeManifestBytes)
+	}
+	if sha256.Sum256(manifestBody) != digest {
+		t.Fatal("manifest digest does not bind its bytes")
+	}
+	// Decision: an oversized composition is refused by the encoder.
+	oversized := &gtsMonWire{
+		MonSchema: tradeRecordSchema, MonBase64: strings.Repeat("A", gtsOperationBodyLimit),
+		SHA256: strings.Repeat("0", 64),
+		Preview: gtsPreviewWire{
+			Species: qualifiedRef{Namespace: "gen4", ID: "25"}, Form: qualifiedRef{Namespace: "gen4", ID: "0"},
+			Level: 10, Gender: "male", HeldItem: qualifiedRef{Namespace: "gen4", ID: "0"},
+		},
+		RequiredCapabilities: []string{},
+	}
+	if _, _, err := encodeGTSOutcome(gtsOutcomeWire{
+		OperationID: "11111111-1111-4111-8111-111111111111", Kind: "gts_deposit", State: "committed",
+		PlaythroughID: "22222222-2222-4222-8222-222222222222", ServiceID: "svc", CreationEpoch: "epoch",
+		Outgoing: oversized,
+	}); err == nil {
+		t.Fatal("oversized decision accepted, want refusal")
+	}
+	// Cancel envelope: base64 of a maximal original fits the
+	// derived cancel limit with the allowance to spare.
+	maximalOriginal := make([]byte, gtsOperationBodyLimit)
+	encodedLen := len(base64.StdEncoding.EncodeToString(maximalOriginal))
+	if encodedLen+gtsCancelEnvelopeAllowance != gtsCancelBodyLimit {
+		t.Fatalf("cancel limit = %d, want base64(maximal original)=%d plus allowance %d",
+			gtsCancelBodyLimit, encodedLen, gtsCancelEnvelopeAllowance)
+	}
+	if len(longCaps) != maxRecordCapabilities {
+		t.Fatalf("fixture list = %d, want the record maximum %d", len(longCaps), maxRecordCapabilities)
+	}
 }

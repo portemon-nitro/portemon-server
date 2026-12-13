@@ -968,8 +968,8 @@ func BenchmarkDomainChargesMixedDomains(b *testing.B) {
 				VALUES (?, 'svc', ?, 'sess', ?, X'7b7d', 0, 'committed', 0, 0, zeroblob(4096), ?)`, tradeID, epoch, uuidpkg.New().String(), hash(i+9500)); err != nil {
 				return err
 			}
-			if err := exec(`INSERT INTO trade_participants (trade_id, seat, account_id, device_id, playthrough_id, participant_id, party_revision, local_save_sha256, expected_trade_seq, resulting_trade_seq, party_slot, mon_schema, mon_blob, mon_sha256, offer_request_hash, offer_base_revision)
-				VALUES (?, 0, ?, ?, ?, 'p', 1, ?, 0, ?, 0, 'gen4-mon-v1', zeroblob(4096), ?, ?, 0)`, tradeID, accountID, deviceID, playthroughID, hash(i+9000), int64(i+1), hash(i+9100), hash(i+9200)); err != nil {
+			if err := exec(`INSERT INTO trade_participants (trade_id, seat, account_id, device_id, playthrough_id, participant_id, party_revision, local_save_sha256, expected_trade_seq, resulting_trade_seq, party_slot, mon_schema, mon_blob, mon_sha256, mon_requirements_json, offer_request_hash, offer_base_revision)
+				VALUES (?, 0, ?, ?, ?, 'p', 1, ?, 0, ?, 0, 'gen4-mon-v2', zeroblob(4096), ?, '[]', ?, 0)`, tradeID, accountID, deviceID, playthroughID, hash(i+9000), int64(i+1), hash(i+9100), hash(i+9200)); err != nil {
 				return err
 			}
 		}

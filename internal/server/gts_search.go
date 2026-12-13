@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"net/url"
 )
 
 type gtsSearchResponse struct {
@@ -33,10 +34,15 @@ func (s *Server) searchGTSListings(w http.ResponseWriter, r *http.Request) {
 	if !s.normalAllowed(w, r, p) {
 		return
 	}
-	values := r.URL.Query()
+	values, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		s.writeError(w, r, invalidRequest("query is malformed"))
+		return
+	}
 	allowed := map[string]bool{
 		"species": true, "gender": true, "min_level": true, "max_level": true,
 		"country": true, "region": true, "wanted_species": true, "cursor": true, "limit": true,
+		"capabilities": true,
 	}
 	for key := range values {
 		if !allowed[key] {
@@ -57,9 +63,25 @@ func (s *Server) searchGTSListings(w http.ResponseWriter, r *http.Request) {
 		}
 		return parsed, true, nil
 	}
-	species, _, speciesErr := intParam("species", 1, 493, true)
+	speciesValues, speciesPresent := values["species"]
+	if !speciesPresent || len(speciesValues) != 1 {
+		s.writeError(w, r, invalidRequest("species is required"))
+		return
+	}
+	speciesRef, speciesErr := parseQualifiedRefKey(speciesValues[0], 1, 493, false)
 	if speciesErr != nil {
 		s.writeError(w, r, speciesErr)
+		return
+	}
+	species := speciesRef.key()
+	supportedCaps, capsErr := parseCapabilityQuery(values)
+	if capsErr != nil {
+		s.writeError(w, r, capsErr)
+		return
+	}
+	supportedCapsJSON, encErr := canonicalCapabilityJSON(supportedCaps)
+	if encErr != nil {
+		s.writeError(w, r, unavailableError())
 		return
 	}
 	gender := "any"
@@ -97,10 +119,20 @@ func (s *Server) searchGTSListings(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, paramErr)
 		return
 	}
-	wantedSpecies, hasWanted, paramErr := intParam("wanted_species", 1, 493, false)
-	if paramErr != nil {
-		s.writeError(w, r, paramErr)
-		return
+	wantedSpecies := ""
+	hasWanted := false
+	if wantedValues, present := values["wanted_species"]; present {
+		if len(wantedValues) != 1 {
+			s.writeError(w, r, invalidRequest("wanted_species must appear once"))
+			return
+		}
+		wantedRef, wantedParseErr := parseQualifiedRefKey(wantedValues[0], 1, 493, false)
+		if wantedParseErr != nil {
+			s.writeError(w, r, wantedParseErr)
+			return
+		}
+		wantedSpecies = wantedRef.key()
+		hasWanted = true
 	}
 	limit := int64(10)
 	if _, present := values["limit"]; present {
@@ -126,25 +158,30 @@ func (s *Server) searchGTSListings(w http.ResponseWriter, r *http.Request) {
 		AND l.offered_species = ? AND l.offered_level >= ? AND l.offered_level <= ?
 		AND (? = 'any' OR l.offered_gender = ?)
 		AND (? = 0 OR l.country = ?) AND (? = 0 OR l.region = ?)
-		AND (? = 0 OR l.wanted_species = ?)
+		AND (? = '' OR l.wanted_species = ?)
 		AND (? = '' OR l.id > ?)
+		AND NOT EXISTS (SELECT 1 FROM json_each(l.offered_requirements_json) AS req
+			WHERE NOT EXISTS (SELECT 1 FROM json_each(?) AS have WHERE have.value = req.value COLLATE BINARY))
 		ORDER BY l.id ASC LIMIT ?`
 	// The boolean flags travel as arguments so absent filters stay
-	// structural rather than string-built.
-	countryFlag, regionFlag, wantedArg := int64(0), int64(0), int64(0)
+	// structural rather than string-built. The capability subset
+	// predicate runs in SQL before the page limit, so incompatible
+	// listings never consume a page slot.
+	countryFlag, regionFlag := int64(0), int64(0)
 	if hasCountry {
 		countryFlag = 1
 	}
 	if hasRegion {
 		regionFlag = 1
 	}
+	wantedArg := ""
 	if hasWanted {
 		wantedArg = wantedSpecies
 	}
 	rows, err := s.db.QueryContext(r.Context(), query,
 		s.meta.RecoveryEpoch, species, minLevel, maxLevel, gender, gender,
 		countryFlag, country, regionFlag, region, wantedArg, wantedArg,
-		cursor, cursor, limit+1)
+		cursor, cursor, supportedCapsJSON, limit+1)
 	if err != nil {
 		s.log.Error("search exchanges failed",
 			slog.String("request_id", requestIDFrom(r)), slog.String("error", err.Error()))

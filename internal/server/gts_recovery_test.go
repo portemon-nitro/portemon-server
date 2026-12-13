@@ -6,8 +6,10 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"encoding/json/v2"
+	"fmt"
 	"net/http"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -206,7 +208,7 @@ func TestGTSRecoveryRestartRestoreAndFence(t *testing.T) {
 			t.Errorf("indeterminate creation_epoch = %q, want the snapshot epoch %q", got, oldEpoch)
 		}
 		// Public view hides the quarantined listing entirely.
-		_, _, listings := gtsSearchListings(t, h, buyer2.DeviceToken, "species=25")
+		_, _, listings := gtsSearchListings(t, h, buyer2.DeviceToken, "species=gen4:25&capabilities=")
 		if gtsFindListing(listings, listingID) != nil {
 			t.Errorf("indeterminate listing appears in public search")
 		}
@@ -311,7 +313,7 @@ func TestGTSRecoveryRestartRestoreAndFence(t *testing.T) {
 		if head := gtsHeadSeq(t, h, seller.AccountID, sellerPT); head != 0 {
 			t.Fatalf("seller head after late request = %d, want 0", head)
 		}
-		_, _, listings := gtsSearchListings(t, h, seller.DeviceToken, "species=25")
+		_, _, listings := gtsSearchListings(t, h, seller.DeviceToken, "species=gen4:25&capabilities=")
 		if gtsFindListing(listings, listingID) != nil {
 			t.Errorf("fenced listing appears in public search")
 		}
@@ -378,7 +380,7 @@ func TestGTSRecoveryRestartRestoreAndFence(t *testing.T) {
 			t.Fatalf("racing fence status = %d (%s), want 200 either way", got["cancel"].status, got["cancel"].data)
 		}
 		head := gtsHeadSeq(t, h, seller.AccountID, sellerPT)
-		_, _, listings := gtsSearchListings(t, h, seller.DeviceToken, "species=25")
+		_, _, listings := gtsSearchListings(t, h, seller.DeviceToken, "species=gen4:25&capabilities=")
 		if got["deposit"].status == http.StatusCreated {
 			if head != 1 {
 				t.Fatalf("deposit won the race but seller head = %d, want 1", head)
@@ -571,7 +573,7 @@ func TestGTSQuotaAndModeration(t *testing.T) {
 		h.stop()
 		setModerationBanOffline(t, dir, seller.AccountID, "listing moderation")
 		h = startSvc(t, dir, nil)
-		_, _, listings := gtsSearchListings(t, h, buyer.DeviceToken, "species=25")
+		_, _, listings := gtsSearchListings(t, h, buyer.DeviceToken, "species=gen4:25&capabilities=")
 		if gtsFindListing(listings, listingID) != nil {
 			t.Fatalf("banned publisher listing still appears in search")
 		}
@@ -1006,4 +1008,173 @@ func TestGTSPreflightNeedsNoKeyAndRespectsReserve(t *testing.T) {
 	free.Store(0)
 	status, _, data = onlineDo(t, h, http.MethodPost, path, []byte(`{}`), headers)
 	expectStatus(t, "re-preflight admitted identity below reserve", status, http.StatusOK, data)
+}
+
+// Recovery of qualified escrow: terminal operations and the
+// cancel fence carry no advertised support set, so they must land
+// at maximal original sizes and under an exhausted reserve, and
+// the committed requirement lists must survive a restart.
+func TestGTSQualifiedRecoveryWithoutSupportSet(t *testing.T) {
+	h := startSvc(t, t.TempDir(), nil)
+	seller := mustCreateAccount(t, h, "RecQualSeller", "rec-qual-seller-phone")
+	buyer := mustCreateAccount(t, h, "RecQualBuyer", "rec-qual-buyer-phone")
+
+	caps32 := []string{"species.gen5@1"}
+	for i := 0; i < 31; i++ {
+		caps32 = append(caps32, fmt.Sprintf("content%02d.gen@1", i))
+	}
+	slices.Sort(caps32)
+	if len(caps32) != 32 {
+		t.Fatalf("fixture capability list = %d entries, want 32", len(caps32))
+	}
+	maxRaw := func(fill byte) []byte {
+		raw := make([]byte, maxTradeRecordBytes)
+		for i := range raw {
+			raw[i] = fill
+		}
+		return raw
+	}
+	wantedBase := qualifiedGTSWanted("gen4", "133", "any", 1, 100)
+
+	// A maximal record carrying the maximum requirement list is
+	// deposited, and a maximal buyer record requiring a further
+	// vocabulary is exchanged against it.
+	offered := qualifiedGTSMonSpec{
+		label: "recovery-max-offered", raw: maxRaw('a'),
+		speciesNS: "species.gen5@1", speciesID: "494", required: caps32,
+	}
+	bought := qualifiedGTSMonSpec{
+		label: "recovery-max-bought", raw: maxRaw('b'),
+		speciesNS: "gen4", speciesID: "133", gender: "female", level: 20,
+		required: []string{"species.gen9@1"},
+	}
+	sellerPT := uuidpkg.New().String()
+	listingID := uuidpkg.New().String()
+	depositOp := uuidpkg.New().String()
+	gtsPreflightPlaythrough(t, h, seller.DeviceToken, sellerPT)
+	// The seller's accepted set must also admit the buyer's
+	// incoming Gen9 requirement for the reciprocal exchange to
+	// commit; the offered record itself still carries caps32.
+	sellerSupported := gtsSortedCaps(append(qualifiedCapsList(caps32), "species.gen9@1"))
+	depositBody := qualifiedGTSDepositBody(t, h, sellerPT, listingID, depositOp, "0", "RecQualSeller", offered.wire(), wantedBase, sellerSupported)
+	status, data := gtsDoOp(t, h, seller.DeviceToken, "/v1/gts/listings", depositBody, depositOp)
+	expectStatus(t, "maximal qualified deposit", status, http.StatusCreated, data)
+	assertGTSMonWire(t, "maximal deposit", gtsOutcomeOf(t, data), "outgoing", offered)
+
+	buyerPT := uuidpkg.New().String()
+	gtsPreflightPlaythrough(t, h, buyer.DeviceToken, buyerPT)
+	buyerSupported := gtsSortedCaps(append(qualifiedCapsList(caps32), "species.gen9@1"))
+	exchangeOp := uuidpkg.New().String()
+	exchangeBody := qualifiedGTSExchangeBody(t, h, buyerPT, exchangeOp, "0", bought.wire(), buyerSupported, offered.sha())
+	status, data = gtsDoOp(t, h, buyer.DeviceToken, "/v1/gts/listings/"+listingID+"/exchange", exchangeBody, exchangeOp)
+	expectStatus(t, "maximal qualified exchange", status, http.StatusCreated, data)
+	assertGTSMonWire(t, "maximal exchange", gtsOutcomeOf(t, data), "incoming", offered)
+	assertGTSMonWire(t, "maximal exchange", gtsOutcomeOf(t, data), "outgoing", bought)
+
+	// A second, still-open listing is admitted for withdrawal.
+	openMon := qualifiedGTSMonSpec{
+		label: "recovery-open", speciesNS: "species.gen5@1", speciesID: "494",
+		required: []string{"species.gen5@1"},
+	}
+	openPT := uuidpkg.New().String()
+	openListing := uuidpkg.New().String()
+	openOp := uuidpkg.New().String()
+	gtsPreflightPlaythrough(t, h, seller.DeviceToken, openPT)
+	status, data = gtsDoOp(t, h, seller.DeviceToken, "/v1/gts/listings",
+		qualifiedGTSDepositBody(t, h, openPT, openListing, openOp, "0", "RecQualSeller", openMon.wire(), wantedBase, []string{"species.gen5@1"}), openOp)
+	expectStatus(t, "open qualified deposit", status, http.StatusCreated, data)
+
+	// A maximal original that was never sent is fenced by exact
+	// bytes alone: the abort carries no sequence, and the late
+	// original replays the identical abort decision.
+	fencePT := uuidpkg.New().String()
+	gtsPreflightPlaythrough(t, h, seller.DeviceToken, fencePT)
+	fenceOp := uuidpkg.New().String()
+	fenceBody := qualifiedGTSDepositBody(t, h, fencePT, uuidpkg.New().String(), fenceOp, "0", "RecQualSeller", offered.wire(), wantedBase, caps32)
+	padded := append([]byte{}, fenceBody...)
+	padded = append(padded, bytes.Repeat([]byte(" "), gtsOperationBodyLimit-len(padded))...)
+	if len(padded) != gtsOperationBodyLimit {
+		t.Fatalf("padded fence original = %d bytes, want exactly the operation limit", len(padded))
+	}
+	cancelBody := gtsCancelBody(t, h.epoch, fencePT, padded)
+	status, data = gtsDoOp(t, h, seller.DeviceToken, "/v1/gts/operations/"+fenceOp+"/cancel", cancelBody, fenceOp)
+	expectStatus(t, "fence maximal lost original", status, http.StatusOK, data)
+	if outcome := gtsOutcomeOf(t, data); outcome["state"] != "aborted" {
+		t.Fatalf("fence outcome state = %v, want aborted", outcome["state"])
+	}
+	abortDecision := data
+	if head := gtsHeadSeq(t, h, seller.AccountID, fencePT); head != 0 {
+		t.Fatalf("fenced playthrough head = %d, want 0 (no sequence on abort)", head)
+	}
+	status, data = gtsDoOp(t, h, seller.DeviceToken, "/v1/gts/listings", padded, fenceOp)
+	expectStatus(t, "late maximal original after fence", status, http.StatusOK, data)
+	if giftCanonical(t, data) != giftCanonical(t, abortDecision) {
+		t.Fatalf("late original decision differs from the fence decision")
+	}
+	if head := gtsHeadSeq(t, h, seller.AccountID, fencePT); head != 0 {
+		t.Fatalf("fenced playthrough head after late original = %d, want 0", head)
+	}
+
+	// Admit the identity whose fresh deposit must be refused once
+	// the reserve is exhausted, then exhaust it. Terminal claim
+	// and withdrawal were reserved at deposit time and need no
+	// support set, so both still land.
+	newPT := uuidpkg.New().String()
+	gtsPreflightPlaythrough(t, h, seller.DeviceToken, newPT)
+	var free atomic.Int64
+	h.srv.freeSpace = func() (int64, error) { return free.Load(), nil }
+	free.Store(0)
+	claimOp := uuidpkg.New().String()
+	claimBody := gtsSimpleBody(t, h, sellerPT, claimOp, "1")
+	status, data = gtsDoOp(t, h, seller.DeviceToken, "/v1/gts/listings/"+listingID+"/claim", claimBody, claimOp)
+	expectStatus(t, "claim at exhausted reserve", status, http.StatusCreated, data)
+	assertGTSMonWire(t, "claim at reserve", gtsOutcomeOf(t, data), "incoming", bought)
+	withdrawOp := uuidpkg.New().String()
+	withdrawBody := gtsSimpleBody(t, h, openPT, withdrawOp, "1")
+	status, data = gtsDoOp(t, h, seller.DeviceToken, "/v1/gts/listings/"+openListing+"/withdraw", withdrawBody, withdrawOp)
+	expectStatus(t, "withdraw at exhausted reserve", status, http.StatusCreated, data)
+	assertGTSMonWire(t, "withdraw at reserve", gtsOutcomeOf(t, data), "incoming", openMon)
+	newOp := uuidpkg.New().String()
+	newBody := qualifiedGTSDepositBody(t, h, newPT, uuidpkg.New().String(), newOp, "0", "RecQualSeller", openMon.wire(), wantedBase, []string{"species.gen5@1"})
+	status, data = gtsDoOp(t, h, seller.DeviceToken, "/v1/gts/listings", newBody, newOp)
+	if status != http.StatusConflict || errorBodyOf(t, data).Code != "quota_exceeded" {
+		t.Fatalf("fresh deposit at exhausted reserve = %d (%s), want 409 quota_exceeded", status, data)
+	}
+	if head := gtsHeadSeq(t, h, seller.AccountID, newPT); head != 0 {
+		t.Fatalf("reserve-refused deposit head = %d, want 0", head)
+	}
+	free.Store(1 << 40)
+
+	// Restart: committed decisions, terminal records with their
+	// requirement lists, and merged history all recover, and the
+	// claim acknowledgement lands by decision digest.
+	h = h.restartSvc(t)
+	claimStatus, claimData := gtsGetOperation(t, h, seller.DeviceToken, claimOp)
+	expectStatus(t, "read claim after restart", claimStatus, http.StatusOK, claimData)
+	claimOutcome := gtsOutcomeOf(t, claimData)
+	assertGTSMonWire(t, "claim after restart", claimOutcome, "incoming", bought)
+	appliedBody := gtsAppliedBody(t, claimOutcome, "2", sha256Hex([]byte("recovery-applied-save")))
+	status, data = gtsDoOp(t, h, seller.DeviceToken, "/v1/gts/operations/"+claimOp+"/applied", appliedBody, uuidpkg.New().String())
+	expectStatus(t, "acknowledge claim after restart", status, http.StatusOK, data)
+
+	withdrawStatus, withdrawData := gtsGetOperation(t, h, seller.DeviceToken, withdrawOp)
+	expectStatus(t, "read withdraw after restart", withdrawStatus, http.StatusOK, withdrawData)
+	assertGTSMonWire(t, "withdraw after restart", gtsOutcomeOf(t, withdrawData), "incoming", openMon)
+
+	exchangeStatus, exchangeData := gtsGetOperation(t, h, buyer.DeviceToken, exchangeOp)
+	expectStatus(t, "read exchange after restart", exchangeStatus, http.StatusOK, exchangeData)
+	assertGTSMonWire(t, "exchange after restart", gtsOutcomeOf(t, exchangeData), "incoming", offered)
+	assertGTSMonWire(t, "exchange after restart", gtsOutcomeOf(t, exchangeData), "outgoing", bought)
+
+	st, d, sellerPage := gtsTransfers(t, h, seller.DeviceToken, sellerPT, "?limit=50")
+	expectStatus(t, "seller history after restart", st, http.StatusOK, d)
+	if len(sellerPage.Entries) != 2 || sellerPage.Entries[0].Kind != "gts_deposit" || sellerPage.Entries[0].ResultingTradeSeq != "1" ||
+		sellerPage.Entries[1].Kind != "gts_claim" || sellerPage.Entries[1].ResultingTradeSeq != "2" {
+		t.Fatalf("seller history after restart = %+v, want deposit at 1 then claim at 2", sellerPage.Entries)
+	}
+	assertGTSMonWire(t, "history deposit", sellerPage.Entries[0].Decision, "outgoing", offered)
+	assertGTSMonWire(t, "history claim", sellerPage.Entries[1].Decision, "incoming", bought)
+	if head := gtsHeadSeq(t, h, seller.AccountID, fencePT); head != 0 {
+		t.Fatalf("fenced playthrough head after restart = %d, want 0", head)
+	}
 }

@@ -192,8 +192,8 @@ func TestContentCapabilitiesMigrationEmptyUpgradeAndPopulatedRefusal(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(migrations) != 11 {
-		t.Fatalf("embedded migrations = %d, want 11", len(migrations))
+	if len(migrations) != 12 {
+		t.Fatalf("embedded migrations = %d, want 12", len(migrations))
 	}
 	prefix := migrations[:10]
 
@@ -266,8 +266,8 @@ func TestContentCapabilitiesMigrationEmptyUpgradeAndPopulatedRefusal(t *testing.
 	if err := migrateFS(ctx, empty, migrations); err != nil {
 		t.Fatalf("migrate empty prefix through capability column: %v", err)
 	}
-	if got := ledgerCount(t, empty); got != 11 {
-		t.Fatalf("ledger entries after empty upgrade = %d, want 11", got)
+	if got := ledgerCount(t, empty); got != 12 {
+		t.Fatalf("ledger entries after empty upgrade = %d, want 12", got)
 	}
 	if !hasCapabilitiesColumn(t, empty) {
 		t.Fatal("capability column missing after empty upgrade")
@@ -354,5 +354,246 @@ func TestCheckRejectsMissingAndCorrupt(t *testing.T) {
 	path, _ := initTestDB(t)
 	if err := Check(ctx, path); err != nil {
 		t.Fatalf("Check on initialized database: %v", err)
+	}
+}
+
+// TestQualifiedTradesMigrationEmptyUpgradePopulatedRefusalAndChecks
+// proves the qualified-trades migration applies to an empty
+// schema-11 database, refuses a populated one with rollback, and
+// guards the participant and listing sidecar shapes in schema.
+func TestQualifiedTradesMigrationEmptyUpgradePopulatedRefusalAndChecks(t *testing.T) {
+	ctx := context.Background()
+	migrations, err := currentMigrations()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(migrations) != 12 {
+		t.Fatalf("embedded migrations = %d, want 12", len(migrations))
+	}
+	prefix11 := migrations[:11]
+
+	ledgerCount := func(t *testing.T, db *sql.DB) int {
+		t.Helper()
+		var count int
+		if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM schema_migrations").Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+		return count
+	}
+	hasColumn := func(t *testing.T, db *sql.DB, table, column string) bool {
+		t.Helper()
+		rows, err := db.QueryContext(ctx, "PRAGMA table_info("+table+")")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = rows.Close() }()
+		for rows.Next() {
+			var cid int
+			var name, typ string
+			var notNull, pk int
+			var defaultValue sql.NullString
+			if err := rows.Scan(&cid, &name, &typ, &notNull, &defaultValue, &pk); err != nil {
+				t.Fatal(err)
+			}
+			if name == column {
+				return true
+			}
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		return false
+	}
+
+	// Populated refusal at schema 11: nothing is applied.
+	populated := openEmptyTestDB(t)
+	if err := migrateFS(ctx, populated, prefix11); err != nil {
+		t.Fatalf("migrate prefix11 on populated candidate: %v", err)
+	}
+	if _, err := populated.ExecContext(ctx,
+		"INSERT INTO accounts (id, display_name, friend_code, recovery_hash, created_at) VALUES ('account-one', 'Fixture', '000000000001', zeroblob(32), 1)"); err != nil {
+		t.Fatalf("insert account: %v", err)
+	}
+	if err := migrateFS(ctx, populated, migrations); err == nil {
+		t.Fatal("migrate with an existing account succeeded, want refusal")
+	}
+	if got := ledgerCount(t, populated); got != 11 {
+		t.Fatalf("ledger entries after refusal = %d, want 11", got)
+	}
+	if hasColumn(t, populated, "trade_participants", "mon_requirements_json") {
+		t.Fatal("participant sidecar exists after refused migration")
+	}
+	if hasColumn(t, populated, "gts_listings", "seller_capabilities_json") {
+		t.Fatal("listing sidecar exists after refused migration")
+	}
+	var accounts int
+	if err := populated.QueryRowContext(ctx, "SELECT COUNT(*) FROM accounts").Scan(&accounts); err != nil {
+		t.Fatal(err)
+	}
+	if accounts != 1 {
+		t.Fatalf("accounts after refusal = %d, want the seeded row preserved", accounts)
+	}
+
+	// Empty upgrade: schema, indexes, and foreign keys are sound.
+	empty := openEmptyTestDB(t)
+	if err := migrateFS(ctx, empty, prefix11); err != nil {
+		t.Fatalf("migrate prefix11 on empty candidate: %v", err)
+	}
+	if err := migrateFS(ctx, empty, migrations); err != nil {
+		t.Fatalf("migrate empty prefix11 through qualified trades: %v", err)
+	}
+	if got := ledgerCount(t, empty); got != 12 {
+		t.Fatalf("ledger entries after empty upgrade = %d, want 12", got)
+	}
+	for table, column := range map[string]string{
+		"trade_participants": "mon_requirements_json",
+		"gts_listings":       "offered_requirements_json",
+	} {
+		if !hasColumn(t, empty, table, column) {
+			t.Fatalf("column %s.%s missing after upgrade", table, column)
+		}
+	}
+	for _, column := range []string{"seller_capabilities_json", "incoming_requirements_json", "offered_species", "wanted_species"} {
+		if !hasColumn(t, empty, "gts_listings", column) {
+			t.Fatalf("column gts_listings.%s missing after upgrade", column)
+		}
+	}
+	for _, index := range []string{
+		"gts_listings_one_outstanding", "gts_listings_search", "gts_listings_by_owner",
+		"gts_operations_one_resulting_seq", "gts_operations_by_account_seq",
+	} {
+		var name string
+		err := empty.QueryRowContext(ctx,
+			"SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?", index).Scan(&name)
+		if err != nil {
+			t.Fatalf("index %s missing after upgrade: %v", index, err)
+		}
+	}
+
+	seed := `
+		INSERT INTO accounts (id, display_name, friend_code, recovery_hash, created_at)
+		VALUES ('account-one', 'Fixture', '000000000001', zeroblob(32), 1);
+		INSERT INTO devices (id, account_id, name, token_hash, issued_epoch, created_at)
+		VALUES ('device-one', 'account-one', 'fixture-device', zeroblob(32), 'epoch', 1);
+		INSERT INTO playthroughs (account_id, playthrough_id) VALUES ('account-one', 'save-one');`
+	if _, err := empty.ExecContext(ctx, seed); err != nil {
+		t.Fatalf("seed identity chain: %v", err)
+	}
+	capsArray := func(count int, prefix string) string {
+		entries := make([]string, count)
+		for i := range entries {
+			entries[i] = fmt.Sprintf("\"%s%03d\"", prefix, i)
+		}
+		return "[" + strings.Join(entries, ",") + "]"
+	}
+	insertParticipant := func(tradeID string, slot bool, requirements sql.NullString) error {
+		if _, err := empty.ExecContext(ctx,
+			"INSERT INTO trades (id, service_id, creation_epoch, session_id, contract_id, contract_json, revision, state, created_at, expires_at) VALUES (?, 'svc', 'epoch', 'sess', 'contract', X'7b7d', 0, 'negotiating', 0, 0)",
+			tradeID); err != nil {
+			return err
+		}
+		slotValue := any(nil)
+		schemaValue := any(nil)
+		blobValue := any(nil)
+		if slot {
+			slotValue = 0
+			schemaValue = "gen4-mon-v2"
+			blobValue = []byte{1, 2, 3}
+		}
+		_, err := empty.ExecContext(ctx,
+			`INSERT INTO trade_participants (trade_id, seat, account_id, device_id, playthrough_id, participant_id,
+				party_revision, local_save_sha256, expected_trade_seq, party_slot, mon_schema, mon_blob, mon_sha256,
+				mon_requirements_json, offer_request_hash, offer_base_revision)
+			 VALUES (?, 0, 'account-one', 'device-one', 'save-one', 'participant', 1, zeroblob(32), 0, ?, ?, ?, zeroblob(32), ?, zeroblob(32), 0)`,
+			tradeID, slotValue, schemaValue, blobValue, requirements)
+		return err
+	}
+	participantCases := []struct {
+		name         string
+		slot         bool
+		requirements sql.NullString
+		wantErr      bool
+	}{
+		{"offer without requirements", true, sql.NullString{}, true},
+		{"empty requirements with offer", true, sql.NullString{String: "[]", Valid: true}, false},
+		{"requirements without offer", false, sql.NullString{String: "[]", Valid: true}, true},
+		{"too many requirements", true, sql.NullString{String: capsArray(33, "cap"), Valid: true}, true},
+		{"malformed requirements", true, sql.NullString{String: "not-json", Valid: true}, true},
+		{"one requirement with offer", true, sql.NullString{String: `["species.gen5@1"]`, Valid: true}, false},
+	}
+	for i, tc := range participantCases {
+		err := insertParticipant(fmt.Sprintf("trade-%d", i), tc.slot, tc.requirements)
+		if tc.wantErr && err == nil {
+			t.Errorf("participant %s was accepted, want CHECK refusal", tc.name)
+		}
+		if !tc.wantErr && err != nil {
+			t.Errorf("participant %s refused: %v", tc.name, err)
+		}
+	}
+
+	insertListing := func(id string, state, offeredSpecies, offeredReq, sellerCaps string, incoming bool, incomingReq sql.NullString) error {
+		ownerPT := "save-" + id
+		if _, err := empty.ExecContext(ctx,
+			"INSERT INTO playthroughs (account_id, playthrough_id) VALUES ('account-one', ?)", ownerPT); err != nil {
+			return err
+		}
+		var fulfilled, buyerID, buyerPT, buyerOp, blob, sha, preview any
+		if incoming {
+			fulfilled, buyerID, buyerPT, buyerOp = 1, "account-one", ownerPT, "operation-one"
+			blob, sha, preview = []byte{1, 2, 3}, make([]byte, 32), "{}"
+		}
+		_, err := empty.ExecContext(ctx,
+			`INSERT INTO gts_listings (id, owner_account_id, owner_playthrough_id, creation_epoch, game_id, state,
+				offered_blob, offered_sha256, offered_preview_json, offered_species, offered_gender, offered_level,
+				wanted_species, wanted_gender, wanted_min_level, wanted_max_level,
+				trainer_name, avatar_id, language, country, region, report_ref,
+				offered_requirements_json, seller_capabilities_json, created_at,
+				fulfilled_at, buyer_account_id, buyer_playthrough_id, buyer_operation_id,
+				incoming_blob, incoming_sha256, incoming_preview_json, incoming_requirements_json)
+			 VALUES (?, 'account-one', ?, 'epoch', 'heartgold', ?,
+				zeroblob(4), zeroblob(32), '{}', ?, 'male', 10,
+				'gen4:133', 'any', 1, 100,
+				'Trainer', 'avatar-01', 'eng', 1, 2, '01234567890123456789012345678901',
+				?, ?, 1,
+				?, ?, ?, ?,
+				?, ?, ?, ?)`,
+			id, ownerPT, state, offeredSpecies, offeredReq, sellerCaps,
+			fulfilled, buyerID, buyerPT, buyerOp, blob, sha, preview, incomingReq)
+		return err
+	}
+	listingCases := []struct {
+		name           string
+		id             string
+		state          string
+		offeredSpecies string
+		offeredReq     string
+		sellerCaps     string
+		incoming       bool
+		incomingReq    sql.NullString
+		wantErr        bool
+	}{
+		{"base listing", "listing-base", "open", "gen4:25", "[]", "[]", false, sql.NullString{}, false},
+		{"species key too short", "listing-short", "open", "ab", "[]", "[]", false, sql.NullString{}, true},
+		{"too many offered requirements", "listing-many-req", "open", "gen4:25", capsArray(33, "cap"), "[]", false, sql.NullString{}, true},
+		{"malformed offered requirements", "listing-bad-req", "open", "gen4:25", "not-json", "[]", false, sql.NullString{}, true},
+		{"too many seller capabilities", "listing-many-seller", "open", "gen4:25", "[]", capsArray(129, "cap"), false, sql.NullString{}, true},
+		{"fulfilled without incoming requirements", "listing-fulfilled-missing", "fulfilled", "gen4:25", "[]", "[]", true, sql.NullString{}, true},
+		{"fulfilled with incoming requirements", "listing-fulfilled", "fulfilled", "gen4:25", "[]", "[]", true, sql.NullString{String: "[]", Valid: true}, false},
+	}
+	for _, tc := range listingCases {
+		err := insertListing(tc.id, tc.state, tc.offeredSpecies, tc.offeredReq, tc.sellerCaps, tc.incoming, tc.incomingReq)
+		if tc.wantErr && err == nil {
+			t.Errorf("listing %s was accepted, want CHECK refusal", tc.name)
+		}
+		if !tc.wantErr && err != nil {
+			t.Errorf("listing %s refused: %v", tc.name, err)
+		}
+	}
+	var fkViolations int
+	if err := empty.QueryRowContext(ctx, "SELECT COUNT(*) FROM pragma_foreign_key_check").Scan(&fkViolations); err != nil {
+		t.Fatal(err)
+	}
+	if fkViolations != 0 {
+		t.Fatalf("foreign key violations after upgrade and seeds = %d, want 0", fkViolations)
 	}
 }

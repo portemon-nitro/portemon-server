@@ -100,20 +100,20 @@ type tradeQuerier interface {
 func scanTradeParticipantCols(rows *sql.Rows, includeBlobs bool) (tradeParticipantRow, error) {
 	var p tradeParticipantRow
 	var partySlot, offerBaseRevision, resultingTradeSeq, appliedAt sql.NullInt64
-	var monSchema sql.NullString
+	var monSchema, monRequirementsJSON sql.NullString
 	var confirmed int
 	var err error
 	if includeBlobs {
 		err = rows.Scan(
 			&p.seat, &p.accountID, &p.deviceID, &p.playthroughID, &p.participantID,
 			&p.partyRevision, &p.localSaveSHA, &p.expectedTradeSeq,
-			&partySlot, &monSchema, &p.monBlob, &p.monSHA, &p.offerRequestHash, &offerBaseRevision,
+			&partySlot, &monSchema, &p.monBlob, &p.monSHA, &monRequirementsJSON, &p.offerRequestHash, &offerBaseRevision,
 			&confirmed, &resultingTradeSeq, &appliedAt, &p.appliedSaveSHA)
 	} else {
 		err = rows.Scan(
 			&p.seat, &p.accountID, &p.deviceID, &p.playthroughID, &p.participantID,
 			&p.partyRevision, &p.localSaveSHA, &p.expectedTradeSeq,
-			&partySlot, &monSchema, &p.monSHA, &p.offerRequestHash, &offerBaseRevision,
+			&partySlot, &monSchema, &p.monSHA, &monRequirementsJSON, &p.offerRequestHash, &offerBaseRevision,
 			&confirmed, &resultingTradeSeq, &appliedAt, &p.appliedSaveSHA)
 	}
 	if err != nil {
@@ -144,6 +144,22 @@ func scanTradeParticipantCols(rows *sql.Rows, includeBlobs bool) (tradeParticipa
 		v := offerBaseRevision.Int64
 		p.offerBaseRevision = &v
 	}
+	// The requirement sidecar is paired with the selected slot:
+	// present and valid exactly when an offer exists, absent
+	// otherwise. A malformed stored set fails the load closed
+	// instead of being coerced to an empty list.
+	if partySlot.Valid {
+		if !monRequirementsJSON.Valid {
+			return p, fmt.Errorf("trade participant %d is missing its requirement sidecar", p.seat)
+		}
+		required, capsErr := decodeStoredCapabilitySet(monRequirementsJSON.String, maxRecordCapabilities)
+		if capsErr != nil {
+			return p, capsErr
+		}
+		p.monRequirements = required
+	} else if monRequirementsJSON.Valid {
+		return p, fmt.Errorf("trade participant %d carries a requirement sidecar without an offer", p.seat)
+	}
 	p.confirmed = confirmed == 1
 	if resultingTradeSeq.Valid {
 		v := resultingTradeSeq.Int64
@@ -158,7 +174,7 @@ func scanTradeParticipantCols(rows *sql.Rows, includeBlobs bool) (tradeParticipa
 
 const tradeParticipantColumns = `seat, account_id, device_id, playthrough_id, participant_id,
 	party_revision, local_save_sha256, expected_trade_seq,
-	party_slot, mon_schema, mon_blob, mon_sha256, offer_request_hash, offer_base_revision,
+	party_slot, mon_schema, mon_blob, mon_sha256, mon_requirements_json, offer_request_hash, offer_base_revision,
 	confirmed, resulting_trade_seq, applied_at, applied_save_sha256`
 
 // tradeSummaryParticipantColumns is tradeParticipantColumns without
@@ -168,7 +184,7 @@ const tradeParticipantColumns = `seat, account_id, device_id, playthrough_id, pa
 // keeps its relative order so summary projection is unchanged.
 const tradeSummaryParticipantColumns = `seat, account_id, device_id, playthrough_id, participant_id,
 	party_revision, local_save_sha256, expected_trade_seq,
-	party_slot, mon_schema, mon_sha256, offer_request_hash, offer_base_revision,
+	party_slot, mon_schema, mon_sha256, mon_requirements_json, offer_request_hash, offer_base_revision,
 	confirmed, resulting_trade_seq, applied_at, applied_save_sha256`
 
 func loadTradeWith(ctx context.Context, q tradeQuerier, tradeID string) (tradeRow, error) {
@@ -259,12 +275,13 @@ type tradeParticipantWire struct {
 }
 
 type tradeOfferWire struct {
-	Seat          int    `json:"seat"`
-	PartyRevision string `json:"party_revision"`
-	PartySlot     int    `json:"party_slot"`
-	MonSchema     string `json:"mon_schema"`
-	MonBase64     string `json:"mon_base64"`
-	SHA256        string `json:"sha256"`
+	Seat                 int      `json:"seat"`
+	PartyRevision        string   `json:"party_revision"`
+	PartySlot            int      `json:"party_slot"`
+	MonSchema            string   `json:"mon_schema"`
+	MonBase64            string   `json:"mon_base64"`
+	SHA256               string   `json:"sha256"`
+	RequiredCapabilities []string `json:"required_capabilities"`
 }
 
 type tradeSummaryCheckpointWire struct {
@@ -330,12 +347,13 @@ func buildTradeSummary(t tradeRow, callerAccountID, currentEpoch string) tradeSu
 		})
 		if t.manifest == nil && p.partySlot != nil && p.monSchema != nil {
 			out.Offers = append(out.Offers, tradeOfferWire{
-				Seat:          p.seat,
-				PartyRevision: strconv.FormatInt(p.partyRevision, 10),
-				PartySlot:     *p.partySlot,
-				MonSchema:     *p.monSchema,
-				MonBase64:     base64.StdEncoding.EncodeToString(p.monBlob),
-				SHA256:        hex.EncodeToString(p.monSHA),
+				Seat:                 p.seat,
+				PartyRevision:        strconv.FormatInt(p.partyRevision, 10),
+				PartySlot:            *p.partySlot,
+				MonSchema:            *p.monSchema,
+				MonBase64:            base64.StdEncoding.EncodeToString(p.monBlob),
+				SHA256:               hex.EncodeToString(p.monSHA),
+				RequiredCapabilities: append([]string{}, p.monRequirements...),
 			})
 		}
 	}

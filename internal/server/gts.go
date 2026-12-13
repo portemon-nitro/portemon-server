@@ -33,44 +33,47 @@ type gtsCommonRequest struct {
 }
 
 type gtsPreviewRequest struct {
-	Species  *int    `json:"species"`
-	Form     *int    `json:"form"`
-	Level    *int    `json:"level"`
-	Gender   *string `json:"gender"`
-	Shiny    *bool   `json:"shiny"`
-	IsEgg    *bool   `json:"is_egg"`
-	Nickname *string `json:"nickname"`
-	OTName   *string `json:"ot_name"`
-	HeldItem *int    `json:"held_item"`
+	Species  *qualifiedRefInput `json:"species"`
+	Form     *qualifiedRefInput `json:"form"`
+	Level    *int               `json:"level"`
+	Gender   *string            `json:"gender"`
+	Shiny    *bool              `json:"shiny"`
+	IsEgg    *bool              `json:"is_egg"`
+	Nickname *string            `json:"nickname"`
+	OTName   *string            `json:"ot_name"`
+	HeldItem *qualifiedRefInput `json:"held_item"`
 }
 
 type gtsMonRequest struct {
-	MonSchema *string            `json:"mon_schema"`
-	MonBase64 *string            `json:"mon_base64"`
-	SHA256    *string            `json:"sha256"`
-	Preview   *gtsPreviewRequest `json:"preview"`
+	MonSchema            *string            `json:"mon_schema"`
+	MonBase64            *string            `json:"mon_base64"`
+	SHA256               *string            `json:"sha256"`
+	Preview              *gtsPreviewRequest `json:"preview"`
+	RequiredCapabilities []string           `json:"required_capabilities"`
 }
 
 type gtsWantedRequest struct {
-	Species  *int    `json:"species"`
-	Gender   *string `json:"gender"`
-	MinLevel *int    `json:"min_level"`
-	MaxLevel *int    `json:"max_level"`
+	Species  *qualifiedRefInput `json:"species"`
+	Gender   *string            `json:"gender"`
+	MinLevel *int               `json:"min_level"`
+	MaxLevel *int               `json:"max_level"`
 }
 
 type gtsDepositRequest struct {
 	gtsCommonRequest
-	ListingID *string                    `json:"listing_id"`
-	GameID    *string                    `json:"game_id"`
-	Profile   *publicTrainerProfileInput `json:"profile"`
-	Mon       *gtsMonRequest             `json:"mon"`
-	Wanted    *gtsWantedRequest          `json:"wanted"`
+	ListingID             *string                    `json:"listing_id"`
+	GameID                *string                    `json:"game_id"`
+	Profile               *publicTrainerProfileInput `json:"profile"`
+	Mon                   *gtsMonRequest             `json:"mon"`
+	Wanted                *gtsWantedRequest          `json:"wanted"`
+	SupportedCapabilities []string                   `json:"supported_capabilities"`
 }
 
 type gtsExchangeRequest struct {
 	gtsCommonRequest
-	Mon           *gtsMonRequest `json:"mon"`
-	OfferedSHA256 *string        `json:"offered_sha256"`
+	Mon                   *gtsMonRequest `json:"mon"`
+	OfferedSHA256         *string        `json:"offered_sha256"`
+	SupportedCapabilities []string       `json:"supported_capabilities"`
 }
 
 type gtsCancelRequest struct {
@@ -177,16 +180,31 @@ func validateGTSMonFull(req *gtsMonRequest) (gtsMonWire, []byte, []byte, []byte,
 	if err := checkBlobDigest(raw, *req.SHA256); err != nil {
 		return wire, nil, nil, nil, err
 	}
+	required, capsErr := validateCapabilitySet(req.RequiredCapabilities, maxRecordCapabilities)
+	if capsErr != nil {
+		return wire, nil, nil, nil, capsErr
+	}
 	p := req.Preview
 	if p.Species == nil || p.Form == nil || p.Level == nil || p.Gender == nil || p.Shiny == nil ||
 		p.IsEgg == nil || p.Nickname == nil || p.OTName == nil || p.HeldItem == nil {
 		return wire, nil, nil, nil, invalidRequest("all preview fields are required")
 	}
-	if *p.Species < 1 || *p.Species > 493 {
-		return wire, nil, nil, nil, invalidRequest("preview species is out of range")
+	species, refErr := validateQualifiedRef(p.Species, 1, 493, false)
+	if refErr != nil {
+		return wire, nil, nil, nil, refErr
 	}
-	if *p.Form < 0 || *p.Form > 9999 {
-		return wire, nil, nil, nil, invalidRequest("preview form is out of range")
+	form, refErr := validateQualifiedRef(p.Form, 0, 31, true)
+	if refErr != nil {
+		return wire, nil, nil, nil, refErr
+	}
+	heldItem, refErr := validateQualifiedRef(p.HeldItem, 0, 65535, true)
+	if refErr != nil {
+		return wire, nil, nil, nil, refErr
+	}
+	for _, ref := range []qualifiedRef{species, form, heldItem} {
+		if err := requireRefCapability(ref, required); err != nil {
+			return wire, nil, nil, nil, err
+		}
 	}
 	if *p.Level < 1 || *p.Level > 100 {
 		return wire, nil, nil, nil, invalidRequest("preview level is out of range")
@@ -200,24 +218,22 @@ func validateGTSMonFull(req *gtsMonRequest) (gtsMonWire, []byte, []byte, []byte,
 	if !validateGTSPreviewName(*p.Nickname) || !validateGTSPreviewName(*p.OTName) {
 		return wire, nil, nil, nil, invalidRequest("preview names are malformed")
 	}
-	if *p.HeldItem < 0 || *p.HeldItem > 65535 {
-		return wire, nil, nil, nil, invalidRequest("preview held_item is out of range")
-	}
 	wire = gtsMonWire{
 		MonSchema: *req.MonSchema,
 		MonBase64: *req.MonBase64,
 		SHA256:    *req.SHA256,
 		Preview: gtsPreviewWire{
-			Species:  *p.Species,
-			Form:     *p.Form,
+			Species:  species,
+			Form:     form,
 			Level:    *p.Level,
 			Gender:   *p.Gender,
 			Shiny:    *p.Shiny,
 			IsEgg:    *p.IsEgg,
 			Nickname: *p.Nickname,
 			OTName:   *p.OTName,
-			HeldItem: *p.HeldItem,
+			HeldItem: heldItem,
 		},
+		RequiredCapabilities: required,
 	}
 	previewJSON, err := json.Marshal(wire.Preview)
 	if err != nil {
@@ -232,8 +248,9 @@ func validateGTSWanted(req *gtsWantedRequest) (gtsWantedWire, error) {
 	if req == nil || req.Species == nil || req.Gender == nil || req.MinLevel == nil || req.MaxLevel == nil {
 		return out, invalidRequest("wanted species, gender, min_level, and max_level are required")
 	}
-	if *req.Species < 1 || *req.Species > 493 {
-		return out, invalidRequest("wanted species is out of range")
+	species, refErr := validateQualifiedRef(req.Species, 1, 493, false)
+	if refErr != nil {
+		return out, refErr
 	}
 	if !gtsWantedGenders[*req.Gender] {
 		return out, invalidRequest("wanted gender is not supported")
@@ -242,7 +259,7 @@ func validateGTSWanted(req *gtsWantedRequest) (gtsWantedWire, error) {
 		*req.MinLevel > *req.MaxLevel {
 		return out, invalidRequest("wanted level range is impossible")
 	}
-	out = gtsWantedWire{Species: *req.Species, Gender: *req.Gender, MinLevel: *req.MinLevel, MaxLevel: *req.MaxLevel}
+	out = gtsWantedWire{Species: species, Gender: *req.Gender, MinLevel: *req.MinLevel, MaxLevel: *req.MaxLevel}
 	return out, nil
 }
 
@@ -573,15 +590,17 @@ func (s *Server) readGTSOperation(w http.ResponseWriter, r *http.Request, operat
 // --- public and owner projections ---
 
 type gtsPublicListingWire struct {
-	ListingID     string               `json:"listing_id"`
-	State         string               `json:"state"`
-	CreationEpoch string               `json:"creation_epoch"`
-	GameID        string               `json:"game_id"`
-	Preview       gtsPreviewWire       `json:"preview"`
-	OfferedSHA256 string               `json:"offered_sha256"`
-	Profile       publicTrainerProfile `json:"profile"`
-	Wanted        gtsWantedWire        `json:"wanted"`
-	CreatedAt     string               `json:"created_at"`
+	ListingID                   string               `json:"listing_id"`
+	State                       string               `json:"state"`
+	CreationEpoch               string               `json:"creation_epoch"`
+	GameID                      string               `json:"game_id"`
+	Preview                     gtsPreviewWire       `json:"preview"`
+	OfferedSHA256               string               `json:"offered_sha256"`
+	OfferedRequiredCapabilities []string             `json:"offered_required_capabilities"`
+	SellerCapabilities          []string             `json:"seller_capabilities"`
+	Profile                     publicTrainerProfile `json:"profile"`
+	Wanted                      gtsWantedWire        `json:"wanted"`
+	CreatedAt                   string               `json:"created_at"`
 }
 
 type gtsOwnerListingWire struct {
@@ -598,16 +617,30 @@ func (s *Server) gtsPublicListing(listing gtsListingRow) (gtsPublicListingWire, 
 	if len(listing.offeredSHA) != 32 {
 		return gtsPublicListingWire{}, fmt.Errorf("exchange listing offered digest is malformed")
 	}
+	required, err := listing.offeredRequirements()
+	if err != nil {
+		return gtsPublicListingWire{}, err
+	}
+	sellerCaps, err := listing.sellerCapabilities()
+	if err != nil {
+		return gtsPublicListingWire{}, err
+	}
+	wanted, err := listing.wanted()
+	if err != nil {
+		return gtsPublicListingWire{}, err
+	}
 	return gtsPublicListingWire{
-		ListingID:     listing.id,
-		State:         listing.effectiveState(s.meta.RecoveryEpoch),
-		CreationEpoch: listing.creationEpoch,
-		GameID:        listing.gameID,
-		Preview:       preview,
-		OfferedSHA256: hex.EncodeToString(listing.offeredSHA),
-		Profile:       listing.profile(),
-		Wanted:        listing.wanted(),
-		CreatedAt:     formatUnix(listing.createdAt),
+		ListingID:                   listing.id,
+		State:                       listing.effectiveState(s.meta.RecoveryEpoch),
+		CreationEpoch:               listing.creationEpoch,
+		GameID:                      listing.gameID,
+		Preview:                     preview,
+		OfferedSHA256:               hex.EncodeToString(listing.offeredSHA),
+		OfferedRequiredCapabilities: required,
+		SellerCapabilities:          sellerCaps,
+		Profile:                     listing.profile(),
+		Wanted:                      wanted,
+		CreatedAt:                   formatUnix(listing.createdAt),
 	}, nil
 }
 

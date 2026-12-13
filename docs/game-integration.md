@@ -146,8 +146,20 @@ trade endpoints is not a finished native trade integration: the
 game must still implement the client obligations below before
 real-player trading is enabled.
 
-Before confirming, the client revalidates the outgoing record's
-identity and digest against its current published save. It then
+Each party record is a single opaque unit: its bytes plus the
+exact `required_capabilities` list derived from the content
+actually resolved inside those bytes (its dependency closure,
+not the installed mod list). The client serializes qualified
+semantic identities into the record itself and binds that same
+closure per slot; a base-only record declares `[]`. Either party
+may publish slots the negotiated contract cannot select — they
+stay visible and disabled, never dropped — and only a selected
+offer is checked against the frozen negotiated active/required
+set. Before confirming, the client revalidates the outgoing record's
+identity and digest against its current published save, and
+declines locally any incoming record whose declared requirements
+are outside its usable set instead of confirming into an
+undecodable record. It then
 journals durably (service ID, epoch, round ID, manifest digest,
 own playthrough and source digest, trade head), removes the
 outgoing record into escrow, and reserves its original party slot
@@ -187,7 +199,8 @@ if it refuses (identity cap, physical reserve, deleted save,
 indeterminate listing), the client escrows nothing. The client
 then journals the outgoing record identity/digest, service/epoch,
 operation and listing ids, its local checkpoint (trade head and
-attempt generation from that preflight response), and the exact
+attempt generation from that preflight response), its
+`supported_capabilities` for the operation, and the exact
 request bytes it is about to send, removes the record into local
 escrow,
 and keeps at least one usable record outside escrow. The server
@@ -195,12 +208,31 @@ decision at the returned sequence is the authority that the
 record is now server-held: only then may the client release the
 journal. Before exchanging, the buyer journals and removes its
 outgoing record the same way and reserves a legal destination
-for the incoming record; an exchange decision places the offered
+for the incoming record. The wanted selector is built from the
+buyer's actual local roster and vocabulary — never fabricated
+from a bare species number — and the buyer presents its usable
+supported set with the exchange: the server admits
+the exchange only when the offered record's requirements fit
+that set and the buyer's record fits the seller's snapshotted
+accepted set, so different namespaces with the same number never
+match and no one-sided compatibility error can commit. The
+client still verifies previews, requirement lists, and opaque
+content against its actual decoded records before exchange and
+again before application; the server's structural checks are
+claims, not proof of local decodability. An exchange decision places the offered
 record locally at the new sequence and acknowledges through
 `POST /v1/gts/operations/{id}/applied`. Withdrawal and claim
 decisions likewise deliver exactly one incoming record (the
 original deposit, or the buyer's record) for the client to place
-before acknowledging. A known fence abort (`cancel` returning
+before acknowledging. Terminal bodies carry no
+capability set and are never capability-gated by the server: if
+capabilities were removed while escrow was outstanding, the
+committed record must still be recovered intact — keep it
+pending with its journal, warn or block local use of the
+missing vocabulary, and never acknowledge, discard, substitute,
+or refund merely because the incoming record cannot currently
+be decoded; the local head advances only through the normal
+application path once it can be placed. A known fence abort (`cancel` returning
 `state: "aborted"`) or a definite pre-mutation rejection is the
 only server evidence that permits restoring the local escrow
 with no sequence advance; a 404 outcome read, timeout, transport

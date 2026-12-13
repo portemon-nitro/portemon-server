@@ -239,6 +239,33 @@ func buildSchemaFourFixture(t *testing.T, dir string, displayNames [2]string) (i
 	}); writeErr != nil {
 		t.Fatalf("complete fixture capability column: %v", writeErr)
 	}
+	// The trade cutover migration carries the same populated
+	// refusal, so this fixture completes its schema step directly
+	// as well: the file's DDL without the guard statements, with
+	// the ledger row carrying the file checksum.
+	body012, readErr := os.ReadFile(filepath.Join("..", "store", "migrations", "012_qualified_trades.sql")) // #nosec G304 -- fixed fixture path inside the repository tree
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	sum012 := sha256.Sum256(body012)
+	ddlLines := make([]string, 0, len(body012))
+	for _, line := range strings.Split(string(body012), "\n") {
+		if strings.Contains(line, "capability_cutover_guard") {
+			continue
+		}
+		ddlLines = append(ddlLines, line)
+	}
+	if writeErr := store.Write(ctx, db, func(tx *sql.Tx) error {
+		if _, execErr := tx.ExecContext(ctx, strings.Join(ddlLines, "\n")); execErr != nil {
+			return execErr
+		}
+		_, execErr := tx.ExecContext(ctx,
+			"INSERT INTO schema_migrations (version, name, sha256, applied_at) VALUES (?, ?, ?, ?)",
+			12, "012_qualified_trades.sql", fmt.Sprintf("%x", sum012), time.Now().UTC().Format(time.RFC3339))
+		return execErr
+	}); writeErr != nil {
+		t.Fatalf("complete fixture qualified trades column: %v", writeErr)
+	}
 	version, versionErr := store.SchemaVersion(ctx, db, false)
 	if versionErr != nil {
 		t.Fatalf("read fixture schema version: %v", versionErr)
@@ -345,8 +372,8 @@ func moderationDeviceCount(t *testing.T, db *sql.DB, accountID string) int {
 func TestModerationMigrationAttributionAndProjections(t *testing.T) {
 	dir := t.TempDir()
 	version, _, fixtures := buildSchemaFourFixture(t, dir, [2]string{"SameName", "SameName"})
-	if version != 11 {
-		t.Errorf("schema version after migrating the fixture = %d, want 11 with attribution, gift receipt, exchange, terminal, tower, attempt-generation, and save-capability migrations", version)
+	if version != 12 {
+		t.Errorf("schema version after migrating the fixture = %d, want 12 with attribution, gift receipt, exchange, terminal, tower, attempt-generation, save-capability, and qualified-trade migrations", version)
 	}
 	h := startSvc(t, dir, nil)
 

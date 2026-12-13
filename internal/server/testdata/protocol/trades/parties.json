@@ -1,5 +1,5 @@
 {
-  "record_schema": "gen4-mon-v1",
+  "record_schema": "gen4-mon-v2",
   "parties": {
     "alice_initial": ["alice-alpha", "alice-beta", "alice-gamma"],
     "bob_initial": ["bob-alpha", "bob-beta"],

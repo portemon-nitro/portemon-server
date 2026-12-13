@@ -96,9 +96,10 @@ func TestGTSHistoryPageRespectsResponseByteCap(t *testing.T) {
 		MonBase64: base64.StdEncoding.EncodeToString(raw),
 		SHA256:    sha256Hex(raw),
 		Preview: gtsPreviewWire{
-			Species: 25, Form: 0, Level: 10, Gender: "male",
-			Nickname: "Hist", OTName: "Hist", HeldItem: 0,
+			Species: qualifiedRef{Namespace: "gen4", ID: "25"}, Form: qualifiedRef{Namespace: "gen4", ID: "0"}, Level: 10, Gender: "male",
+			Nickname: "Hist", OTName: "Hist", HeldItem: qualifiedRef{Namespace: "gen4", ID: "0"},
 		},
+		RequiredCapabilities: []string{},
 	}
 	bigDecision := func(seq int64) []byte {
 		expected := strconv.FormatInt(seq-1, 10)

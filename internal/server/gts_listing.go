@@ -10,6 +10,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strings"
 )
 
@@ -64,6 +65,11 @@ func (s *Server) createGTSListing(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
+	supported, err := validateCapabilitySet(req.SupportedCapabilities, maxCapabilities)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
 	requestSum := sha256.Sum256(rawBody)
 	requestHash := requestSum[:]
 	listingID := *req.ListingID
@@ -81,6 +87,17 @@ func (s *Server) createGTSListing(w http.ResponseWriter, r *http.Request) {
 		}
 		if status, body, handled, guardErr := s.gtsGenerationGuard(ctx, tx, p.accountID, common, requestHash); handled {
 			return status, body, guardErr
+		}
+		// A new deposit snapshots the seller's accepted set: the
+		// outgoing record's requirements and any non-base wanted
+		// namespace must both be inside it, before any listing or
+		// head mutation. Exact replays returned above never
+		// re-check the current set.
+		if !capabilitiesContain(supported, mon.RequiredCapabilities) {
+			return 0, nil, contentCapabilityIncompatibleError()
+		}
+		if wanted.Species.Namespace != "gen4" && !slices.Contains(supported, wanted.Species.Namespace) {
+			return 0, nil, contentCapabilityIncompatibleError()
 		}
 		if err := requireSaveNotDeletedTx(ctx, tx, p.accountID, common.playthroughID); err != nil {
 			return 0, nil, err
@@ -127,7 +144,16 @@ func (s *Server) createGTSListing(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return 0, nil, err
 		}
-		if err := s.checkPhysicalReserveFor(metadataGrowthHeadroom + 1); err != nil {
+		offeredRequirementsJSON, capsErr := canonicalCapabilityJSON(mon.RequiredCapabilities)
+		if capsErr != nil {
+			return 0, nil, capsErr
+		}
+		sellerCapabilitiesJSON, capsErr := canonicalCapabilityJSON(supported)
+		if capsErr != nil {
+			return 0, nil, capsErr
+		}
+		growth := metadataGrowthHeadroom + int64(len(previewJSON)) + int64(len(offeredRequirementsJSON)) + int64(len(sellerCapabilitiesJSON)) + 1
+		if err := s.checkPhysicalReserveFor(growth); err != nil {
 			return 0, nil, err
 		}
 		now := s.now().Unix()
@@ -135,13 +161,14 @@ func (s *Server) createGTSListing(w http.ResponseWriter, r *http.Request) {
 			`INSERT INTO gts_listings (id, owner_account_id, owner_playthrough_id, creation_epoch, game_id, state,
 				offered_blob, offered_sha256, offered_preview_json, offered_species, offered_gender, offered_level,
 				wanted_species, wanted_gender, wanted_min_level, wanted_max_level,
-				trainer_name, avatar_id, language, country, region, report_ref, created_at)
-			 VALUES (?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				trainer_name, avatar_id, language, country, region, report_ref, created_at,
+				offered_requirements_json, seller_capabilities_json)
+			 VALUES (?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			listingID, p.accountID, common.playthroughID, s.meta.RecoveryEpoch, *req.GameID,
-			rawMon, monDigest, string(previewJSON), mon.Preview.Species, mon.Preview.Gender, mon.Preview.Level,
-			wanted.Species, wanted.Gender, wanted.MinLevel, wanted.MaxLevel,
+			rawMon, monDigest, string(previewJSON), mon.Preview.Species.key(), mon.Preview.Gender, mon.Preview.Level,
+			wanted.Species.key(), wanted.Gender, wanted.MinLevel, wanted.MaxLevel,
 			profile.TrainerName, profile.AvatarID, profile.Language, profile.Country, profile.Region,
-			moderation.reportRef, now); err != nil {
+			moderation.reportRef, now, offeredRequirementsJSON, sellerCapabilitiesJSON); err != nil {
 			// The partial unique index is the backstop for the
 			// outstanding-listing check above.
 			if strings.Contains(err.Error(), "gts_listings_one_outstanding") {
@@ -166,7 +193,7 @@ func (s *Server) createGTSListing(w http.ResponseWriter, r *http.Request) {
 }
 
 func gtsMonSatisfies(wanted gtsWantedWire, preview gtsPreviewWire) bool {
-	if preview.Species != wanted.Species {
+	if preview.Species.key() != wanted.Species.key() {
 		return false
 	}
 	if wanted.Gender != "any" && preview.Gender != wanted.Gender {
@@ -200,6 +227,11 @@ func (s *Server) exchangeGTSListing(w http.ResponseWriter, r *http.Request, list
 		return
 	}
 	mon, rawMon, previewJSON, monDigest, err := validateGTSMonFull(req.Mon)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	supported, err := validateCapabilitySet(req.SupportedCapabilities, maxCapabilities)
 	if err != nil {
 		s.writeError(w, r, err)
 		return
@@ -253,7 +285,11 @@ func (s *Server) exchangeGTSListing(w http.ResponseWriter, r *http.Request, list
 		if hex.EncodeToString(listing.offeredSHA) != *req.OfferedSHA256 {
 			return 0, nil, gtsListingChangedError()
 		}
-		if !gtsMonSatisfies(listing.wanted(), mon.Preview) {
+		wantedRef, wantedErr := listing.wanted()
+		if wantedErr != nil {
+			return 0, nil, wantedErr
+		}
+		if !gtsMonSatisfies(wantedRef, mon.Preview) {
 			return 0, nil, gtsMismatchError()
 		}
 		if err := requireSaveNotDeletedTx(ctx, tx, p.accountID, common.playthroughID); err != nil {
@@ -272,8 +308,28 @@ func (s *Server) exchangeGTSListing(w http.ResponseWriter, r *http.Request, list
 		if err != nil {
 			return 0, nil, err
 		}
+		// Reciprocal admission, still before any ownership
+		// write: the buyer's own record must fit the buyer's
+		// advertised set, the offered record must fit it too,
+		// and the incoming record must fit the seller's
+		// immutable accepted set snapshot. Exact replays
+		// returned above never re-check any of these.
+		sellerCaps, capsErr := listing.sellerCapabilities()
+		if capsErr != nil {
+			return 0, nil, capsErr
+		}
+		if !capabilitiesContain(supported, mon.RequiredCapabilities) ||
+			!capabilitiesContain(supported, offeredMon.RequiredCapabilities) ||
+			!capabilitiesContain(sellerCaps, mon.RequiredCapabilities) {
+			return 0, nil, contentCapabilityIncompatibleError()
+		}
+		incomingRequirementsJSON, capsErr := canonicalCapabilityJSON(mon.RequiredCapabilities)
+		if capsErr != nil {
+			return 0, nil, capsErr
+		}
 		now := s.now().Unix()
-		if err := s.checkPhysicalReserveFor(metadataGrowthHeadroom + 1); err != nil {
+		growth := metadataGrowthHeadroom + int64(len(previewJSON)) + int64(len(incomingRequirementsJSON)) + int64(len(listing.offeredRequirementsJSON)) + int64(len(listing.sellerCapabilitiesJSON)) + 1
+		if err := s.checkPhysicalReserveFor(growth); err != nil {
 			return 0, nil, err
 		}
 		// The operation and listing transition are one atomic
@@ -286,10 +342,10 @@ func (s *Server) exchangeGTSListing(w http.ResponseWriter, r *http.Request, list
 		res, err := tx.ExecContext(ctx,
 			`UPDATE gts_listings SET state = 'fulfilled', fulfilled_at = ?,
 				buyer_account_id = ?, buyer_playthrough_id = ?, buyer_operation_id = ?,
-				incoming_blob = ?, incoming_sha256 = ?, incoming_preview_json = ?
+				incoming_blob = ?, incoming_sha256 = ?, incoming_preview_json = ?, incoming_requirements_json = ?
 			 WHERE id = ? AND state = 'open' AND creation_epoch = ?`,
 			now, p.accountID, common.playthroughID, common.operationID,
-			rawMon, monDigest, string(previewJSON), listingID, s.meta.RecoveryEpoch)
+			rawMon, monDigest, string(previewJSON), incomingRequirementsJSON, listingID, s.meta.RecoveryEpoch)
 		if err != nil {
 			return 0, nil, err
 		}

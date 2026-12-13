@@ -6,8 +6,11 @@ import (
 	"encoding/base64"
 	"encoding/json/v2"
 	"errors"
+	"io"
 	"net/http"
+	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -50,16 +53,17 @@ func (m gtsTestMon) wire() map[string]any {
 		"mon_base64": gtsMonB64(m),
 		"sha256":     gtsMonSHA(m),
 		"preview": map[string]any{
-			"species":   m.species,
-			"form":      0,
+			"species":   qualifiedRefMap("gen4", strconv.Itoa(m.species)),
+			"form":      qualifiedRefMap("gen4", "0"),
 			"level":     m.level,
 			"gender":    m.gender,
 			"shiny":     false,
 			"is_egg":    false,
 			"nickname":  "Nick-" + m.label,
 			"ot_name":   "Ot " + m.label,
-			"held_item": 0,
+			"held_item": qualifiedRefMap("gen4", "0"),
 		},
+		"required_capabilities": []string{},
 	}
 }
 
@@ -76,7 +80,7 @@ func gtsProfile(trainer string) map[string]any {
 
 func gtsWanted(species int, gender string, minLevel, maxLevel int) map[string]any {
 	return map[string]any{
-		"species":   species,
+		"species":   qualifiedRefMap("gen4", strconv.Itoa(species)),
 		"gender":    gender,
 		"min_level": minLevel,
 		"max_level": maxLevel,
@@ -118,6 +122,7 @@ func gtsDepositBody(t *testing.T, h *svcHandle, playthroughID, listingID, operat
 	body["profile"] = gtsProfile(trainer)
 	body["mon"] = mon.wire()
 	body["wanted"] = wanted
+	body["supported_capabilities"] = []string{}
 	encoded, err := json.Marshal(body)
 	if err != nil {
 		t.Fatal(err)
@@ -133,6 +138,7 @@ func gtsDepositBodyWithMon(t *testing.T, h *svcHandle, playthroughID, listingID,
 	body["profile"] = gtsProfile(trainer)
 	body["mon"] = mon
 	body["wanted"] = wanted
+	body["supported_capabilities"] = []string{}
 	encoded, err := json.Marshal(body)
 	if err != nil {
 		t.Fatal(err)
@@ -152,16 +158,17 @@ func gtsBigMon(attempt int) map[string]any {
 		"mon_base64": base64.StdEncoding.EncodeToString(raw),
 		"sha256":     sha256Hex(raw),
 		"preview": map[string]any{
-			"species":   200 + attempt,
-			"form":      0,
+			"species":   qualifiedRefMap("gen4", strconv.Itoa(200+attempt)),
+			"form":      qualifiedRefMap("gen4", "0"),
 			"level":     10,
 			"gender":    "male",
 			"shiny":     false,
 			"is_egg":    false,
 			"nickname":  "Fill",
 			"ot_name":   "QuotaSeller",
-			"held_item": 0,
+			"held_item": qualifiedRefMap("gen4", "0"),
 		},
+		"required_capabilities": []string{},
 	}
 }
 
@@ -174,6 +181,7 @@ func gtsExchangeBodyWithDigest(t *testing.T, h *svcHandle, playthroughID, operat
 	t.Helper()
 	body := gtsCommon(h, playthroughID, operationID, tradeSeq, "exchange-"+operationID)
 	body["mon"] = mon.wire()
+	body["supported_capabilities"] = []string{}
 	body["offered_sha256"] = offeredSHA
 	encoded, err := json.Marshal(body)
 	if err != nil {
@@ -524,7 +532,7 @@ func TestGTSOfflineDepositSearchExchangeAndClaim(t *testing.T) {
 	// Public search matches on species, gender, level band, and
 	// region, and never carries the record bytes.
 	searchStatus, searchData, listings := gtsSearchListings(t, h, buyer.DeviceToken,
-		"species=25&gender=male&min_level=5&max_level=20&country=1&region=2&limit=10")
+		"species=gen4:25&capabilities=&gender=male&min_level=5&max_level=20&country=1&region=2&limit=10")
 	expectStatus(t, "search deposited species", searchStatus, http.StatusOK, searchData)
 	foundListing := gtsFindListing(listings, listingID)
 	if foundListing == nil {
@@ -537,9 +545,7 @@ func TestGTSOfflineDepositSearchExchangeAndClaim(t *testing.T) {
 	if preview == nil {
 		t.Fatalf("public listing carries no preview: %v", foundListing)
 	}
-	if got := gtsShallowStr(preview, "species"); got != "25" {
-		t.Errorf("preview species = %q, want 25", got)
-	}
+	assertGTSQualifiedRef(t, "preview species", preview["species"], "gen4", "25")
 	if got := gtsShallowStr(preview, "nickname"); !strings.Contains(got, "seller-mon") {
 		t.Errorf("preview nickname = %q, want the deposited nickname preserved", got)
 	}
@@ -559,29 +565,29 @@ func TestGTSOfflineDepositSearchExchangeAndClaim(t *testing.T) {
 	}
 	// Non-matching filters and malformed queries behave.
 	for query, want := range map[string]int{
-		"species=26":                           http.StatusOK,
-		"species=25&gender=female":             http.StatusOK,
-		"species=25&min_level=11":              http.StatusOK,
-		"species=25&country=9":                 http.StatusOK,
-		"gender=male":                          http.StatusBadRequest,
-		"species=0":                            http.StatusBadRequest,
-		"species=494":                          http.StatusBadRequest,
-		"species=25&limit=0":                   http.StatusBadRequest,
-		"species=25&limit=21":                  http.StatusBadRequest,
-		"species=25&cursor=not-a-cursor":       http.StatusBadRequest,
-		"species=25&min_level=0":               http.StatusBadRequest,
-		"species=25&min_level=90&max_level=40": http.StatusBadRequest,
-		"species=25&unknown_param=1":           http.StatusBadRequest,
+		"species=gen4:26&capabilities=":               http.StatusOK,
+		"species=gen4:25&capabilities=&gender=female": http.StatusOK,
+		"species=gen4:25&capabilities=&min_level=11":  http.StatusOK,
+		"species=gen4:25&capabilities=&country=9":     http.StatusOK,
+		"gender=male":                                             http.StatusBadRequest,
+		"species=gen4:0&capabilities=":                            http.StatusBadRequest,
+		"species=gen4:494&capabilities=":                          http.StatusBadRequest,
+		"species=gen4:25&capabilities=&limit=0":                   http.StatusBadRequest,
+		"species=gen4:25&capabilities=&limit=21":                  http.StatusBadRequest,
+		"species=gen4:25&capabilities=&cursor=not-a-cursor":       http.StatusBadRequest,
+		"species=gen4:25&capabilities=&min_level=0":               http.StatusBadRequest,
+		"species=gen4:25&capabilities=&min_level=90&max_level=40": http.StatusBadRequest,
+		"species=gen4:25&capabilities=&unknown_param=1":           http.StatusBadRequest,
 	} {
 		st, d, foundListings := gtsSearchListings(t, h, buyer.DeviceToken, query)
 		if st != want {
 			t.Errorf("search %q = %d, want %d (body: %s)", query, st, want, d)
 			continue
 		}
-		if want == http.StatusOK && gtsFindListing(foundListings, listingID) != nil && !strings.HasPrefix(query, "species=25&min_level=5") && query != "species=25&gender=male&min_level=5&max_level=20&country=1&region=2&limit=10" {
+		if want == http.StatusOK && gtsFindListing(foundListings, listingID) != nil && !strings.HasPrefix(query, "species=gen4:25&capabilities=&min_level=5") && query != "species=gen4:25&capabilities=&gender=male&min_level=5&max_level=20&country=1&region=2&limit=10" {
 			// Several empty-result queries above must stay empty.
 			switch query {
-			case "species=26", "species=25&gender=female", "species=25&min_level=11", "species=25&country=9":
+			case "species=gen4:26&capabilities=", "species=gen4:25&capabilities=&gender=female", "species=gen4:25&capabilities=&min_level=11", "species=gen4:25&capabilities=&country=9":
 				t.Errorf("search %q unexpectedly returned the listing", query)
 			}
 		}
@@ -639,7 +645,7 @@ func TestGTSOfflineDepositSearchExchangeAndClaim(t *testing.T) {
 	// record was already removed locally at deposit.
 	gtsAssertOnlineHead(t, h, seller.DeviceToken, sellerPT, "1")
 	// The listing leaves public view once fulfilled.
-	_, _, afterListings := gtsSearchListings(t, h, buyer.DeviceToken, "species=25")
+	_, _, afterListings := gtsSearchListings(t, h, buyer.DeviceToken, "species=gen4:25&capabilities=")
 	if gtsFindListing(afterListings, listingID) != nil {
 		t.Errorf("fulfilled listing still appears in public search")
 	}
@@ -697,9 +703,10 @@ func TestGTSOfflineDepositSearchExchangeAndClaim(t *testing.T) {
 		"mon_base64": base64.StdEncoding.EncodeToString(bigRaw),
 		"sha256":     sha256Hex(bigRaw),
 		"preview": map[string]any{
-			"species": 25, "form": 0, "level": 10, "gender": "male", "shiny": false,
-			"is_egg": false, "nickname": "PublicNick", "ot_name": "OtPublic", "held_item": 0,
+			"species": qualifiedRefMap("gen4", "25"), "form": qualifiedRefMap("gen4", "0"), "level": 10, "gender": "male", "shiny": false,
+			"is_egg": false, "nickname": "PublicNick", "ot_name": "OtPublic", "held_item": qualifiedRefMap("gen4", "0"),
 		},
+		"required_capabilities": []string{},
 	}
 	bigPT := uuidpkg.New().String()
 	bigListingID := uuidpkg.New().String()
@@ -708,7 +715,7 @@ func TestGTSOfflineDepositSearchExchangeAndClaim(t *testing.T) {
 	bigBody := gtsDepositBodyWithMon(t, h, bigPT, bigListingID, bigOpID, "0", "BigSeller", bigMon, gtsWanted(133, "any", 5, 50))
 	status, data = gtsDoOp(t, h, seller.DeviceToken, "/v1/gts/listings", bigBody, bigOpID)
 	expectStatus(t, "deposit max-size record", status, http.StatusCreated, data)
-	_, bigSearch, bigListings := gtsSearchListings(t, h, buyer.DeviceToken, "species=25&limit=10")
+	_, bigSearch, bigListings := gtsSearchListings(t, h, buyer.DeviceToken, "species=gen4:25&capabilities=&limit=10")
 	if gtsFindListing(bigListings, bigListingID) == nil {
 		t.Fatalf("max-size search did not return %s: %s", bigListingID, bigSearch)
 	}
@@ -880,7 +887,7 @@ func TestGTSAtomicMatchWithdrawAndReplay(t *testing.T) {
 	if head := gtsHeadSeq(t, h, buyerOne.AccountID, mismatchPT); head != 0 {
 		t.Fatalf("mismatching buyer head = %d, want 0", head)
 	}
-	_, _, listings := gtsSearchListings(t, h, buyerOne.DeviceToken, "species=25&gender=male")
+	_, _, listings := gtsSearchListings(t, h, buyerOne.DeviceToken, "species=gen4:25&capabilities=&gender=male")
 	if gtsFindListing(listings, listing2) == nil {
 		t.Fatalf("listing vanished after mismatching offers: %v", listings)
 	}
@@ -1197,4 +1204,411 @@ func TestGTSHistorySavesAndDirectTradeInterleave(t *testing.T) {
 	}
 	// Saves at the final head are accepted again.
 	mustPutSave(t, h, sellerAcct, sellerPT, uuidpkg.New().String(), saveBody(t, "1", "3", []byte("save-at-final-head")))
+}
+
+// Qualified-record fixtures for the asynchronous acceptance flows
+// below. Bodies are raw JSON maps so the qualified references,
+// per-record requirement lists, and advertised support sets are
+// exercised exactly as a client sends them.
+func qualifiedRefMap(namespace, id string) map[string]any {
+	return map[string]any{"namespace": namespace, "id": id}
+}
+
+type qualifiedGTSMonSpec struct {
+	label     string
+	raw       []byte
+	speciesNS string
+	speciesID string
+	formNS    string
+	formID    string
+	heldNS    string
+	heldID    string
+	level     int
+	gender    string
+	required  []string
+}
+
+func (m qualifiedGTSMonSpec) rawBytes() []byte {
+	if m.raw != nil {
+		return m.raw
+	}
+	return []byte("synthetic-mon\x00" + m.label + "\x00gts-record")
+}
+
+func (m qualifiedGTSMonSpec) sha() string {
+	return sha256Hex(m.rawBytes())
+}
+
+func (m qualifiedGTSMonSpec) wire() map[string]any {
+	formNS, formID := m.formNS, m.formID
+	if formNS == "" {
+		formNS, formID = "gen4", "0"
+	}
+	heldNS, heldID := m.heldNS, m.heldID
+	if heldNS == "" {
+		heldNS, heldID = "gen4", "0"
+	}
+	level := m.level
+	if level == 0 {
+		level = 10
+	}
+	gender := m.gender
+	if gender == "" {
+		gender = "male"
+	}
+	return map[string]any{
+		"mon_schema":            "gen4-mon-v2",
+		"mon_base64":            base64.StdEncoding.EncodeToString(m.rawBytes()),
+		"sha256":                m.sha(),
+		"required_capabilities": qualifiedCapsList(m.required),
+		"preview": map[string]any{
+			"species":   qualifiedRefMap(m.speciesNS, m.speciesID),
+			"form":      qualifiedRefMap(formNS, formID),
+			"level":     level,
+			"gender":    gender,
+			"shiny":     false,
+			"is_egg":    false,
+			"nickname":  "Nick-" + m.label,
+			"ot_name":   "Ot " + m.label,
+			"held_item": qualifiedRefMap(heldNS, heldID),
+		},
+	}
+}
+
+func qualifiedGTSWanted(namespace, id, gender string, minLevel, maxLevel int) map[string]any {
+	return map[string]any{
+		"species":   qualifiedRefMap(namespace, id),
+		"gender":    gender,
+		"min_level": minLevel,
+		"max_level": maxLevel,
+	}
+}
+
+func gtsSortedCaps(caps []string) []string {
+	out := qualifiedCapsList(caps)
+	slices.Sort(out)
+	return out
+}
+
+func qualifiedGTSDepositBody(t *testing.T, h *svcHandle, playthroughID, listingID, operationID, tradeSeq, trainer string, mon map[string]any, wanted map[string]any, supported []string) []byte {
+	t.Helper()
+	body := gtsCommon(h, playthroughID, operationID, tradeSeq, "deposit-"+listingID)
+	body["listing_id"] = listingID
+	body["game_id"] = "heartgold"
+	body["profile"] = gtsProfile(trainer)
+	body["mon"] = mon
+	body["wanted"] = wanted
+	body["supported_capabilities"] = gtsSortedCaps(supported)
+	encoded, err := json.Marshal(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return encoded
+}
+
+func qualifiedGTSExchangeBody(t *testing.T, h *svcHandle, playthroughID, operationID, tradeSeq string, mon map[string]any, supported []string, offeredSHA string) []byte {
+	t.Helper()
+	body := gtsCommon(h, playthroughID, operationID, tradeSeq, "exchange-"+operationID)
+	body["mon"] = mon
+	body["supported_capabilities"] = gtsSortedCaps(supported)
+	body["offered_sha256"] = offeredSHA
+	encoded, err := json.Marshal(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return encoded
+}
+
+func assertGTSQualifiedRef(t *testing.T, what string, value any, namespace, id string) {
+	t.Helper()
+	ref, ok := value.(map[string]any)
+	if !ok {
+		t.Fatalf("%s = %v (%T), want a qualified reference object", what, value, value)
+	}
+	if got := gtsShallowStr(ref, "namespace"); got != namespace {
+		t.Fatalf("%s namespace = %q, want %q (reference: %v)", what, got, namespace, ref)
+	}
+	if got := gtsShallowStr(ref, "id"); got != id {
+		t.Fatalf("%s id = %q, want %q (reference: %v)", what, got, id, ref)
+	}
+}
+
+func assertGTSMonWire(t *testing.T, what string, outcome map[string]any, key string, spec qualifiedGTSMonSpec) {
+	t.Helper()
+	mon := gtsMonOf(t, outcome, key)
+	if got := gtsShallowStr(mon, "mon_base64"); got != base64.StdEncoding.EncodeToString(spec.rawBytes()) {
+		t.Errorf("%s %s mon_base64 mismatch", what, key)
+	}
+	if got := gtsShallowStr(mon, "sha256"); got != spec.sha() {
+		t.Errorf("%s %s sha256 = %q, want %q", what, key, got, spec.sha())
+	}
+	if got := gtsShallowStr(mon, "mon_schema"); got != "gen4-mon-v2" {
+		t.Errorf("%s %s mon_schema = %q, want gen4-mon-v2", what, key, got)
+	}
+	assertRawCapsList(t, what+" "+key+" required_capabilities", mon["required_capabilities"], gtsSortedCaps(spec.required))
+	preview := gtsNestedMap(mon, "preview")
+	if preview == nil {
+		t.Fatalf("%s %s carries no preview: %v", what, key, mon)
+	}
+	assertGTSQualifiedRef(t, what+" "+key+" preview species", preview["species"], spec.speciesNS, spec.speciesID)
+}
+
+func qualifiedGTSQuery(speciesKey string, caps []string, includeCaps bool) string {
+	query := url.Values{}
+	if speciesKey != "" {
+		query.Set("species", speciesKey)
+	}
+	if includeCaps {
+		query.Set("capabilities", strings.Join(gtsSortedCaps(caps), ","))
+	}
+	query.Set("limit", "20")
+	return query.Encode()
+}
+
+func TestGTSQualifiedMatchAndReciprocalCompatibility(t *testing.T) {
+	h := startSvc(t, t.TempDir(), nil)
+	seller := mustCreateAccount(t, h, "QualSeller", "qual-seller-phone")
+	buyer := mustCreateAccount(t, h, "QualBuyer", "qual-buyer-phone")
+	wantedBase := qualifiedGTSWanted("gen4", "133", "any", 5, 50)
+
+	// More than one full page of listings advertises the same
+	// numeric species token in the target namespace but needs an
+	// additional vocabulary the searching buyer does not support.
+	// Filtering has to exclude them before the page limit, or the
+	// eligible listing deposited last would never surface.
+	speciesGen5 := qualifiedGTSMonSpec{label: "eligible", speciesNS: "species.gen5@1", speciesID: "494", required: []string{"species.gen5@1"}}
+	incompatibleIDs := make([]string, 0, 21)
+	for i := 0; i < 21; i++ {
+		mon := qualifiedGTSMonSpec{
+			label:     fmtLabel("incompatible", i),
+			speciesNS: "species.gen5@1", speciesID: "494",
+			required: []string{"species.gen5@1", "species.gen9@1"},
+		}
+		pt := uuidpkg.New().String()
+		gtsPreflightPlaythrough(t, h, seller.DeviceToken, pt)
+		listingID := uuidpkg.New().String()
+		op := uuidpkg.New().String()
+		body := qualifiedGTSDepositBody(t, h, pt, listingID, op, "0", "QualSeller", mon.wire(), wantedBase,
+			[]string{"species.gen5@1", "species.gen9@1"})
+		status, data := gtsDoOp(t, h, seller.DeviceToken, "/v1/gts/listings", body, op)
+		expectStatus(t, "deposit incompatible listing", status, http.StatusCreated, data)
+		incompatibleIDs = append(incompatibleIDs, listingID)
+	}
+	// The same numeric token under a different namespace is a
+	// different species contract altogether.
+	gen9Mon := qualifiedGTSMonSpec{label: "gen9-same-number", speciesNS: "species.gen9@1", speciesID: "494", required: []string{"species.gen9@1"}}
+	gen9PT := uuidpkg.New().String()
+	gen9Listing := uuidpkg.New().String()
+	gtsPreflightPlaythrough(t, h, seller.DeviceToken, gen9PT)
+	gen9Op := uuidpkg.New().String()
+	status, data := gtsDoOp(t, h, seller.DeviceToken, "/v1/gts/listings",
+		qualifiedGTSDepositBody(t, h, gen9PT, gen9Listing, gen9Op, "0", "QualSeller", gen9Mon.wire(), wantedBase, []string{"species.gen9@1"}), gen9Op)
+	expectStatus(t, "deposit other-namespace listing", status, http.StatusCreated, data)
+
+	// A deposit whose record requirements leave the seller's own
+	// advertised set is refused before any listing or head move.
+	refusedPT := uuidpkg.New().String()
+	gtsPreflightPlaythrough(t, h, seller.DeviceToken, refusedPT)
+	refusedOp := uuidpkg.New().String()
+	refusedBody := qualifiedGTSDepositBody(t, h, refusedPT, uuidpkg.New().String(), refusedOp, "0", "QualSeller",
+		qualifiedGTSMonSpec{label: "unsupported-outgoing", speciesNS: "species.gen9@1", speciesID: "906", required: []string{"species.gen9@1"}}.wire(),
+		wantedBase, []string{"species.gen5@1"})
+	status, data = gtsDoOp(t, h, seller.DeviceToken, "/v1/gts/listings", refusedBody, refusedOp)
+	if status != http.StatusConflict || errorBodyOf(t, data).Code != "content_capability_incompatible" {
+		t.Fatalf("deposit outside advertised set = %d (%s), want 409 content_capability_incompatible", status, data)
+	}
+	if head := gtsHeadSeq(t, h, seller.AccountID, refusedPT); head != 0 {
+		t.Fatalf("refused deposit head = %d, want 0", head)
+	}
+
+	// The eligible Gen5 listing is deposited last.
+	sellerPT := uuidpkg.New().String()
+	eligibleListing := uuidpkg.New().String()
+	gtsPreflightPlaythrough(t, h, seller.DeviceToken, sellerPT)
+	eligibleOp := uuidpkg.New().String()
+	status, data = gtsDoOp(t, h, seller.DeviceToken, "/v1/gts/listings",
+		qualifiedGTSDepositBody(t, h, sellerPT, eligibleListing, eligibleOp, "0", "QualSeller", speciesGen5.wire(), wantedBase, []string{"species.gen5@1"}), eligibleOp)
+	expectStatus(t, "deposit eligible listing", status, http.StatusCreated, data)
+	assertGTSMonWire(t, "deposit", gtsOutcomeOf(t, data), "outgoing", speciesGen5)
+
+	// Search requires an advertised set; an empty set admits only
+	// base records, and the target species search with the Gen5
+	// set surfaces exactly the eligible listing despite the
+	// earlier incompatible page.
+	searchStatus, searchData, _ := gtsSearchListings(t, h, buyer.DeviceToken, qualifiedGTSQuery("species.gen5@1:494", nil, false))
+	if searchStatus != http.StatusBadRequest {
+		t.Fatalf("search without capabilities = %d (%s), want 400", searchStatus, searchData)
+	}
+	searchStatus, searchData, listings := gtsSearchListings(t, h, buyer.DeviceToken, qualifiedGTSQuery("species.gen5@1:494", []string{"species.gen5@1"}, true))
+	expectStatus(t, "search target species with Gen5 support", searchStatus, http.StatusOK, searchData)
+	if len(listings) != 1 || gtsFindListing(listings, eligibleListing) == nil {
+		t.Fatalf("target search listings = %v, want exactly the eligible listing", listings)
+	}
+	for _, id := range incompatibleIDs {
+		if gtsFindListing(listings, id) != nil {
+			t.Fatalf("incompatible listing %s surfaced for a Gen5-only buyer", id)
+		}
+	}
+	if strings.Contains(string(searchData), speciesGen5.wire()["mon_base64"].(string)) {
+		t.Errorf("public search leaks the escrowed record bytes")
+	}
+	_, _, baseListings := gtsSearchListings(t, h, buyer.DeviceToken, qualifiedGTSQuery("species.gen5@1:494", nil, true))
+	if gtsFindListing(baseListings, eligibleListing) != nil {
+		t.Errorf("Gen5-required listing surfaced for a base-only buyer")
+	}
+	_, _, gen9Listings := gtsSearchListings(t, h, buyer.DeviceToken, qualifiedGTSQuery("species.gen9@1:494", []string{"species.gen9@1"}, true))
+	if gtsFindListing(gen9Listings, gen9Listing) == nil || gtsFindListing(gen9Listings, eligibleListing) != nil {
+		t.Errorf("other-namespace search = %v, want only the other-namespace listing", gen9Listings)
+	}
+
+	// Detail is readable without an advertised set and exposes
+	// both requirement lists, never the record bytes.
+	status, _, detail := onlineDo(t, h, http.MethodGet, "/v1/gts/listings/"+eligibleListing, nil, readHeaders(buyer.DeviceToken))
+	expectStatus(t, "read eligible public detail", status, http.StatusOK, detail)
+	if strings.Contains(string(detail), speciesGen5.wire()["mon_base64"].(string)) {
+		t.Errorf("public detail leaks the escrowed record bytes")
+	}
+	detailObj := giftDecodeObject(t, detail)
+	if nested := gtsNestedMap(detailObj, "listing"); nested != nil {
+		detailObj = nested
+	}
+	assertRawCapsList(t, "detail offered_required_capabilities", detailObj["offered_required_capabilities"], []string{"species.gen5@1"})
+	assertRawCapsList(t, "detail seller_capabilities", detailObj["seller_capabilities"], []string{"species.gen5@1"})
+	if got := gtsShallowStr(detailObj, "offered_sha256"); got != speciesGen5.sha() {
+		t.Fatalf("detail offered_sha256 = %q, want %q", got, speciesGen5.sha())
+	}
+	preview := gtsPreviewOf(detailObj)
+	if preview == nil {
+		t.Fatalf("public detail carries no preview: %v", detailObj)
+	}
+	assertGTSQualifiedRef(t, "detail preview species", preview["species"], "species.gen5@1", "494")
+	assertGTSQualifiedRef(t, "detail preview form", preview["form"], "gen4", "0")
+	assertGTSQualifiedRef(t, "detail preview held_item", preview["held_item"], "gen4", "0")
+
+	buyerPT := uuidpkg.New().String()
+	gtsPreflightPlaythrough(t, h, buyer.DeviceToken, buyerPT)
+	attempts := []struct {
+		name      string
+		mon       qualifiedGTSMonSpec
+		supported []string
+		code      string
+	}{
+		{
+			name:      "same number in another namespace",
+			mon:       qualifiedGTSMonSpec{label: "wrong-namespace", speciesNS: "species.gen5@1", speciesID: "133", required: []string{"species.gen5@1"}},
+			supported: []string{"species.gen5@1"},
+			code:      "gts_mismatch",
+		},
+		{
+			name:      "buyer lacks the offered requirements",
+			mon:       qualifiedGTSMonSpec{label: "base-offer", speciesNS: "gen4", speciesID: "133", gender: "female", level: 20},
+			supported: nil,
+			code:      "content_capability_incompatible",
+		},
+		{
+			name:      "seller lacks the incoming requirements",
+			mon:       qualifiedGTSMonSpec{label: "gen9-offer", speciesNS: "gen4", speciesID: "133", gender: "female", level: 20, required: []string{"species.gen9@1"}},
+			supported: []string{"species.gen5@1", "species.gen9@1"},
+			code:      "content_capability_incompatible",
+		},
+	}
+	for _, attempt := range attempts {
+		op := uuidpkg.New().String()
+		body := qualifiedGTSExchangeBody(t, h, buyerPT, op, "0", attempt.mon.wire(), attempt.supported, speciesGen5.sha())
+		st, d := gtsDoOp(t, h, buyer.DeviceToken, "/v1/gts/listings/"+eligibleListing+"/exchange", body, op)
+		if st != http.StatusConflict || errorBodyOf(t, d).Code != attempt.code {
+			t.Fatalf("exchange (%s) = %d (%s), want 409 %s", attempt.name, st, d, attempt.code)
+		}
+		if head := gtsHeadSeq(t, h, buyer.AccountID, buyerPT); head != 0 {
+			t.Fatalf("buyer head after %s = %d, want 0", attempt.name, head)
+		}
+	}
+	_, _, stillListed := gtsSearchListings(t, h, buyer.DeviceToken, qualifiedGTSQuery("species.gen5@1:494", []string{"species.gen5@1"}, true))
+	if gtsFindListing(stillListed, eligibleListing) == nil {
+		t.Fatalf("eligible listing vanished after refused exchanges: %v", stillListed)
+	}
+
+	buyerMon := qualifiedGTSMonSpec{label: "qualified-buyer", speciesNS: "gen4", speciesID: "133", gender: "female", level: 20}
+	exchangeOp := uuidpkg.New().String()
+	exchangeBody := qualifiedGTSExchangeBody(t, h, buyerPT, exchangeOp, "0", buyerMon.wire(), []string{"species.gen5@1"}, speciesGen5.sha())
+	status, data = gtsDoOp(t, h, buyer.DeviceToken, "/v1/gts/listings/"+eligibleListing+"/exchange", exchangeBody, exchangeOp)
+	expectStatus(t, "compatible qualified exchange", status, http.StatusCreated, data)
+	exchangeOutcome := gtsOutcomeOf(t, data)
+	assertGTSMonWire(t, "exchange", exchangeOutcome, "incoming", speciesGen5)
+	assertGTSMonWire(t, "exchange", exchangeOutcome, "outgoing", buyerMon)
+	if head := gtsHeadSeq(t, h, buyer.AccountID, buyerPT); head != 1 {
+		t.Fatalf("buyer head after exchange = %d, want 1", head)
+	}
+	// Exact replay returns the same decision; the same operation
+	// with a different advertised set conflicts and moves nothing.
+	status, data = gtsDoOp(t, h, buyer.DeviceToken, "/v1/gts/listings/"+eligibleListing+"/exchange", exchangeBody, exchangeOp)
+	expectStatus(t, "exact qualified exchange replay", status, http.StatusOK, data)
+	assertGTSMonWire(t, "exchange replay", gtsOutcomeOf(t, data), "incoming", speciesGen5)
+	tamperedBody := qualifiedGTSExchangeBody(t, h, buyerPT, exchangeOp, "0", buyerMon.wire(), nil, speciesGen5.sha())
+	status, data = gtsDoOp(t, h, buyer.DeviceToken, "/v1/gts/listings/"+eligibleListing+"/exchange", tamperedBody, exchangeOp)
+	if status != http.StatusConflict || errorBodyOf(t, data).Code != "idempotency_conflict" {
+		t.Fatalf("same operation with different support set = %d (%s), want 409 idempotency_conflict", status, data)
+	}
+	if head := gtsHeadSeq(t, h, buyer.AccountID, buyerPT); head != 1 {
+		t.Fatalf("buyer head after tampered replay = %d, want 1", head)
+	}
+
+	// Restart, then the seller claims with a plain terminal body
+	// (no advertised set) and both histories retain the lists.
+	h = h.restartSvc(t)
+	claimOp := uuidpkg.New().String()
+	claimBody := gtsSimpleBody(t, h, sellerPT, claimOp, "1")
+	status, data = gtsDoOp(t, h, seller.DeviceToken, "/v1/gts/listings/"+eligibleListing+"/claim", claimBody, claimOp)
+	expectStatus(t, "claim after restart without a support set", status, http.StatusCreated, data)
+	assertGTSMonWire(t, "claim", gtsOutcomeOf(t, data), "incoming", buyerMon)
+
+	st, d, sellerPage := gtsTransfers(t, h, seller.DeviceToken, sellerPT, "?limit=50")
+	expectStatus(t, "seller qualified history", st, http.StatusOK, d)
+	if len(sellerPage.Entries) != 2 || sellerPage.Entries[0].Kind != "gts_deposit" || sellerPage.Entries[1].Kind != "gts_claim" {
+		t.Fatalf("seller history = %+v, want deposit then claim", sellerPage.Entries)
+	}
+	assertGTSMonWire(t, "history deposit", sellerPage.Entries[0].Decision, "outgoing", speciesGen5)
+	assertGTSMonWire(t, "history claim", sellerPage.Entries[1].Decision, "incoming", buyerMon)
+
+	st, d, buyerPage := gtsTransfers(t, h, buyer.DeviceToken, buyerPT, "?limit=50")
+	expectStatus(t, "buyer qualified history", st, http.StatusOK, d)
+	if len(buyerPage.Entries) != 1 || buyerPage.Entries[0].Kind != "gts_exchange" {
+		t.Fatalf("buyer history = %+v, want one exchange", buyerPage.Entries)
+	}
+	assertGTSMonWire(t, "history exchange", buyerPage.Entries[0].Decision, "incoming", speciesGen5)
+	assertGTSMonWire(t, "history exchange", buyerPage.Entries[0].Decision, "outgoing", buyerMon)
+}
+
+func fmtLabel(prefix string, index int) string {
+	return prefix + "-" + strconv.Itoa(index)
+}
+
+func TestGTSMalformedQueryEscapeRejected(t *testing.T) {
+	h := startSvc(t, t.TempDir(), nil)
+	acct := mustCreateAccount(t, h, "QuerySeller", "query-seller-phone")
+	// The malformed escape is set after construction because the
+	// request constructor itself rejects it client-side.
+	req, err := http.NewRequest(http.MethodGet, h.base+"/v1/gts/listings", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for key, value := range readHeaders(acct.DeviceToken) {
+		req.Header.Set(key, value)
+	}
+	req.URL.RawQuery = "species=gen4%3A25&capabilities=&wanted_species=%zz"
+	resp, err := h.client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400 (body: %s)", resp.StatusCode, data)
+	}
+	if code := errorBodyOf(t, data).Code; code != "invalid_request" {
+		t.Fatalf("code = %q, want invalid_request (body: %s)", code, data)
+	}
 }

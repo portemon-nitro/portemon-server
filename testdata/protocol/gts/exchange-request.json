@@ -6,20 +6,31 @@
   "attempt_generation": "0",
   "local_save_sha256": "6865b73c8ee9a483ac1f4ea59f80d7a929625ad747c07db1d88729a2db2b1245",
   "mon": {
-    "mon_schema": "gen4-mon-v1",
+    "mon_schema": "gen4-mon-v2",
     "mon_base64": "c3ludGhldGljLW1vbgBleGFtcGxlLWJvdWdodAByZWNvcmQ=",
     "sha256": "c18d4a5e26e80656ad23338446e30cd92213869490e553a90f5e3b2574d50c25",
     "preview": {
-      "species": 133,
-      "form": 0,
+      "species": {
+        "namespace": "gen4",
+        "id": "133"
+      },
+      "form": {
+        "namespace": "gen4",
+        "id": "0"
+      },
       "level": 20,
       "gender": "female",
       "shiny": false,
       "is_egg": false,
       "nickname": "Nick-example-bought",
       "ot_name": "Ot example-bought",
-      "held_item": 0
-    }
+      "held_item": {
+        "namespace": "gen4",
+        "id": "0"
+      }
+    },
+    "required_capabilities": []
   },
-  "offered_sha256": "f74d21a9386d67c220489ab27f4820adeab5150e919240145680b0759ab38694"
+  "offered_sha256": "f74d21a9386d67c220489ab27f4820adeab5150e919240145680b0759ab38694",
+  "supported_capabilities": []
 }

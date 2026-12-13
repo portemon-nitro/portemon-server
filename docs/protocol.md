@@ -469,7 +469,7 @@ and remain available after the session or boot is gone.
 | Method and path | Auth | Success |
 | --- | --- | --- |
 | `GET /v1/sessions/{id}/trade` | Bearer, bound member | 200 `{session_id,phase,visible_revisions,submitted_seats,staged_seats,cursors,trade_id}` |
-| `PUT /v1/sessions/{id}/trade/party` `{expected_party_revision,settled_trade_id,trade_seq,local_save_sha256,mon_schema,party:[{slot,mon_base64,sha256}]}` | Bearer + epoch + key | 200 `{party_revision,phase}` |
+| `PUT /v1/sessions/{id}/trade/party` `{expected_party_revision,settled_trade_id,trade_seq,local_save_sha256,mon_schema,party:[{slot,mon_base64,sha256,required_capabilities}]}` | Bearer + epoch + key | 200 `{party_revision,phase}` |
 | `GET /v1/sessions/{id}/trade/parties/{seat}` | Bearer, bound member | 200 one seat's visible party; `parties_pending` (409) until both initial parties are in |
 | `PUT /v1/sessions/{id}/trade/cursor` `{party_revision,side,slot}` | Bearer + epoch | 204; cursors are coalesced (burst 2, then 429) and carry no authority |
 | `POST /v1/sessions/{id}/trades` `{trade_id,contract_id,revision}` | Bearer + epoch, `Idempotency-Key` = `trade_id` | 201 new round; 200 exact durable retry |
@@ -480,8 +480,17 @@ and remain available after the session or boot is gone.
 | `POST /v1/trades/{id}/applied` `{manifest_sha256,trade_seq,resulting_local_save_sha256}` | Bearer + epoch, participant account | 200 application receipt |
 | `GET /v1/playthroughs/{id}/trades?after=0&limit=50` | Bearer, owner | committed trades ordered by resulting sequence, with `current_trade_seq`, `active_trade_id`, `next_after` |
 
-Party submissions are 1–6 records (`gen4-mon-v1` records only, at
+Party submissions are 1–6 records (`gen4-mon-v2` records only, at
 most 16 KiB decoded each, canonical padded base64, digest-bound).
+Each slot also carries `required_capabilities`: the exact content
+contracts that record needs (at most 32 entries, `[]` for a
+base-only record), derived from the record's actual resolved
+content. The list is part of the snapshot identity — changing
+only a list is a different snapshot (`409 party_conflict` on a
+fresh submission, never a silent replay) — and every slot's list
+is returned on the party read. A party is never refused for an
+unrelated incompatible slot: peers may browse unavailable slots
+without decoding them and simply do not select them.
 The server assigns a per-seat `party_revision` starting at 1; an
 exact replay does not advance it. Neither party is visible until
 both are submitted. The peer view carries no private checkpoint;
@@ -493,9 +502,18 @@ A round is created only from both visible snapshots. Each seat then
 offers one frozen slot; changing an offer before any confirmation
 revises the round, and the first confirmation freezes offers
 (409 `trade_frozen`). When both offers exist the server persists a
-shared manifest (`portemon-trade-manifest-v1`): fixed JSON bytes
+shared manifest (`portemon-trade-manifest-v2`): fixed JSON bytes
 and their SHA-256 binding the service, epoch, round, expiry,
-public contract, and selected records. The manifest contains no
+public contract, and selected records with each selected record's
+`required_capabilities`. A newly selected offer is refused
+`409 content_capability_incompatible` with no revision, manifest,
+or head change when any declared requirement is not a selected
+active or required capability of the frozen negotiated contract;
+the check runs only for a new selection, after exact replay and
+the existing revision/state guards, and never re-negotiates a
+committed round. Selected offers carry `required_capabilities`
+in summaries before a manifest exists and inside every manifest
+offer. The manifest contains no
 account, device, playthrough, local-save digest, or trade-sequence
 values; clients hash the exact received bytes and never execute
 them. A confirmation must present the exact current revision and
@@ -768,11 +786,18 @@ older bytes can still never commit. The outcome object carries `operation_id`, `
 `service_id`, `creation_epoch`, `expected_trade_seq`,
 `resulting_trade_seq`, `attempt_generation`, `local_save_sha256`, `request_sha256`,
 `decision_sha256`, and the `outgoing`/`incoming` records (or
-`null`). A record is `{mon_schema, mon_base64, sha256, preview}`
-under the existing `gen4-mon-v1` schema: decoded bytes are
-1-16384 canonical base64 with the stated digest, and `preview` is
-the bounded projection `{species, form, level, gender, shiny,
-is_egg, nickname, ot_name, held_item}`. Eggs cannot be deposited
+`null`). A record is `{mon_schema, mon_base64, sha256, preview,
+required_capabilities}` under the `gen4-mon-v2` schema: decoded
+bytes are 1-16384 canonical base64 with the stated digest,
+`required_capabilities` is the record's declared requirement list
+(at most 32 entries), and `preview` is the bounded projection
+`{species, form, level, gender, shiny, is_egg, nickname, ot_name,
+held_item}` whose `species`, `form`, and `held_item` are qualified
+references (`{"namespace":"gen4","id":"25"}`; base species
+1-493, base form 0-31, base held item 0-65535, with `gen4:0` the
+documented form/held-item sentinel only). A non-base preview
+namespace must appear in the record's own `required_capabilities`
+or the request is `400`. Eggs cannot be deposited
 or offered. The server validates shape and matches criteria on
 the declared preview only; the client must verify the preview
 against its own codec before depositing, offering, or applying,
@@ -780,9 +805,18 @@ and no legality of the record is promised.
 
 - `POST /v1/gts/listings` deposits one record. The body adds
   `listing_id`, `game_id`, `profile {game_id, trainer_name,
-  avatar_id, language, country, region}`, `mon`, and `wanted
-  {species, gender, min_level, max_level}` (species 1-493, gender
+  avatar_id, language, country, region}`, `mon`, `wanted
+  {species, gender, min_level, max_level}`, and
+  `supported_capabilities` (the seller's accepted content set for
+  this operation, at most 128 entries, `[]` for base-only).
+  `wanted.species` is a qualified reference (base 1-493, gender
   `any|male|female|genderless`, inclusive levels 1-100). The
+  deposit is refused `409 content_capability_incompatible` with
+  no listing or head movement when the outgoing record's
+  requirements leave the seller's supported set, or when a
+  non-base wanted namespace is not in it; the accepted set is
+  snapshotted immutably on the listing and cannot be edited
+  afterwards. The
   profile is the shared public trainer profile (trainer name
   1-32 scalars with no control or bidirectional-control code
   points; a region requires a country; `report_ref` is
@@ -791,25 +825,46 @@ and no legality of the record is promised.
   deposit advances the depositor's head by one and stores the
   record as the listing's exclusive escrow; a second outstanding
   listing is `409 gts_deposit_exists`.
-- `GET /v1/gts/listings?species=25&gender=male&min_level=5&max_level=20&country=1&region=2&limit=10`
+- `GET /v1/gts/listings?species=gen4:25&capabilities=species.gen5@1&gender=male&min_level=5&max_level=20&country=1&region=2&limit=10`
   searches open listings in the current recovery epoch from
-  non-banned publishers. `species` is required (1-493); `gender`,
-  levels, `country`, `region`, `wanted_species`, an opaque
+  non-banned publishers. `species` is required and is a canonical
+  qualified key (`namespace:id`, e.g. `gen4:25` or
+  `species.gen5@1:494`; a bare number is `400`), and
+  `capabilities` is required (the buyer's supported set as one
+  comma-separated parameter, `capabilities=` for base-only).
+  Only listings whose offered requirements are a subset of that
+  set are eligible, filtered in the query before the page limit
+  so incompatible listings never consume page slots. `gender`,
+  levels, `country`, `region`, `wanted_species` (also a canonical
+  qualified key), an opaque
   `cursor`, and `limit` 1-20 (default 10) are optional; unknown
   or malformed parameters are `400`. Results are preview-only
   (never record bytes), ascending by listing id, and carry the
   publisher `profile` including the server-derived 32-hex
-  `report_ref` (never the account id or the record's OT).
+  `report_ref` (never the account id or the record's OT), plus
+  `offered_required_capabilities` and the immutable
+  `seller_capabilities` snapshot. The same numeric token under
+  different namespaces never matches.
   `GET /v1/gts/listings/{id}` returns one such public preview, or
   `404` once the listing is fulfilled, withdrawn, claimed,
   banned, stale-epoch, or unknown. Both public shapes carry
   `offered_sha256`, the offered record's digest commitment the
-  buyer must present to exchange; record bytes never appear.
+  buyer must present to exchange, and both requirement lists;
+  record bytes and private identifiers never appear. Detail is
+  readable without an advertised set; exchange is authoritative.
 - `POST /v1/gts/listings/{id}/exchange` fulfils an open listing.
-  The body adds `mon` and `offered_sha256` (the exact offered
-  digest). The buyer's record must satisfy the wanted species,
-  gender, and level band, or the exchange is `409 gts_mismatch`
-  and the listing stays open. Self-exchange through any
+  The body adds `mon`, `offered_sha256` (the exact offered
+  digest), and `supported_capabilities` (the buyer's usable set
+  for this operation). The buyer's record must satisfy the wanted
+  qualified species, gender, and level band, or the exchange is
+  `409 gts_mismatch` and the listing stays open; the same number
+  in another namespace is a mismatch, never a match. Admission
+  is reciprocal and atomic: the buyer's outgoing requirements
+  must fit the buyer's supported set, the offered record's
+  requirements must fit it too, and the buyer's record must fit
+  the seller's snapshotted set — any miss is
+  `409 content_capability_incompatible` with no listing, head,
+  or ledger change. Self-exchange through any
   playthrough of the same account is refused. On commit the
   listing leaves public view, the buyer advances one sequence
   and receives the offered record as `incoming`, and the
@@ -819,7 +874,11 @@ and no legality of the record is promised.
   returns the original record as `incoming` and advances the
   owner one sequence. `POST /v1/gts/listings/{id}/claim` (owner,
   fulfilled listing) delivers the buyer's record as `incoming`
-  and advances the owner one sequence. Each moves exactly one
+  and advances the owner one sequence. Neither terminal body
+  carries a capability set, and neither is ever refused for
+  capability reasons: committed escrow always settles with its
+  stored record and requirement lists, even if the client's
+  usable set has since changed. Each moves exactly one
   head; racing operations produce exactly one committed
   transition. Stale expected sequences are
   `409 trade_history_conflict`, a pending synchronous trade is

@@ -11,6 +11,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -24,10 +25,20 @@ import (
 // discarded on settlement or session close. No manager or database
 // call is ever made while a browse mutex is held.
 
+// tradePartyRecord pairs one record's opaque bytes with the
+// content capabilities the record requires. The pair travels
+// together through clone, comparison, and selection so a
+// requirement change is a snapshot change even when the bytes
+// are identical.
+type tradePartyRecord struct {
+	blob                 []byte
+	requiredCapabilities []string
+}
+
 type partySnapshot struct {
 	revision     int64
 	schema       string
-	records      [][]byte
+	records      []tradePartyRecord
 	tradeSeq     int64
 	localSaveSHA [32]byte
 }
@@ -42,9 +53,12 @@ func cloneSnapshot(p *partySnapshot) *partySnapshot {
 		tradeSeq:     p.tradeSeq,
 		localSaveSHA: p.localSaveSHA,
 	}
-	out.records = make([][]byte, len(p.records))
+	out.records = make([]tradePartyRecord, len(p.records))
 	for i, record := range p.records {
-		out.records[i] = append([]byte(nil), record...)
+		out.records[i] = tradePartyRecord{
+			blob:                 append([]byte(nil), record.blob...),
+			requiredCapabilities: append([]string{}, record.requiredCapabilities...),
+		}
 	}
 	return out
 }
@@ -62,7 +76,10 @@ func (p *partySnapshot) sameContent(other *partySnapshot) bool {
 		return false
 	}
 	for i := range p.records {
-		if !bytes.Equal(p.records[i], other.records[i]) {
+		if !bytes.Equal(p.records[i].blob, other.records[i].blob) {
+			return false
+		}
+		if !slices.Equal(p.records[i].requiredCapabilities, other.records[i].requiredCapabilities) {
 			return false
 		}
 	}
@@ -393,11 +410,12 @@ func (s *Server) readTradeParty(w http.ResponseWriter, r *http.Request, sessionI
 			Party:         []tradeRecordSlotWire{},
 		}
 		for i, record := range snapshot.records {
-			sum := sha256.Sum256(record)
+			sum := sha256.Sum256(record.blob)
 			view.Party = append(view.Party, tradeRecordSlotWire{
-				Slot:      i,
-				MonBase64: base64.StdEncoding.EncodeToString(record),
-				SHA256:    hex.EncodeToString(sum[:]),
+				Slot:                 i,
+				MonBase64:            base64.StdEncoding.EncodeToString(record.blob),
+				SHA256:               hex.EncodeToString(sum[:]),
+				RequiredCapabilities: append([]string{}, record.requiredCapabilities...),
 			})
 		}
 		if binding.CallerSeat == seat {
@@ -461,9 +479,10 @@ func (n *nullableInt) UnmarshalJSON(data []byte) error {
 }
 
 type tradePartySlotIn struct {
-	Slot      *int    `json:"slot"`
-	MonBase64 *string `json:"mon_base64"`
-	SHA256    *string `json:"sha256"`
+	Slot                 *int     `json:"slot"`
+	MonBase64            *string  `json:"mon_base64"`
+	SHA256               *string  `json:"sha256"`
+	RequiredCapabilities []string `json:"required_capabilities"`
 }
 
 type tradePartyRequestWire struct {
@@ -481,7 +500,7 @@ type parsedTradeParty struct {
 	tradeSeq         int64
 	localSaveSHA     [32]byte
 	schema           string
-	records          [][]byte
+	records          []tradePartyRecord
 }
 
 // validateTradePartyRequest performs the pre-gate envelope checks:
@@ -547,7 +566,11 @@ func validateTradePartyRequest(req tradePartyRequestWire) (parsedTradeParty, err
 		if hex.EncodeToString(sum[:]) != *slot.SHA256 {
 			return parsedTradeParty{}, invalidRequest("slot sha256 does not match the decoded record")
 		}
-		out.records = append(out.records, record)
+		required, capsErr := validateCapabilitySet(slot.RequiredCapabilities, maxRecordCapabilities)
+		if capsErr != nil {
+			return parsedTradeParty{}, capsErr
+		}
+		out.records = append(out.records, tradePartyRecord{blob: record, requiredCapabilities: required})
 	}
 	return out, nil
 }

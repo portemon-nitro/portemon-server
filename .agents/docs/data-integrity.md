@@ -47,6 +47,35 @@ while the accounts table is empty and refuses a populated
 pre-release database with rollback; such a disposable database
 is recreated explicitly rather than upgraded in place.
 
+Direct trade selections and GTS listings carry the same kind of
+immutable sidecar per record: a selected direct offer stores its
+record's requirement list (at most 32 entries, at most 3169
+canonical bytes) on the participant row, paired with the
+selected slot by schema check, and the list is bound into the
+manifest digest and returned on offer summaries; a party
+snapshot whose list changes is a different snapshot even when
+the record bytes are identical. A GTS listing stores the offered
+record's requirements, the seller's accepted-capability
+snapshot (at most 128 entries, 4096 bytes), and the incoming
+record's requirements once fulfilled, each as bounded canonical
+JSON columns written atomically with the record they describe;
+species identity is the canonical qualified key
+(`namespace:id` text) in the indexed columns, never a bare
+number. The same empty-accounts guard governs this cutover: the
+migration recreates only the empty GTS tables and refuses a
+populated pre-release database with rollback. Stored sidecars
+are revalidated on every read and fail closed (unavailable)
+rather than defaulting to an empty set; the manifest and GTS
+decision digests cover the lists through their canonical typed
+encodings, and the physical-reserve charge for a new offer,
+deposit, or exchange includes the sidecar bytes. Search filters
+on the offered requirements in SQL before the page limit and
+never loads escrow blobs. No capability check ever gates a
+committed-outcome read, cancellation, claim, withdrawal, or
+acknowledgement: terminal recovery reconstructs the stored
+record and lists verbatim, so removing a capability locally or
+exhausting discretionary reserve cannot strand escrow.
+
 A trade round has exactly one persisted terminal decision,
 `committed` or `aborted`, written atomically with both
 playthrough trade heads. Terminal rows are never rewritten:
@@ -177,6 +206,10 @@ configured total item budget (`PORTEMON_STORAGE_BUDGET_ITEMS`).
   outstanding listing, so terminal settlement always has its
   reserved slot, so a committed claim or withdrawal never
   needs a new discretionary item; exchanges charge the buyer,
+  and a deposit or exchange whose record requirements are not
+  admitted by the applicable supported sets (the seller's own
+  at deposit; both directions atomically at exchange) is
+  refused before any listing, head, or ledger growth,
   and terminal completions are exempt from quota and reserve
   refusal. Operation rows are capped per account;
   committed decisions are never pruned. The abort fence is

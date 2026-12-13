@@ -56,29 +56,30 @@ const (
 // record. The server checks its shape and matches on it; the bytes
 // stay opaque.
 type gtsPreviewWire struct {
-	Species  int    `json:"species"`
-	Form     int    `json:"form"`
-	Level    int    `json:"level"`
-	Gender   string `json:"gender"`
-	Shiny    bool   `json:"shiny"`
-	IsEgg    bool   `json:"is_egg"`
-	Nickname string `json:"nickname"`
-	OTName   string `json:"ot_name"`
-	HeldItem int    `json:"held_item"`
+	Species  qualifiedRef `json:"species"`
+	Form     qualifiedRef `json:"form"`
+	Level    int          `json:"level"`
+	Gender   string       `json:"gender"`
+	Shiny    bool         `json:"shiny"`
+	IsEgg    bool         `json:"is_egg"`
+	Nickname string       `json:"nickname"`
+	OTName   string       `json:"ot_name"`
+	HeldItem qualifiedRef `json:"held_item"`
 }
 
 type gtsMonWire struct {
-	MonSchema string         `json:"mon_schema"`
-	MonBase64 string         `json:"mon_base64"`
-	SHA256    string         `json:"sha256"`
-	Preview   gtsPreviewWire `json:"preview"`
+	MonSchema            string         `json:"mon_schema"`
+	MonBase64            string         `json:"mon_base64"`
+	SHA256               string         `json:"sha256"`
+	Preview              gtsPreviewWire `json:"preview"`
+	RequiredCapabilities []string       `json:"required_capabilities"`
 }
 
 type gtsWantedWire struct {
-	Species  int    `json:"species"`
-	Gender   string `json:"gender"`
-	MinLevel int    `json:"min_level"`
-	MaxLevel int    `json:"max_level"`
+	Species  qualifiedRef `json:"species"`
+	Gender   string       `json:"gender"`
+	MinLevel int          `json:"min_level"`
+	MaxLevel int          `json:"max_level"`
 }
 
 // gtsOutcomeWire is the immutable decision returned for one
@@ -107,38 +108,41 @@ type gtsOutcomeWire struct {
 }
 
 type gtsListingRow struct {
-	id                  string
-	ownerAccountID      string
-	ownerPlaythroughID  string
-	creationEpoch       string
-	gameID              string
-	state               string
-	offeredBlob         []byte
-	offeredSHA          []byte
-	offeredPreviewJSON  string
-	offeredSpecies      int
-	offeredGender       string
-	offeredLevel        int
-	wantedSpecies       int
-	wantedGender        string
-	wantedMinLevel      int
-	wantedMaxLevel      int
-	trainerName         string
-	avatarID            string
-	language            string
-	country             int
-	region              int
-	reportRef           string
-	createdAt           int64
-	fulfilledAt         sql.NullInt64
-	withdrawnAt         sql.NullInt64
-	claimedAt           sql.NullInt64
-	buyerAccountID      sql.NullString
-	buyerPlaythroughID  sql.NullString
-	buyerOperationID    sql.NullString
-	incomingBlob        []byte
-	incomingSHA         []byte
-	incomingPreviewJSON sql.NullString
+	id                       string
+	ownerAccountID           string
+	ownerPlaythroughID       string
+	creationEpoch            string
+	gameID                   string
+	state                    string
+	offeredBlob              []byte
+	offeredSHA               []byte
+	offeredPreviewJSON       string
+	offeredSpecies           string
+	offeredGender            string
+	offeredLevel             int
+	offeredRequirementsJSON  string
+	sellerCapabilitiesJSON   string
+	wantedSpecies            string
+	wantedGender             string
+	wantedMinLevel           int
+	wantedMaxLevel           int
+	trainerName              string
+	avatarID                 string
+	language                 string
+	country                  int
+	region                   int
+	reportRef                string
+	createdAt                int64
+	fulfilledAt              sql.NullInt64
+	withdrawnAt              sql.NullInt64
+	claimedAt                sql.NullInt64
+	buyerAccountID           sql.NullString
+	buyerPlaythroughID       sql.NullString
+	buyerOperationID         sql.NullString
+	incomingBlob             []byte
+	incomingSHA              []byte
+	incomingPreviewJSON      sql.NullString
+	incomingRequirementsJSON sql.NullString
 }
 
 // profile projects the stored public trainer profile columns
@@ -157,43 +161,107 @@ func (l gtsListingRow) profile() publicTrainerProfile {
 	}
 }
 
-func (l gtsListingRow) wanted() gtsWantedWire {
+func (l gtsListingRow) wanted() (gtsWantedWire, error) {
+	species, err := parseQualifiedRefKey(l.wantedSpecies, 1, 493, false)
+	if err != nil {
+		return gtsWantedWire{}, err
+	}
 	return gtsWantedWire{
-		Species:  l.wantedSpecies,
+		Species:  species,
 		Gender:   l.wantedGender,
 		MinLevel: l.wantedMinLevel,
 		MaxLevel: l.wantedMaxLevel,
+	}, nil
+}
+
+// offeredRequirements decodes and revalidates the offered
+// record's immutable requirement sidecar.
+func (l gtsListingRow) offeredRequirements() ([]string, error) {
+	return decodeStoredCapabilitySet(l.offeredRequirementsJSON, maxRecordCapabilities)
+}
+
+// sellerCapabilities decodes and revalidates the seller's
+// immutable accepted-capability snapshot for this listing.
+func (l gtsListingRow) sellerCapabilities() ([]string, error) {
+	return decodeStoredCapabilitySet(l.sellerCapabilitiesJSON, maxCapabilities)
+}
+
+// validateStoredGTSPreview checks one decoded preview against
+// the field bounds and the record's declared requirements, so
+// a non-canonical or under-declared stored projection fails
+// closed instead of reaching a response or a match.
+func validateStoredGTSPreview(preview gtsPreviewWire, required []string) error {
+	checks := []struct {
+		ref       qualifiedRef
+		baseMin   int
+		baseMax   int
+		allowZero bool
+	}{
+		{preview.Species, 1, 493, false},
+		{preview.Form, 0, 31, true},
+		{preview.HeldItem, 0, 65535, true},
 	}
+	for _, check := range checks {
+		in := &qualifiedRefInput{Namespace: &check.ref.Namespace, ID: &check.ref.ID}
+		if _, err := validateQualifiedRef(in, check.baseMin, check.baseMax, check.allowZero); err != nil {
+			return err
+		}
+		if err := requireRefCapability(check.ref, required); err != nil {
+			return err
+		}
+	}
+	if preview.Level < 1 || preview.Level > 100 || !gtsPreviewGenders[preview.Gender] || preview.IsEgg ||
+		!validateGTSPreviewName(preview.Nickname) || !validateGTSPreviewName(preview.OTName) {
+		return fmt.Errorf("stored exchange preview is malformed")
+	}
+	return nil
 }
 
 func (l gtsListingRow) offeredPreview() (gtsPreviewWire, error) {
 	var preview gtsPreviewWire
-	err := json.Unmarshal([]byte(l.offeredPreviewJSON), &preview, json.RejectUnknownMembers(true))
-	return preview, err
+	if err := json.Unmarshal([]byte(l.offeredPreviewJSON), &preview, json.RejectUnknownMembers(true)); err != nil {
+		return preview, err
+	}
+	required, err := l.offeredRequirements()
+	if err != nil {
+		return preview, err
+	}
+	if err := validateStoredGTSPreview(preview, required); err != nil {
+		return preview, err
+	}
+	return preview, nil
 }
 
-func gtsMonWireFromParts(blob, digest []byte, previewJSON string) (gtsMonWire, error) {
+func gtsMonWireFromParts(blob, digest []byte, previewJSON, requirementsJSON string) (gtsMonWire, error) {
 	var preview gtsPreviewWire
 	if err := json.Unmarshal([]byte(previewJSON), &preview, json.RejectUnknownMembers(true)); err != nil {
 		return gtsMonWire{}, err
 	}
+	required, err := decodeStoredCapabilitySet(requirementsJSON, maxRecordCapabilities)
+	if err != nil {
+		return gtsMonWire{}, err
+	}
+	if err := validateStoredGTSPreview(preview, required); err != nil {
+		return gtsMonWire{}, err
+	}
 	return gtsMonWire{
-		MonSchema: tradeRecordSchema,
-		MonBase64: base64.StdEncoding.EncodeToString(blob),
-		SHA256:    hex.EncodeToString(digest),
-		Preview:   preview,
+		MonSchema:            tradeRecordSchema,
+		MonBase64:            base64.StdEncoding.EncodeToString(blob),
+		SHA256:               hex.EncodeToString(digest),
+		Preview:              preview,
+		RequiredCapabilities: required,
 	}, nil
 }
 
 func (l gtsListingRow) offeredMon() (gtsMonWire, error) {
-	return gtsMonWireFromParts(l.offeredBlob, l.offeredSHA, l.offeredPreviewJSON)
+	return gtsMonWireFromParts(l.offeredBlob, l.offeredSHA, l.offeredPreviewJSON, l.offeredRequirementsJSON)
 }
 
 func (l gtsListingRow) incomingMon() (*gtsMonWire, error) {
 	if l.incomingBlob == nil {
 		return nil, nil
 	}
-	mon, err := gtsMonWireFromParts(l.incomingBlob, l.incomingSHA, l.incomingPreviewJSON.String)
+	mon, err := gtsMonWireFromParts(l.incomingBlob, l.incomingSHA, l.incomingPreviewJSON.String, l.incomingRequirementsJSON.String)
 	if err != nil {
 		return nil, err
 	}
@@ -233,7 +301,8 @@ const gtsListingColumns = `id, owner_account_id, owner_playthrough_id, creation_
 	wanted_species, wanted_gender, wanted_min_level, wanted_max_level,
 	trainer_name, avatar_id, language, country, region, report_ref, created_at,
 	fulfilled_at, withdrawn_at, claimed_at, buyer_account_id, buyer_playthrough_id, buyer_operation_id,
-	incoming_blob, incoming_sha256, incoming_preview_json`
+	incoming_blob, incoming_sha256, incoming_preview_json,
+	offered_requirements_json, seller_capabilities_json, incoming_requirements_json`
 
 // gtsPublicListingColumns is the narrow projection the public
 // listing responses consume: identity, state, preview, offered
@@ -246,7 +315,7 @@ const gtsPublicListingColumns = `l.id, l.creation_epoch, l.game_id, l.state,
 	l.offered_preview_json,
 	l.wanted_species, l.wanted_gender, l.wanted_min_level, l.wanted_max_level,
 	l.trainer_name, l.avatar_id, l.language, l.country, l.region, l.report_ref, l.created_at,
-	l.offered_sha256`
+	l.offered_sha256, l.offered_requirements_json, l.seller_capabilities_json`
 
 func scanGTSListingPublic(row interface{ Scan(dest ...any) error }) (gtsListingRow, error) {
 	var l gtsListingRow
@@ -255,7 +324,7 @@ func scanGTSListingPublic(row interface{ Scan(dest ...any) error }) (gtsListingR
 		&l.offeredPreviewJSON,
 		&l.wantedSpecies, &l.wantedGender, &l.wantedMinLevel, &l.wantedMaxLevel,
 		&l.trainerName, &l.avatarID, &l.language, &l.country, &l.region, &l.reportRef, &l.createdAt,
-		&l.offeredSHA)
+		&l.offeredSHA, &l.offeredRequirementsJSON, &l.sellerCapabilitiesJSON)
 	if err != nil {
 		return l, err
 	}
@@ -271,7 +340,8 @@ func scanGTSListing(row interface{ Scan(dest ...any) error }) (gtsListingRow, er
 		&l.wantedSpecies, &l.wantedGender, &l.wantedMinLevel, &l.wantedMaxLevel,
 		&l.trainerName, &l.avatarID, &l.language, &l.country, &l.region, &l.reportRef, &l.createdAt,
 		&l.fulfilledAt, &l.withdrawnAt, &l.claimedAt, &l.buyerAccountID, &l.buyerPlaythroughID, &l.buyerOperationID,
-		&l.incomingBlob, &l.incomingSHA, &l.incomingPreviewJSON)
+		&l.incomingBlob, &l.incomingSHA, &l.incomingPreviewJSON,
+		&l.offeredRequirementsJSON, &l.sellerCapabilitiesJSON, &l.incomingRequirementsJSON)
 	if err != nil {
 		return gtsListingRow{}, err
 	}

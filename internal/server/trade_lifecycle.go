@@ -490,7 +490,8 @@ func (s *Server) putTradeOffer(w http.ResponseWriter, r *http.Request, tradeID s
 		if parsed.partySlot >= len(snapshot.records) {
 			return onlineOutcome{err: conflictError("trade_conflict", "party slot is outside the frozen snapshot")}
 		}
-		record := snapshot.records[parsed.partySlot]
+		selected := snapshot.records[parsed.partySlot]
+		record := selected.blob
 		recordSum := sha256.Sum256(record)
 		if hex.EncodeToString(recordSum[:]) != parsed.shaHex {
 			return onlineOutcome{err: conflictError("trade_conflict", "offer digest does not match the frozen record")}
@@ -542,15 +543,35 @@ func (s *Server) putTradeOffer(w http.ResponseWriter, r *http.Request, tradeID s
 			if ownHead.activeTradeID == nil || *ownHead.activeTradeID != tradeID || ownHead.tradeSeq != ownNow.expectedTradeSeq {
 				return conflictError("trade_pending", "playthrough trade head has moved")
 			}
-			if err := s.checkPhysicalReserveFor(int64(len(record)) + 1); err != nil {
+			// A newly selected record must fit the frozen
+			// negotiated set: every declared requirement has to
+			// be a selected active or required capability. This
+			// runs after the exact-replay, state, and revision
+			// guards above, so a replayed or stale offer keeps
+			// its established answer and nothing is written.
+			contract, contractErr := contractFromJSON(current.contractJSON)
+			if contractErr != nil {
+				return contractErr
+			}
+			for _, required := range selected.requiredCapabilities {
+				state, selectedCap := contract.Capabilities[required]
+				if !selectedCap || (state != "active" && state != "required") {
+					return contentCapabilityIncompatibleError()
+				}
+			}
+			requirementsJSON, encErr := json.Marshal(selected.requiredCapabilities)
+			if encErr != nil {
+				return encErr
+			}
+			if err := s.checkPhysicalReserveFor(int64(len(record)) + int64(len(requirementsJSON)) + 1); err != nil {
 				return err
 			}
 			if _, execErr := tx.ExecContext(ctx,
 				`UPDATE trade_participants
-				 SET party_slot = ?, mon_schema = ?, mon_blob = ?, mon_sha256 = ?,
+				 SET party_slot = ?, mon_schema = ?, mon_blob = ?, mon_sha256 = ?, mon_requirements_json = ?,
 				     offer_request_hash = ?, offer_base_revision = ?
 				 WHERE trade_id = ? AND seat = ?`,
-				parsed.partySlot, snapshot.schema, record, recordSum[:], parsed.requestHash[:],
+				parsed.partySlot, snapshot.schema, record, recordSum[:], string(requirementsJSON), parsed.requestHash[:],
 				parsed.expectedRevision, tradeID, seat); execErr != nil {
 				return execErr
 			}
@@ -569,6 +590,7 @@ func (s *Server) putTradeOffer(w http.ResponseWriter, r *http.Request, tradeID s
 			ownUpdated.monSchema = &monSchema
 			ownUpdated.monBlob = record
 			ownUpdated.monSHA = recordSum[:]
+			ownUpdated.monRequirements = append([]string{}, selected.requiredCapabilities...)
 			ownUpdated.offerRequestHash = parsed.requestHash[:]
 			ownUpdated.offerBaseRevision = &offerBaseRevision
 			state := "negotiating"
@@ -582,11 +604,12 @@ func (s *Server) putTradeOffer(w http.ResponseWriter, r *http.Request, tradeID s
 				inputs := make([]manifestOfferInput, 2)
 				for i, participant := range updated.participants {
 					inputs[i] = manifestOfferInput{
-						Seat:          participant.seat,
-						PartyRevision: participant.partyRevision,
-						PartySlot:     *participant.partySlot,
-						MonSchema:     *participant.monSchema,
-						MonBlob:       participant.monBlob,
+						Seat:                 participant.seat,
+						PartyRevision:        participant.partyRevision,
+						PartySlot:            *participant.partySlot,
+						MonSchema:            *participant.monSchema,
+						MonBlob:              participant.monBlob,
+						RequiredCapabilities: participant.monRequirements,
 					}
 				}
 				body, hash, encErr := encodeTradeManifest(s.meta.ServiceID, updated.creationEpoch, tradeID,

@@ -21,9 +21,10 @@ const (
 )
 
 type tradeRecordSlotWire struct {
-	Slot      int    `json:"slot"`
-	MonBase64 string `json:"mon_base64"`
-	SHA256    string `json:"sha256"`
+	Slot                 int      `json:"slot"`
+	MonBase64            string   `json:"mon_base64"`
+	SHA256               string   `json:"sha256"`
+	RequiredCapabilities []string `json:"required_capabilities"`
 }
 
 type tradeParticipantRow struct {
@@ -40,6 +41,7 @@ type tradeParticipantRow struct {
 	monSchema         *string
 	monBlob           []byte
 	monSHA            []byte
+	monRequirements   []string
 	offerRequestHash  []byte
 	offerBaseRevision *int64
 
@@ -69,6 +71,14 @@ type tradeRow struct {
 
 func tradeIsTerminal(state string) bool {
 	return state == "committed" || state == "aborted"
+}
+
+// contentCapabilityIncompatibleError refuses a new selected
+// offer or exchange whose record requirements are not admitted
+// by the applicable supported set. It never gates replays or
+// terminal recovery.
+func contentCapabilityIncompatibleError() *apiError {
+	return newAPIError(http.StatusConflict, "content_capability_incompatible", "content capabilities are incompatible", false)
 }
 
 func tradeNotFoundError() *apiError {

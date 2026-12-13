@@ -407,9 +407,373 @@ func FuzzTradePartyEnvelope(f *testing.F) {
 			t.Fatalf("accepted party escaped its record bound: %d", len(parsed.records))
 		}
 		for _, rec := range parsed.records {
-			if len(rec) == 0 || len(rec) > maxTradeRecordBytes {
-				t.Fatalf("accepted record escaped its byte bound: %d", len(rec))
+			if len(rec.blob) == 0 || len(rec.blob) > maxTradeRecordBytes {
+				t.Fatalf("accepted record escaped its byte bound: %d", len(rec.blob))
+			}
+			if _, err := validateCapabilitySet(rec.requiredCapabilities, maxRecordCapabilities); err != nil {
+				t.Fatalf("accepted record requirements escaped their bound: %v", err)
+			}
+			canonical, err := json.Marshal(rec.requiredCapabilities)
+			if err != nil || rec.requiredCapabilities == nil || len(canonical) > 3169 {
+				t.Fatalf("accepted record requirements escaped their byte bound: %d", len(canonical))
 			}
 		}
 	})
+}
+
+// TestTradePartySlotRequirementShapes pins the per-slot sidecar
+// grammar at the envelope boundary: the list is required, sorted,
+// distinct, at most 32 entries, and never contains the implicit
+// base label; an unknown label is admitted as a claim.
+func TestTradePartySlotRequirementShapes(t *testing.T) {
+	record := tradeRecord("shape-seed")
+	validBody := func() map[string]any {
+		body := tradePartyBody("0", nil, "0", strings.Repeat("a", 64), [][]byte{record})
+		var obj map[string]any
+		decodeInto(t, body, &obj)
+		return obj
+	}
+	setCaps := func(obj map[string]any, value any) {
+		slots := obj["party"].([]any)
+		slots[0].(map[string]any)["required_capabilities"] = value
+	}
+	tooMany := make([]string, 33)
+	for i := range tooMany {
+		tooMany[i] = fmt.Sprintf("cap%02d.gen@1", i)
+	}
+	cases := []struct {
+		name   string
+		mutate func(obj map[string]any)
+	}{
+		{"missing list", func(obj map[string]any) {
+			delete(obj["party"].([]any)[0].(map[string]any), "required_capabilities")
+		}},
+		{"null list", func(obj map[string]any) { setCaps(obj, nil) }},
+		{"unsorted list", func(obj map[string]any) {
+			setCaps(obj, []string{"species.gen9@1", "species.gen5@1"})
+		}},
+		{"duplicate entry", func(obj map[string]any) {
+			setCaps(obj, []string{"species.gen5@1", "species.gen5@1"})
+		}},
+		{"too many entries", func(obj map[string]any) { setCaps(obj, tooMany) }},
+		{"implicit base member", func(obj map[string]any) { setCaps(obj, []string{"gen4"}) }},
+		{"invalid identifier", func(obj map[string]any) { setCaps(obj, []string{"bad cap"}) }},
+		{"non-string entry", func(obj map[string]any) { setCaps(obj, []any{7}) }},
+	}
+	for _, tc := range cases {
+		obj := validBody()
+		tc.mutate(obj)
+		encoded, err := json.Marshal(obj)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var req tradePartyRequestWire
+		if err := decodeJSONBytes(encoded, &req); err != nil {
+			continue // strict decode itself refused the shape
+		}
+		if _, err := validateTradePartyRequest(req); err == nil {
+			t.Errorf("%s: accepted, want refusal", tc.name)
+		} else if apiErr, ok := err.(*apiError); ok && apiErr.Status != http.StatusBadRequest {
+			t.Errorf("%s: status = %d, want 400", tc.name, apiErr.Status)
+		}
+	}
+	// An unknown vocabulary label is a valid claim: publishing a
+	// party is never gated on negotiated capabilities.
+	obj := validBody()
+	setCaps(obj, []string{"unknown.modpack@9"})
+	encoded, err := json.Marshal(obj)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var req tradePartyRequestWire
+	if err := decodeJSONBytes(encoded, &req); err != nil {
+		t.Fatalf("unknown-label party decode: %v", err)
+	}
+	parsed, err := validateTradePartyRequest(req)
+	if err != nil {
+		t.Fatalf("unknown-label party refused: %v", err)
+	}
+	if len(parsed.records) != 1 || len(parsed.records[0].requiredCapabilities) != 1 ||
+		parsed.records[0].requiredCapabilities[0] != "unknown.modpack@9" {
+		t.Fatalf("parsed requirements = %+v", parsed.records)
+	}
+}
+
+// Qualified-record party fixtures for the direct-trade acceptance
+// flow below. Bodies are built as raw JSON maps so the slot shape
+// (including the per-record requirement list) is exercised exactly
+// as a client sends it.
+type qualifiedTradeSlotSpec struct {
+	record   []byte
+	required []string
+}
+
+func qualifiedCapsList(required []string) []string {
+	out := make([]string, len(required))
+	copy(out, required)
+	return out
+}
+
+func qualifiedTradePartyBody(expectedRevision string, settledTradeID *string, tradeSeq, localSaveSHA string, slots []qualifiedTradeSlotSpec) []byte {
+	wireSlots := make([]map[string]any, len(slots))
+	for i, slot := range slots {
+		wireSlots[i] = map[string]any{
+			"slot":                  i,
+			"mon_base64":            base64Of(slot.record),
+			"sha256":                tradeSlotSHAHex(slot.record),
+			"required_capabilities": qualifiedCapsList(slot.required),
+		}
+	}
+	body, err := json.Marshal(map[string]any{
+		"expected_party_revision": expectedRevision,
+		"settled_trade_id":        settledTradeID,
+		"trade_seq":               tradeSeq,
+		"local_save_sha256":       localSaveSHA,
+		"mon_schema":              "gen4-mon-v2",
+		"party":                   wireSlots,
+	})
+	if err != nil {
+		panic(err)
+	}
+	return body
+}
+
+func putQualifiedTradePartyRaw(t *testing.T, h *svcHandle, token, sessionID string, body []byte) (int, []byte) {
+	t.Helper()
+	status, data := tradeDo(t, h, http.MethodPut, "/v1/sessions/"+sessionID+"/trade/party", body,
+		mutationHeaders(token, h.epoch, randomKey(t)))
+	return status, data
+}
+
+func assertRawCapsList(t *testing.T, what string, value any, want []string) {
+	t.Helper()
+	items, ok := value.([]any)
+	if !ok {
+		t.Fatalf("%s = %v (%T), want the capability array %v", what, value, value, want)
+	}
+	got := make([]string, 0, len(items))
+	for _, item := range items {
+		text, isText := item.(string)
+		if !isText {
+			t.Fatalf("%s holds a non-string capability: %v", what, items)
+		}
+		got = append(got, text)
+	}
+	if len(got) != len(want) {
+		t.Fatalf("%s = %v, want %v", what, got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("%s = %v, want %v", what, got, want)
+		}
+	}
+}
+
+func rawTradePartySlots(t *testing.T, h *svcHandle, token, sessionID string, seat int) (map[string]any, []map[string]any) {
+	t.Helper()
+	status, data := tradeDo(t, h, http.MethodGet,
+		fmt.Sprintf("/v1/sessions/%s/trade/parties/%d", sessionID, seat), nil, readHeaders(token))
+	expectStatus(t, "read qualified trade party", status, http.StatusOK, data)
+	obj := giftDecodeObject(t, data)
+	rawSlots, ok := obj["party"].([]any)
+	if !ok {
+		t.Fatalf("party read carries no slot array: %s", data)
+	}
+	slots := make([]map[string]any, 0, len(rawSlots))
+	for _, raw := range rawSlots {
+		slot, isMap := raw.(map[string]any)
+		if !isMap {
+			t.Fatalf("party slot is not an object: %v", raw)
+		}
+		slots = append(slots, slot)
+	}
+	return obj, slots
+}
+
+func TestTradePartyQualifiedRecordRequirements(t *testing.T) {
+	h := startSvc(t, t.TempDir(), nil)
+	alice := newOnlinePlayer(t, h, "QualAlice", "qual-alice-phone", "Ally")
+	bob := newOnlinePlayer(t, h, "QualBob", "qual-bob-phone", "Bobby")
+	// Both players actively advertise only the Gen5 vocabulary (on
+	// top of the implicit base contracts), so Gen9 requirements are
+	// outside the negotiated common set.
+	advertisement := map[string]any{
+		"engine":            nil,
+		"capabilities":      map[string]string{"voice": "supported", "hardcore": "active", "species.gen5@1": "active"},
+		"accepted_rulesets": []string{"gen4-trade-v1"},
+	}
+	mustJoinPresence(t, h, alice, "union_room", advertisement)
+	mustJoinPresence(t, h, bob, "union_room", advertisement)
+	frozen := startFrozenPair(t, h, alice, bob, "union_room", "trade", "trade", "private")
+
+	aliceBase := tradeRecord("qualified-alice-base")
+	aliceGen5 := tradeRecord("qualified-alice-gen5")
+	aliceGen9 := tradeRecord("qualified-alice-gen9")
+	bobBase := tradeRecord("qualified-bob-base")
+	bobGen5 := tradeRecord("qualified-bob-gen5")
+	aliceSlots := []qualifiedTradeSlotSpec{
+		{record: aliceBase, required: nil},
+		{record: aliceGen5, required: []string{"species.gen5@1"}},
+		{record: aliceGen9, required: []string{"species.gen9@1"}},
+	}
+	bobSlots := []qualifiedTradeSlotSpec{
+		{record: bobBase, required: nil},
+		{record: bobGen5, required: []string{"species.gen5@1"}},
+	}
+	aliceSaveSHA := sha256Hex([]byte("qualified-alice-save"))
+	bobSaveSHA := sha256Hex([]byte("qualified-bob-save"))
+
+	// The party carrying an unrelated unsupported record still
+	// publishes: only a selected offer is checked against the
+	// negotiated set.
+	aliceBody := qualifiedTradePartyBody("0", nil, "0", aliceSaveSHA, aliceSlots)
+	status, data := putQualifiedTradePartyRaw(t, h, alice.acct.DeviceToken, frozen.sessionID, aliceBody)
+	expectStatus(t, "publish party with an unsupported slot", status, http.StatusOK, data)
+	var ack tradePartyAck
+	decodeInto(t, data, &ack)
+	if ack.PartyRevision != "1" {
+		t.Fatalf("alice party revision = %q, want 1", ack.PartyRevision)
+	}
+	bobBody := qualifiedTradePartyBody("0", nil, "0", bobSaveSHA, bobSlots)
+	status, data = putQualifiedTradePartyRaw(t, h, bob.acct.DeviceToken, frozen.sessionID, bobBody)
+	expectStatus(t, "publish peer qualified party", status, http.StatusOK, data)
+	decodeInto(t, data, &ack)
+	if ack.PartyRevision != "1" {
+		t.Fatalf("bob party revision = %q, want 1", ack.PartyRevision)
+	}
+
+	// Exact replay keeps the revision; changing only one record's
+	// requirement list is a different snapshot and conflicts.
+	status, data = putQualifiedTradePartyRaw(t, h, alice.acct.DeviceToken, frozen.sessionID, aliceBody)
+	expectStatus(t, "exact qualified party replay", status, http.StatusOK, data)
+	decodeInto(t, data, &ack)
+	if ack.PartyRevision != "1" {
+		t.Fatalf("replayed party revision = %q, want 1 unchanged", ack.PartyRevision)
+	}
+	changedSlots := []qualifiedTradeSlotSpec{
+		{record: aliceBase, required: nil},
+		{record: aliceGen5, required: nil},
+		{record: aliceGen9, required: []string{"species.gen9@1"}},
+	}
+	status, data = putQualifiedTradePartyRaw(t, h, alice.acct.DeviceToken, frozen.sessionID,
+		qualifiedTradePartyBody("0", nil, "0", aliceSaveSHA, changedSlots))
+	if status != http.StatusConflict || errorBodyOf(t, data).Code != "party_conflict" {
+		t.Fatalf("sidecar-only party change = %d (%s), want 409 party_conflict", status, data)
+	}
+
+	// The peer can inspect every slot, including the unsupported
+	// one, with its requirement list intact.
+	partyObj, slots := rawTradePartySlots(t, h, bob.acct.DeviceToken, frozen.sessionID, 0)
+	if got := gtsShallowStr(partyObj, "mon_schema"); got != "gen4-mon-v2" {
+		t.Fatalf("party mon_schema = %q, want gen4-mon-v2", got)
+	}
+	if len(slots) != 3 {
+		t.Fatalf("peer party slots = %d, want 3", len(slots))
+	}
+	assertRawCapsList(t, "slot 0 required_capabilities", slots[0]["required_capabilities"], []string{})
+	assertRawCapsList(t, "slot 1 required_capabilities", slots[1]["required_capabilities"], []string{"species.gen5@1"})
+	assertRawCapsList(t, "slot 2 required_capabilities", slots[2]["required_capabilities"], []string{"species.gen9@1"})
+	for i, record := range [][]byte{aliceBase, aliceGen5, aliceGen9} {
+		if got := gtsShallowStr(slots[i], "mon_base64"); got != base64Of(record) {
+			t.Fatalf("slot %d bytes changed in the party read", i)
+		}
+	}
+
+	tradeID := uuidpkg.New().String()
+	_, summary := mustCreateTrade(t, h, alice, frozen, tradeID)
+	if summary.Revision != "0" {
+		t.Fatalf("created trade revision = %q, want 0", summary.Revision)
+	}
+	// Selecting the unsupported record is refused without moving
+	// the trade revision or either playthrough head.
+	status, data, _ = offerTradeRaw(t, h, alice.acct.DeviceToken, tradeID, "0", "1", 2, tradeSlotSHAHex(aliceGen9))
+	if status != http.StatusConflict || errorBodyOf(t, data).Code != "content_capability_incompatible" {
+		t.Fatalf("offer of unsupported record = %d (%s), want 409 content_capability_incompatible", status, data)
+	}
+	status, data = tradeDo(t, h, http.MethodGet, "/v1/trades/"+tradeID, nil, readHeaders(alice.acct.DeviceToken))
+	expectStatus(t, "read trade after refused offer", status, http.StatusOK, data)
+	refusedObj := giftDecodeObject(t, data)
+	if got := gtsShallowStr(refusedObj, "revision"); got != "0" {
+		t.Fatalf("trade revision after refused offer = %q, want unchanged 0", got)
+	}
+	if offers, ok := refusedObj["offers"].([]any); !ok || len(offers) != 0 {
+		t.Fatalf("refused offer was recorded: %v", refusedObj["offers"])
+	}
+	if seq, _ := tradeHeadOf(t, h, alice.acct.AccountID, alice.playthrough); seq != 0 {
+		t.Fatalf("alice head after refused offer = %d, want 0", seq)
+	}
+	if seq, _ := tradeHeadOf(t, h, bob.acct.AccountID, bob.playthrough); seq != 0 {
+		t.Fatalf("bob head after refused offer = %d, want 0", seq)
+	}
+
+	// The compatible Gen5 record offers cleanly and its summary
+	// carries the frozen requirement list.
+	summary = mustOfferTrade(t, h, alice.acct.DeviceToken, tradeID, "0", "1", 1, aliceGen5)
+	status, data = tradeDo(t, h, http.MethodGet, "/v1/trades/"+tradeID, nil, readHeaders(alice.acct.DeviceToken))
+	expectStatus(t, "read trade after compatible offer", status, http.StatusOK, data)
+	offerObj := giftDecodeObject(t, data)
+	offerList, ok := offerObj["offers"].([]any)
+	if !ok || len(offerList) != 1 {
+		t.Fatalf("compatible offer summary offers = %v, want one offer", offerObj["offers"])
+	}
+	firstOffer, isMap := offerList[0].(map[string]any)
+	if !isMap {
+		t.Fatalf("summary offer is not an object: %v", offerList[0])
+	}
+	if got := gtsShallowStr(firstOffer, "mon_schema"); got != "gen4-mon-v2" {
+		t.Fatalf("summary offer mon_schema = %q, want gen4-mon-v2", got)
+	}
+	assertRawCapsList(t, "summary offer required_capabilities", firstOffer["required_capabilities"], []string{"species.gen5@1"})
+
+	summary = mustOfferTrade(t, h, bob.acct.DeviceToken, tradeID, summary.Revision, "1", 0, bobBase)
+	if summary.State != "prepared" || summary.ManifestSHA256 == nil {
+		t.Fatalf("round not prepared: %+v", summary)
+	}
+	manifest := decodeTradeManifest(t, summary)
+	if got := gtsShallowStr(manifest, "format"); got != "portemon-trade-manifest-v2" {
+		t.Fatalf("manifest format = %q, want portemon-trade-manifest-v2", got)
+	}
+	manifestOffers, ok := manifest["offers"].([]any)
+	if !ok || len(manifestOffers) != 2 {
+		t.Fatalf("manifest offers = %v, want two offers", manifest["offers"])
+	}
+	manifestFirst, isMap := manifestOffers[0].(map[string]any)
+	if !isMap {
+		t.Fatalf("manifest offer is not an object: %v", manifestOffers[0])
+	}
+	assertRawCapsList(t, "manifest alice required_capabilities", manifestFirst["required_capabilities"], []string{"species.gen5@1"})
+	manifestSecond, isMap := manifestOffers[1].(map[string]any)
+	if !isMap {
+		t.Fatalf("manifest offer is not an object: %v", manifestOffers[1])
+	}
+	assertRawCapsList(t, "manifest bob required_capabilities", manifestSecond["required_capabilities"], []string{})
+	manifestSHA := *summary.ManifestSHA256
+
+	status, data, summary = confirmTradeRaw(t, h, alice.acct.DeviceToken, tradeID, summary.Revision, manifestSHA)
+	expectStatus(t, "first qualified confirm", status, http.StatusOK, data)
+	status, data, summary = confirmTradeRaw(t, h, bob.acct.DeviceToken, tradeID, summary.Revision, manifestSHA)
+	expectStatus(t, "second qualified confirm", status, http.StatusOK, data)
+	if summary.State != "committed" {
+		t.Fatalf("qualified round outcome = %q, want committed", summary.State)
+	}
+	assertTradeHeads(t, h, alice, bob, 1, 1, nil, nil)
+
+	// The committed decision, manifest bytes, and requirement lists
+	// survive a restart byte-for-byte at the same heads.
+	h = h.restartSvc(t)
+	outcome := mustTradeOutcome(t, h, alice.acct.DeviceToken, tradeID)
+	if outcome.State != "committed" || outcome.ManifestSHA256 == nil || *outcome.ManifestSHA256 != manifestSHA {
+		t.Fatalf("outcome after restart = %+v, want committed at %q", outcome, manifestSHA)
+	}
+	manifest = decodeTradeManifest(t, outcome)
+	manifestOffers, ok = manifest["offers"].([]any)
+	if !ok || len(manifestOffers) != 2 {
+		t.Fatalf("manifest after restart offers = %v, want two offers", manifest["offers"])
+	}
+	manifestFirst, isMap = manifestOffers[0].(map[string]any)
+	if !isMap {
+		t.Fatalf("manifest offer after restart is not an object: %v", manifestOffers[0])
+	}
+	assertRawCapsList(t, "manifest after restart alice required_capabilities", manifestFirst["required_capabilities"], []string{"species.gen5@1"})
+	assertTradeHeads(t, h, alice, bob, 1, 1, nil, nil)
 }

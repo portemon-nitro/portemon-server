@@ -16,25 +16,39 @@
     "region": 2
   },
   "mon": {
-    "mon_schema": "gen4-mon-v1",
+    "mon_schema": "gen4-mon-v2",
     "mon_base64": "c3ludGhldGljLW1vbgBleGFtcGxlLW9mZmVyZWQAcmVjb3Jk",
     "sha256": "f74d21a9386d67c220489ab27f4820adeab5150e919240145680b0759ab38694",
     "preview": {
-      "species": 25,
-      "form": 0,
+      "species": {
+        "namespace": "gen4",
+        "id": "25"
+      },
+      "form": {
+        "namespace": "gen4",
+        "id": "0"
+      },
       "level": 10,
       "gender": "male",
       "shiny": false,
       "is_egg": false,
       "nickname": "Nick-example-offered",
       "ot_name": "Ot example-offered",
-      "held_item": 0
-    }
+      "held_item": {
+        "namespace": "gen4",
+        "id": "0"
+      }
+    },
+    "required_capabilities": []
   },
   "wanted": {
-    "species": 133,
+    "species": {
+      "namespace": "gen4",
+      "id": "133"
+    },
     "gender": "any",
     "min_level": 5,
     "max_level": 50
-  }
+  },
+  "supported_capabilities": []
 }
