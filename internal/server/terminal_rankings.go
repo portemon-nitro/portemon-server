@@ -7,6 +7,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"sort"
 	"strconv"
 	"time"
@@ -94,9 +95,9 @@ type terminalBirthMonthEntry struct {
 }
 
 type terminalSpeciesEntry struct {
-	FavoriteSpecies int    `json:"favorite_species"`
-	Rank            int    `json:"rank"`
-	Score           string `json:"score"`
+	FavoriteSpecies qualifiedRef `json:"favorite_species"`
+	Rank            int          `json:"rank"`
+	Score           string       `json:"score"`
 }
 
 type terminalRecordStandings struct {
@@ -112,12 +113,13 @@ type terminalWeekStandings struct {
 }
 
 type terminalRankingsResponse struct {
-	Week              string                `json:"week"`
-	WeekStart         string                `json:"week_start"`
-	WeekEnd           string                `json:"week_end"`
-	SelectedRecordIDs []int                 `json:"selected_record_ids"`
-	Standings         terminalWeekStandings `json:"standings"`
-	PreviousWeek      terminalWeekStandings `json:"previous_week"`
+	CompetitionRuleset string                `json:"competition_ruleset"`
+	Week               string                `json:"week"`
+	WeekStart          string                `json:"week_start"`
+	WeekEnd            string                `json:"week_end"`
+	SelectedRecordIDs  []int                 `json:"selected_record_ids"`
+	Standings          terminalWeekStandings `json:"standings"`
+	PreviousWeek       terminalWeekStandings `json:"previous_week"`
 }
 
 type terminalRankingRecordIn struct {
@@ -126,11 +128,12 @@ type terminalRankingRecordIn struct {
 }
 
 type terminalRankingSubmitRequest struct {
-	Profile         *publicTrainerProfileInput `json:"profile"`
-	TrainerType     *int                       `json:"trainer_type"`
-	BirthMonth      *int                       `json:"birth_month"`
-	FavoriteSpecies *int                       `json:"favorite_species"`
-	Records         []*terminalRankingRecordIn `json:"records"`
+	Profile            *publicTrainerProfileInput `json:"profile"`
+	TrainerType        *int                       `json:"trainer_type"`
+	BirthMonth         *int                       `json:"birth_month"`
+	CompetitionRuleset *string                    `json:"competition_ruleset"`
+	FavoriteSpecies    *qualifiedRefInput         `json:"favorite_species"`
+	Records            []*terminalRankingRecordIn `json:"records"`
 }
 
 type terminalGeonetRequest struct {
@@ -169,22 +172,22 @@ func rankingWeekChangedError() *apiError {
 }
 
 // terminalJointGroupSums sums one record's values per trainer
-// type, birth month, and favorite species over the accounts
-// eligible to be displayed, in a single joint GROUP BY query
-// whose rows are accumulated into the three marginal maps in
-// Go. Banned contributors are excluded, so a ban changes
-// visible totals retroactively. The trainer and month maps are
-// zero-filled from their universes; the species map holds only
-// species present in the data, excluding species zero (the
-// egg/no-species sentinel), which never stands in the species
-// groups. The CHECK constraints bound the joint groups to
-// 16*12*494 distinct rows, and streaming the rows keeps memory
-// at the marginal maps alone regardless of that count, so no
+// type, birth month, and favorite species within one
+// competition pool over the accounts eligible to be displayed,
+// in a single joint GROUP BY query whose rows are accumulated
+// into the three marginal maps in Go. Banned contributors are
+// excluded, so a ban changes visible totals retroactively. The
+// trainer and month maps are zero-filled from their universes;
+// the species map is keyed by the canonical qualified key and
+// holds only species present in the data, excluding gen4:0
+// (the egg/no-species sentinel), which never stands in the
+// species groups. Streaming the rows keeps memory at the
+// marginal maps alone regardless of the group count, so no
 // per-dimension fallback query is needed.
 func terminalJointGroupSums(ctx context.Context, db interface {
 	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
-}, week int64, recordID int, trainerUniverse, monthUniverse []int,
-) (trainerSums, monthSums, speciesSums map[int]int64, err error) {
+}, week int64, recordID int, competitionRuleset string, trainerUniverse, monthUniverse []int,
+) (trainerSums, monthSums map[int]int64, speciesSums map[string]int64, err error) {
 	trainerSums = make(map[int]int64, len(trainerUniverse))
 	for _, id := range trainerUniverse {
 		trainerSums[id] = 0
@@ -193,27 +196,28 @@ func terminalJointGroupSums(ctx context.Context, db interface {
 	for _, id := range monthUniverse {
 		monthSums[id] = 0
 	}
-	speciesSums = make(map[int]int64)
+	speciesSums = make(map[string]int64)
 	rows, err := db.QueryContext(ctx,
 		`SELECT r.trainer_type, r.birth_month, r.favorite_species, COALESCE(SUM(r.value), 0)
 		 FROM terminal_rankings r
 		 JOIN account_moderation m ON m.account_id = r.account_id AND m.banned_at IS NULL
-		 WHERE r.week = ? AND r.record_id = ?
-		 GROUP BY r.trainer_type, r.birth_month, r.favorite_species`, week, recordID)
+		 WHERE r.week = ? AND r.record_id = ? AND r.competition_ruleset = ?
+		 GROUP BY r.trainer_type, r.birth_month, r.favorite_species`, week, recordID, competitionRuleset)
 	if err != nil {
 		return nil, nil, nil, err
 	}
 	var scanErr error
 	for rows.Next() {
-		var trainerID, monthID, speciesID int
+		var trainerID, monthID int
+		var speciesKey string
 		var total int64
-		if scanErr = rows.Scan(&trainerID, &monthID, &speciesID, &total); scanErr != nil {
+		if scanErr = rows.Scan(&trainerID, &monthID, &speciesKey, &total); scanErr != nil {
 			break
 		}
 		trainerSums[trainerID] += total
 		monthSums[monthID] += total
-		if speciesID != 0 {
-			speciesSums[speciesID] += total
+		if speciesKey != "gen4:0" {
+			speciesSums[speciesKey] += total
 		}
 	}
 	rowErr := rows.Err()
@@ -249,10 +253,10 @@ func terminalOrderGroups(sums map[int]int64, universe []int, top int) []terminal
 	return groups
 }
 
-func (s *Server) terminalWeekStandings(ctx context.Context, week int64, selectedRecordIDs []int) (terminalWeekStandings, error) {
+func (s *Server) terminalWeekStandings(ctx context.Context, week int64, competitionRuleset string, selectedRecordIDs []int) (terminalWeekStandings, error) {
 	out := terminalWeekStandings{Week: strconv.FormatInt(week, 10), Records: []terminalRecordStandings{}}
 	for _, recordID := range selectedRecordIDs {
-		record, err := s.terminalRecordStandings(ctx, week, recordID)
+		record, err := s.terminalRecordStandings(ctx, week, recordID, competitionRuleset)
 		if err != nil {
 			return out, err
 		}
@@ -261,13 +265,13 @@ func (s *Server) terminalWeekStandings(ctx context.Context, week int64, selected
 	return out, nil
 }
 
-func (s *Server) terminalRecordStandings(ctx context.Context, week int64, recordID int) (terminalRecordStandings, error) {
+func (s *Server) terminalRecordStandings(ctx context.Context, week int64, recordID int, competitionRuleset string) (terminalRecordStandings, error) {
 	out := terminalRecordStandings{RecordID: recordID}
 	trainerUniverse := terminalTrainerTypeUniverse
 	monthUniverse := terminalBirthMonthUniverse
 	// One joint query accumulates all three marginals; species
 	// zero is already excluded from speciesSums.
-	trainerSums, monthSums, speciesSums, err := terminalJointGroupSums(ctx, s.db, week, recordID, trainerUniverse, monthUniverse)
+	trainerSums, monthSums, speciesSums, err := terminalJointGroupSums(ctx, s.db, week, recordID, competitionRuleset, trainerUniverse, monthUniverse)
 	if err != nil {
 		return out, err
 	}
@@ -281,13 +285,33 @@ func (s *Server) terminalRecordStandings(ctx context.Context, week int64, record
 			BirthMonth: group.id, Rank: rank + 1, Score: strconv.FormatInt(group.score, 10),
 		})
 	}
-	speciesUniverse := make([]int, 0, len(speciesSums))
-	for id := range speciesSums {
-		speciesUniverse = append(speciesUniverse, id)
+	// Species groups are keyed by their canonical qualified key:
+	// descending score, ties by ascending key, so the same
+	// token in two namespaces never conflates.
+	type speciesGroup struct {
+		key   string
+		score int64
 	}
-	for rank, group := range terminalOrderGroups(speciesSums, speciesUniverse, terminalSpeciesTopCount) {
+	ordered := make([]speciesGroup, 0, len(speciesSums))
+	for key, score := range speciesSums {
+		ordered = append(ordered, speciesGroup{key: key, score: score})
+	}
+	sort.Slice(ordered, func(i, j int) bool {
+		if ordered[i].score != ordered[j].score {
+			return ordered[i].score > ordered[j].score
+		}
+		return ordered[i].key < ordered[j].key
+	})
+	if len(ordered) > terminalSpeciesTopCount {
+		ordered = ordered[:terminalSpeciesTopCount]
+	}
+	for rank, group := range ordered {
+		ref, refErr := parseQualifiedRefKey(group.key, 0, terminalSpeciesMax, true)
+		if refErr != nil {
+			return out, refErr
+		}
 		out.FavoriteSpecies = append(out.FavoriteSpecies, terminalSpeciesEntry{
-			FavoriteSpecies: group.id, Rank: rank + 1, Score: strconv.FormatInt(group.score, 10),
+			FavoriteSpecies: ref, Rank: rank + 1, Score: strconv.FormatInt(group.score, 10),
 		})
 	}
 	if out.FavoriteSpecies == nil {
@@ -304,19 +328,29 @@ func (s *Server) getTerminalRankings(w http.ResponseWriter, r *http.Request) {
 	if !s.normalAllowed(w, r, p) {
 		return
 	}
+	values, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		s.writeError(w, r, invalidRequest("query is malformed"))
+		return
+	}
+	competitionRuleset, rulesetErr := parseCompetitionRuleset(values)
+	if rulesetErr != nil {
+		s.writeError(w, r, rulesetErr)
+		return
+	}
 	week, hasWeek := terminalWeekFor(s.now())
 	if !hasWeek {
 		week = 0
 	}
 	selectedRecordIDs := terminalSelectedWeekRecordIDs(week)
-	current, err := s.terminalWeekStandings(r.Context(), week, selectedRecordIDs)
+	current, err := s.terminalWeekStandings(r.Context(), week, competitionRuleset, selectedRecordIDs)
 	if err != nil {
 		s.log.Error("read terminal rankings failed",
 			slog.String("request_id", requestIDFrom(r)), slog.String("error", err.Error()))
 		s.writeError(w, r, unavailableError())
 		return
 	}
-	previous, err := s.terminalWeekStandings(r.Context(), week-1, terminalSelectedWeekRecordIDs(week-1))
+	previous, err := s.terminalWeekStandings(r.Context(), week-1, competitionRuleset, terminalSelectedWeekRecordIDs(week-1))
 	if err != nil {
 		s.log.Error("read terminal previous rankings failed",
 			slog.String("request_id", requestIDFrom(r)), slog.String("error", err.Error()))
@@ -325,12 +359,13 @@ func (s *Server) getTerminalRankings(w http.ResponseWriter, r *http.Request) {
 	}
 	start, end := terminalWeekBounds(week)
 	s.writeJSON(w, r, http.StatusOK, terminalRankingsResponse{
-		Week:              strconv.FormatInt(week, 10),
-		WeekStart:         start.Format(time.RFC3339),
-		WeekEnd:           end.Format(time.RFC3339),
-		SelectedRecordIDs: selectedRecordIDs,
-		Standings:         current,
-		PreviousWeek:      previous,
+		CompetitionRuleset: competitionRuleset,
+		Week:               strconv.FormatInt(week, 10),
+		WeekStart:          start.Format(time.RFC3339),
+		WeekEnd:            end.Format(time.RFC3339),
+		SelectedRecordIDs:  selectedRecordIDs,
+		Standings:          current,
+		PreviousWeek:       previous,
 	})
 }
 
@@ -366,10 +401,21 @@ func (s *Server) submitTerminalRankings(w http.ResponseWriter, r *http.Request, 
 	}
 	var records []validatedRecord
 	if req.Profile == nil || req.TrainerType == nil || req.BirthMonth == nil ||
-		req.FavoriteSpecies == nil || req.Records == nil {
-		s.writeError(w, r, invalidRequest("profile, trainer_type, birth_month, favorite_species, and records are required"))
+		req.CompetitionRuleset == nil || req.FavoriteSpecies == nil || req.Records == nil {
+		s.writeError(w, r, invalidRequest("profile, trainer_type, birth_month, competition_ruleset, favorite_species, and records are required"))
 		return
 	}
+	if !validOnlineIdentifier(*req.CompetitionRuleset) {
+		s.writeError(w, r, invalidRequest("competition_ruleset is invalid"))
+		return
+	}
+	competitionRuleset := *req.CompetitionRuleset
+	favoriteSpecies, favoriteErr := validateQualifiedRef(req.FavoriteSpecies, 0, terminalSpeciesMax, true)
+	if favoriteErr != nil {
+		s.writeError(w, r, favoriteErr)
+		return
+	}
+	favoriteSpeciesKey := favoriteSpecies.key()
 	if _, profileErr := validatePublicTrainerProfileInput(req.Profile); profileErr != nil {
 		s.writeError(w, r, profileErr)
 		return
@@ -380,10 +426,6 @@ func (s *Server) submitTerminalRankings(w http.ResponseWriter, r *http.Request, 
 	}
 	if *req.BirthMonth < 1 || *req.BirthMonth > 12 {
 		s.writeError(w, r, invalidRequest("birth_month is out of range"))
-		return
-	}
-	if *req.FavoriteSpecies < 0 || *req.FavoriteSpecies > 493 {
-		s.writeError(w, r, invalidRequest("favorite_species is out of range"))
 		return
 	}
 	if len(req.Records) != 3 {
@@ -430,15 +472,16 @@ func (s *Server) submitTerminalRankings(w http.ResponseWriter, r *http.Request, 
 			}
 		}
 		var memberships int
-		var existingTrainer, existingMonth, existingSpecies int
+		var existingTrainer, existingMonth int
+		var existingSpecies string
 		err := tx.QueryRowContext(ctx,
-			`SELECT COUNT(*), COALESCE(MAX(trainer_type), 0), COALESCE(MAX(birth_month), 0), COALESCE(MAX(favorite_species), 0)
-			 FROM terminal_rankings WHERE account_id = ? AND week = ?`,
-			p.accountID, week).Scan(&memberships, &existingTrainer, &existingMonth, &existingSpecies)
+			`SELECT COUNT(*), COALESCE(MAX(trainer_type), 0), COALESCE(MAX(birth_month), 0), COALESCE(MAX(favorite_species), '')
+			 FROM terminal_rankings WHERE account_id = ? AND week = ? AND competition_ruleset = ?`,
+			p.accountID, week, competitionRuleset).Scan(&memberships, &existingTrainer, &existingMonth, &existingSpecies)
 		if err != nil {
 			return mutationReply{}, err
 		}
-		if memberships > 0 && (existingTrainer != *req.TrainerType || existingMonth != *req.BirthMonth || existingSpecies != *req.FavoriteSpecies) {
+		if memberships > 0 && (existingTrainer != *req.TrainerType || existingMonth != *req.BirthMonth || existingSpecies != favoriteSpeciesKey) {
 			return mutationReply{}, conflictError("ranking_group_changed", "ranking group membership is frozen for the week")
 		}
 		if memberships == 0 {
@@ -454,14 +497,14 @@ func (s *Server) submitTerminalRankings(w http.ResponseWriter, r *http.Request, 
 		for _, record := range records {
 			if _, execErr := tx.ExecContext(ctx,
 				`INSERT INTO terminal_rankings
-				 (account_id, week, record_id, trainer_type, birth_month, favorite_species, value, profile_json, updated_at)
-				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-				 ON CONFLICT (account_id, week, record_id) DO UPDATE SET
+				 (account_id, week, competition_ruleset, record_id, trainer_type, birth_month, favorite_species, value, profile_json, updated_at)
+				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				 ON CONFLICT (account_id, week, competition_ruleset, record_id) DO UPDATE SET
 				   value = MAX(terminal_rankings.value, excluded.value),
 				   profile_json = excluded.profile_json,
 				   updated_at = excluded.updated_at`,
-				p.accountID, week, record.recordID, *req.TrainerType, *req.BirthMonth,
-				*req.FavoriteSpecies, record.value, string(profileJSON), now); execErr != nil {
+				p.accountID, week, competitionRuleset, record.recordID, *req.TrainerType, *req.BirthMonth,
+				favoriteSpeciesKey, record.value, string(profileJSON), now); execErr != nil {
 				return mutationReply{}, execErr
 			}
 		}

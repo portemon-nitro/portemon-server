@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -44,12 +45,16 @@ func TestWifiTowerTeamValidation(t *testing.T) {
 		name string
 		body string
 	}{
-		{"rank zero", `{"challenge_id":"%s","game_id":"heartgold","rank":0,"room":1,"mode":"ranked"}`},
-		{"rank eleven", `{"challenge_id":"%s","game_id":"heartgold","rank":11,"room":1,"mode":"ranked"}`},
-		{"room zero", `{"challenge_id":"%s","game_id":"heartgold","rank":1,"room":0,"mode":"ranked"}`},
-		{"room fifty-one", `{"challenge_id":"%s","game_id":"heartgold","rank":1,"room":51,"mode":"ranked"}`},
-		{"unknown mode", `{"challenge_id":"%s","game_id":"heartgold","rank":1,"room":1,"mode":"ladder"}`},
-		{"unknown game", `{"challenge_id":"%s","game_id":"emerald","rank":1,"room":1,"mode":"ranked"}`},
+		{"rank zero", `{"challenge_id":"%s","game_id":"heartgold","rank":0,"room":1,"mode":"ranked","competition_ruleset":"gen4-retail@1","supported_capabilities":[]}`},
+		{"rank eleven", `{"challenge_id":"%s","game_id":"heartgold","rank":11,"room":1,"mode":"ranked","competition_ruleset":"gen4-retail@1","supported_capabilities":[]}`},
+		{"room zero", `{"challenge_id":"%s","game_id":"heartgold","rank":1,"room":0,"mode":"ranked","competition_ruleset":"gen4-retail@1","supported_capabilities":[]}`},
+		{"room fifty-one", `{"challenge_id":"%s","game_id":"heartgold","rank":1,"room":51,"mode":"ranked","competition_ruleset":"gen4-retail@1","supported_capabilities":[]}`},
+		{"unknown mode", `{"challenge_id":"%s","game_id":"heartgold","rank":1,"room":1,"mode":"ladder","competition_ruleset":"gen4-retail@1","supported_capabilities":[]}`},
+		{"unknown game", `{"challenge_id":"%s","game_id":"emerald","rank":1,"room":1,"mode":"ranked","competition_ruleset":"gen4-retail@1","supported_capabilities":[]}`},
+		{"missing ruleset", `{"challenge_id":"%s","game_id":"heartgold","rank":1,"room":1,"mode":"ranked","supported_capabilities":[]}`},
+		{"missing supported", `{"challenge_id":"%s","game_id":"heartgold","rank":1,"room":1,"mode":"ranked","competition_ruleset":"gen4-retail@1"}`},
+		{"null supported", `{"challenge_id":"%s","game_id":"heartgold","rank":1,"room":1,"mode":"ranked","competition_ruleset":"gen4-retail@1","supported_capabilities":null}`},
+		{"unsorted supported", `{"challenge_id":"%s","game_id":"heartgold","rank":1,"room":1,"mode":"ranked","competition_ruleset":"gen4-retail@1","supported_capabilities":["species.gen9@1","species.gen5@1"]}`},
 	} {
 		challengeID := uuidpkg.New().String()
 		status, data := towerPost(t, h, alice.DeviceToken, "/v1/playthroughs/"+playthroughID+"/wifi-tower/challenges",
@@ -125,7 +130,7 @@ func TestWifiTowerTeamValidation(t *testing.T) {
 		name   string
 		mutate func(body map[string]any)
 	}{
-		{"wrong team schema", func(b map[string]any) { b["team"].(map[string]any)["schema"] = "gen4-tower-team-v2" }},
+		{"wrong team schema", func(b map[string]any) { b["team"].(map[string]any)["schema"] = "gen4-tower-team-v1" }},
 		{"two mons", func(b map[string]any) {
 			team := b["team"].(map[string]any)
 			team["mons"] = team["mons"].([]any)[:2]
@@ -134,20 +139,45 @@ func TestWifiTowerTeamValidation(t *testing.T) {
 			team := b["team"].(map[string]any)
 			team["mons"] = append(team["mons"].([]any), towerMon(151, "Extra"))
 		}},
-		{"species zero", func(b map[string]any) { monAt(b, 0)["species"] = 0 }},
-		{"species 494", func(b map[string]any) { monAt(b, 0)["species"] = 494 }},
-		{"duplicate species", func(b map[string]any) { monAt(b, 1)["species"] = 25 }},
+		{"species zero", func(b map[string]any) { monAt(b, 0)["species"] = qualifiedRefWire("gen4", "0") }},
+		{"species 494", func(b map[string]any) { monAt(b, 0)["species"] = qualifiedRefWire("gen4", "494") }},
+		{"duplicate species", func(b map[string]any) { monAt(b, 1)["species"] = qualifiedRefWire("gen4", "25") }},
+		{"bare species integer", func(b map[string]any) { monAt(b, 0)["species"] = 25 }},
+		{"species namespace undeclared", func(b map[string]any) {
+			monAt(b, 0)["species"] = qualifiedRefWire("species.gen5@1", "494")
+		}},
+		{"form 32", func(b map[string]any) { monAt(b, 0)["form"] = qualifiedRefWire("gen4", "32") }},
+		{"ability missing", func(b map[string]any) { delete(monAt(b, 0), "ability") }},
+		{"ability zero", func(b map[string]any) { monAt(b, 0)["ability"] = qualifiedRefWire("gen4", "0") }},
+		{"phrase namespace undeclared", func(b map[string]any) {
+			monAt(b, 0)["intro_phrase_id"] = qualifiedRefWire("phrases.gen5@1", "7")
+		}},
+		{"required capabilities missing", func(b map[string]any) {
+			delete(b["team"].(map[string]any), "required_capabilities")
+		}},
+		{"required capabilities unsorted", func(b map[string]any) {
+			b["team"].(map[string]any)["required_capabilities"] = []any{"species.gen9@1", "species.gen5@1"}
+		}},
 		{"level 49", func(b map[string]any) { monAt(b, 0)["level"] = 49 }},
-		{"no moves", func(b map[string]any) { monAt(b, 0)["moves"] = []any{0, 0, 0, 0} }},
-		{"three move slots", func(b map[string]any) { monAt(b, 0)["moves"] = []any{84, 0, 0} }},
-		{"move after an unused slot", func(b map[string]any) { monAt(b, 0)["moves"] = []any{84, 0, 33, 0} }},
-		{"duplicate held items", func(b map[string]any) { monAt(b, 0)["held_item"] = 200; monAt(b, 1)["held_item"] = 200 }},
+		{"no moves", func(b map[string]any) {
+			monAt(b, 0)["moves"] = []any{qualifiedRefWire("gen4", "0"), qualifiedRefWire("gen4", "0"), qualifiedRefWire("gen4", "0"), qualifiedRefWire("gen4", "0")}
+		}},
+		{"three move slots", func(b map[string]any) {
+			monAt(b, 0)["moves"] = []any{qualifiedRefWire("gen4", "84"), qualifiedRefWire("gen4", "0"), qualifiedRefWire("gen4", "0")}
+		}},
+		{"move after an unused slot", func(b map[string]any) {
+			monAt(b, 0)["moves"] = []any{qualifiedRefWire("gen4", "84"), qualifiedRefWire("gen4", "0"), qualifiedRefWire("gen4", "33"), qualifiedRefWire("gen4", "0")}
+		}},
+		{"duplicate held items", func(b map[string]any) {
+			monAt(b, 0)["held_item"] = qualifiedRefWire("gen4", "200")
+			monAt(b, 1)["held_item"] = qualifiedRefWire("gen4", "200")
+		}},
 		{"nature 25", func(b map[string]any) { monAt(b, 0)["nature"] = 25 }},
 		{"iv 32", func(b map[string]any) { monAt(b, 0)["ivs"] = []any{32, 31, 31, 31, 31, 31} }},
 		{"five ivs", func(b map[string]any) { monAt(b, 0)["ivs"] = []any{31, 31, 31, 31, 31} }},
 		{"ev 256", func(b map[string]any) { monAt(b, 0)["evs"] = []any{256, 0, 0, 0, 0, 0} }},
 		{"ev sum 511", func(b map[string]any) { monAt(b, 0)["evs"] = []any{255, 255, 1, 0, 0, 0} }},
-		{"ability slot 2", func(b map[string]any) { monAt(b, 0)["ability_slot"] = 2 }},
+		{"ability slot 256", func(b map[string]any) { monAt(b, 0)["ability_slot"] = 256 }},
 		{"friendship 256", func(b map[string]any) { monAt(b, 0)["friendship"] = 256 }},
 		{"unknown gender", func(b map[string]any) { monAt(b, 0)["gender"] = "other" }},
 		{"control in nickname", func(b map[string]any) { monAt(b, 0)["nickname"] = "Bad\u0001Name" }},
@@ -307,6 +337,29 @@ func TestWifiTowerQuotaReserveAndTeamCap(t *testing.T) {
 	}
 }
 
+// Publishing a team in one rank slot must not delete the same
+// publisher's team in a different rank slot of the same room and
+// pool: the slot is (ruleset, rank, room).
+func TestWifiTowerPublishReplacesOnlySameRankSlot(t *testing.T) {
+	dir := t.TempDir()
+	h := startSvc(t, dir, nil)
+	defer h.stop()
+	installGiftClock(h, giftEpoch.Add(5*time.Hour))
+	dave := mustCreateAccount(t, h, "SlotDave", "tower-slot-dave-phone")
+	playthroughID := uuidpkg.New().String()
+	// A seven-win publish at rank 1 advances the rank to 2; its
+	// team stays published in the rank-1 slot.
+	firstTeam := towerPublish(t, h, dave, playthroughID, "DaveTrainer", 1, 1, 7, [3]int{25, 133, 150})
+	secondTeam := towerPublish(t, h, dave, playthroughID, "DaveTrainer", 2, 1, 3, [3]int{25, 133, 150})
+	ids := towerTeamIDs(t, h, dave.AccountID)
+	if !ids[firstTeam] {
+		t.Fatalf("rank-2 publication in the same room deleted the rank-1 team %q", firstTeam)
+	}
+	if !ids[secondTeam] {
+		t.Fatalf("rank-2 publication did not retain its own team %q", secondTeam)
+	}
+}
+
 func TestWifiTowerConcurrentCreationAndTerminalRace(t *testing.T) {
 	dir := t.TempDir()
 	h := startSvc(t, dir, nil)
@@ -428,7 +481,7 @@ func TestWifiTowerLeaderCapAndNoFabrication(t *testing.T) {
 	ownerRef := moderationOwnViewOf(t, h, owner.DeviceToken).ReportRef
 	ctx := context.Background()
 	profileJSON := fmt.Sprintf(`{"game_id":"heartgold","trainer_name":"Leader","avatar_id":"avatar-01","language":"eng","country":1,"region":2,"report_ref":%q}`, ownerRef)
-	teamJSON := `{"schema":"gen4-tower-team-v1","mons":[]}`
+	teamJSON := `{"schema":"gen4-tower-team-v2","required_capabilities":[],"mons":[]}`
 	for room := 1; room <= 31; room++ {
 		pt := uuidpkg.New().String()
 		if _, err := h.db.ExecContext(ctx,
@@ -437,8 +490,8 @@ func TestWifiTowerLeaderCapAndNoFabrication(t *testing.T) {
 			t.Fatal(err)
 		}
 		if _, err := h.db.ExecContext(ctx,
-			`INSERT INTO tower_teams (id, owner_account_id, playthrough_id, rank, room, profile_json, team_json, team_sha256, wins, created_at, expires_at)
-			 VALUES (?, ?, ?, 1, ?, ?, ?, ?, 7, ?, ?)`,
+			`INSERT INTO tower_teams (id, owner_account_id, playthrough_id, competition_ruleset, required_capabilities_json, rank, room, profile_json, team_json, team_sha256, wins, created_at, expires_at)
+			 VALUES (?, ?, ?, 'gen4-retail@1', '[]', 1, ?, ?, ?, ?, 7, ?, ?)`,
 			uuidpkg.New().String(), owner.AccountID, pt, room,
 			profileJSON, teamJSON, strings.Repeat("0", 64), int64(room), time.Now().Unix()+86400); err != nil {
 			t.Fatal(err)
@@ -447,7 +500,7 @@ func TestWifiTowerLeaderCapAndNoFabrication(t *testing.T) {
 
 	// Thirty-one populated rooms; the public leader list never
 	// exceeds thirty, and an unpopulated rank fabricates nothing.
-	status, data := towerGet(t, h, owner.DeviceToken, "/v1/wifi-tower/leaders?rank=1")
+	status, data := towerGet(t, h, owner.DeviceToken, "/v1/wifi-tower/leaders?rank=1&competition_ruleset=gen4-retail@1&capabilities=")
 	expectStatus(t, "leaders over thirty-one rooms", status, http.StatusOK, data)
 	leaders := towerEntries(t, "leaders over thirty-one rooms", data)
 	if len(leaders) != 30 {
@@ -470,12 +523,12 @@ func TestWifiTowerLeaderCapAndNoFabrication(t *testing.T) {
 			t.Fatalf("room %d leader carries no report_ref", room)
 		}
 	}
-	status, data = towerGet(t, h, owner.DeviceToken, "/v1/wifi-tower/leaders?rank=10")
+	status, data = towerGet(t, h, owner.DeviceToken, "/v1/wifi-tower/leaders?rank=10&competition_ruleset=gen4-retail@1&capabilities=")
 	expectStatus(t, "leaders of an empty rank", status, http.StatusOK, data)
 	if leaders := towerEntries(t, "leaders of an empty rank", data); len(leaders) != 0 {
 		t.Fatalf("empty rank leaders = %d entries, want none fabricated", len(leaders))
 	}
-	status, data = towerGet(t, h, owner.DeviceToken, "/v1/wifi-tower/rooms?rank=1")
+	status, data = towerGet(t, h, owner.DeviceToken, "/v1/wifi-tower/rooms?rank=1&competition_ruleset=gen4-retail@1&capabilities=")
 	expectStatus(t, "rooms over thirty-one populated rooms", status, http.StatusOK, data)
 	total := int64(0)
 	for room := int64(1); room <= 50; room++ {
@@ -534,7 +587,7 @@ func TestWifiTowerProtocolFixtures(t *testing.T) {
 	if oldRank != 1 || newRank != 2 || teamID == "" {
 		t.Fatalf("fixture result = %d -> %d team %q, want 1 -> 2 with a published team", oldRank, newRank, teamID)
 	}
-	status, data = towerGet(t, h, alice.DeviceToken, "/v1/wifi-tower/leaders?rank=1")
+	status, data = towerGet(t, h, alice.DeviceToken, "/v1/wifi-tower/leaders?rank=1&competition_ruleset=gen4-retail@1&capabilities=")
 	expectStatus(t, "leaders after fixture publication", status, http.StatusOK, data)
 	leader := towerLeaderForRoom(towerEntries(t, "leaders after fixture publication", data), 1)
 	if leader == nil {
@@ -542,5 +595,165 @@ func TestWifiTowerProtocolFixtures(t *testing.T) {
 	}
 	if ref := terminalReportRef(leader); ref != aliceRef {
 		t.Fatalf("fixture leader report_ref = %q, want the publisher %q", ref, aliceRef)
+	}
+}
+
+// Same numeric token in different namespaces is a different
+// resource: a team may hold species.gen5@1:494 beside
+// species.gen9@1:494 and held items from two vocabularies with
+// the same token, while capability matching stays exact and
+// case-sensitive in rooms, leaders, and challenge selection.
+func TestWifiTowerQualifiedNamespacesCoexistAndCaseSensitiveSelection(t *testing.T) {
+	dir := t.TempDir()
+	h := startSvc(t, dir, nil)
+	installGiftClock(h, giftEpoch.Add(9*time.Hour))
+	alice := mustCreateAccount(t, h, "CaseAlice", "case-alice-phone")
+	bob := mustCreateAccount(t, h, "CaseBob", "case-bob-phone")
+
+	required := []string{"items.gen5@1", "items.gen9@1", "species.gen5@1", "species.gen9@1"}
+	mon0 := towerQualifiedMonRaw("species.gen5@1", "494", "Alpha", 25)
+	mon0["held_item"] = qualifiedRefWire("items.gen5@1", "200")
+	mon1 := towerQualifiedMonRaw("species.gen9@1", "494", "Bravo", 26)
+	mon1["held_item"] = qualifiedRefWire("items.gen9@1", "200")
+	mon2 := towerQualifiedMonRaw("gen4", "25", "Charlie", 27)
+	team := towerQualifiedTeamRaw([]map[string]any{mon0, mon1, mon2}, required)
+	teamID := towerPublishQualified(t, h, bob, uuidpkg.New().String(), "BobTrainer", 1, 1, 7, towerDefaultRule, required, team)
+
+	exactCaps := "items.gen5@1,items.gen9@1,species.gen5@1,species.gen9@1"
+	status, data := towerGet(t, h, alice.DeviceToken, "/v1/wifi-tower/rooms?rank=1&competition_ruleset="+towerDefaultRule+"&capabilities="+exactCaps)
+	expectStatus(t, "rooms with exact capabilities", status, http.StatusOK, data)
+	if count, _ := towerRoomCount(t, "exact-capability rooms", data, 1); count != 1 {
+		t.Fatalf("room 1 count with exact capabilities = %d, want the published team", count)
+	}
+	wrongCaseCaps := "Species.gen5@1,items.gen5@1,items.gen9@1,species.gen9@1"
+	status, data = towerGet(t, h, alice.DeviceToken, "/v1/wifi-tower/rooms?rank=1&competition_ruleset="+towerDefaultRule+"&capabilities="+wrongCaseCaps)
+	expectStatus(t, "rooms with case-mismatched capabilities", status, http.StatusOK, data)
+	if count, _ := towerRoomCount(t, "case-mismatched rooms", data, 1); count != 0 {
+		t.Fatalf("room 1 count with case-mismatched capabilities = %d, want zero (matching is case-exact)", count)
+	}
+
+	status, data = towerGet(t, h, alice.DeviceToken, "/v1/wifi-tower/leaders?rank=1&competition_ruleset="+towerDefaultRule+"&capabilities="+exactCaps)
+	expectStatus(t, "leaders with exact capabilities", status, http.StatusOK, data)
+	leader := towerLeaderForRoom(towerEntries(t, "exact-capability leaders", data), 1)
+	if leader == nil {
+		t.Fatalf("room 1 leader missing: %s", data)
+	}
+	if got := towerEntryTeamID(leader); got != teamID {
+		t.Fatalf("leader team = %q, want %q", got, teamID)
+	}
+	assertQualifiedRefList(t, "leader species", leader["species"], [][2]string{{"species.gen5@1", "494"}, {"species.gen9@1", "494"}, {"gen4", "25"}})
+
+	alicePT := uuidpkg.New().String()
+	challengeID := uuidpkg.New().String()
+	status, data = towerPost(t, h, alice.DeviceToken, "/v1/playthroughs/"+alicePT+"/wifi-tower/challenges",
+		towerCreateQualifiedBody(t, challengeID, 1, 1, "ranked", towerDefaultRule, required), challengeID)
+	expectStatus(t, "create challenge with exact support", status, http.StatusCreated, data)
+	if published := towerPublishedIDs(towerEntries(t, "exact-support challenge", data)); len(published) != 1 || !published[teamID] {
+		t.Fatalf("exact-support challenge published = %v, want only %q", published, teamID)
+	}
+
+	otherPT := uuidpkg.New().String()
+	otherID := uuidpkg.New().String()
+	status, data = towerPost(t, h, alice.DeviceToken, "/v1/playthroughs/"+otherPT+"/wifi-tower/challenges",
+		towerCreateQualifiedBody(t, otherID, 1, 1, "ranked", towerDefaultRule, []string{"Species.gen5@1", "items.gen5@1", "items.gen9@1", "species.gen9@1"}), otherID)
+	expectStatus(t, "create challenge with case-mismatched support", status, http.StatusCreated, data)
+	if published := towerPublishedIDs(towerEntries(t, "case-mismatched challenge", data)); len(published) != 0 {
+		t.Fatalf("case-mismatched challenge published = %v, want no published teams (all samples)", published)
+	}
+}
+
+// The largest legal qualified team (maximum-length namespaces,
+// tokens, names, and phrase references on every monster) fits
+// the team bound, and seven copies of it beside a near-maximum
+// support set fit the frozen snapshot bound.
+func TestWifiTowerLargestQualifiedTeamAndFrozenSnapshotFit(t *testing.T) {
+	namespace := func(kind string) string {
+		name := kind
+		for len(name) < 96 {
+			name += "a"
+		}
+		return name
+	}
+	token := strings.Repeat("a", 64)
+	ref := func(kind string) map[string]any {
+		return qualifiedRefWire(namespace(kind), token)
+	}
+	requiredSet := map[string]bool{}
+	mons := make([]map[string]any, 0, 3)
+	for i := 0; i < 3; i++ {
+		mon := towerQualifiedMonRaw("gen4", "25", strings.Repeat("n", 32), i)
+		mon["ot_name"] = strings.Repeat("o", 32)
+		for _, kind := range []string{"species", "form", "moves", "held", "ability", "phrase"} {
+			requiredSet[namespace(fmt.Sprintf("%s%d", kind, i))] = true
+		}
+		mon["species"] = ref(fmt.Sprintf("species%d", i))
+		mon["form"] = ref(fmt.Sprintf("form%d", i))
+		move := ref(fmt.Sprintf("moves%d", i))
+		mon["moves"] = []any{move, move, move, move}
+		mon["held_item"] = ref(fmt.Sprintf("held%d", i))
+		mon["ability"] = ref(fmt.Sprintf("ability%d", i))
+		phrase := ref(fmt.Sprintf("phrase%d", i))
+		mon["intro_phrase_id"] = phrase
+		mon["win_phrase_id"] = phrase
+		mon["loss_phrase_id"] = phrase
+		mons = append(mons, mon)
+	}
+	required := make([]string, 0, len(requiredSet))
+	for name := range requiredSet {
+		required = append(required, name)
+	}
+	slices.Sort(required)
+	teamRaw := towerQualifiedTeamRaw(mons, required)
+	rawTeam, err := json.Marshal(teamRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var teamInput towerTeamInput
+	if err := json.Unmarshal(rawTeam, &teamInput, json.RejectUnknownMembers(true)); err != nil {
+		t.Fatal(err)
+	}
+	team, err := validateTowerTeam(&teamInput)
+	if err != nil {
+		t.Fatalf("largest qualified team rejected: %v", err)
+	}
+	teamBytes, err := json.Marshal(team)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(teamBytes) > towerTeamMaxBytes {
+		t.Fatalf("largest qualified team = %d bytes, want within %d", len(teamBytes), towerTeamMaxBytes)
+	}
+
+	support := append([]string(nil), required...)
+	for i := 0; ; i++ {
+		candidate := append(append([]string(nil), support...), fmt.Sprintf("zfiller%04d@1", i))
+		slices.Sort(candidate)
+		if _, err := validateCapabilitySet(candidate, maxCapabilities); err != nil {
+			break
+		}
+		support = candidate
+	}
+	profile := publicTrainerProfile{
+		GameID: "heartgold", TrainerName: strings.Repeat("t", 32), AvatarID: strings.Repeat("a", 32),
+		Language: "eng", Country: 233, Region: 255, ReportRef: strings.Repeat("b", 32),
+	}
+	teamSHA := strings.Repeat("0", 64)
+	entries := make([]towerRoomEntry, 0, 7)
+	for i := 0; i < 7; i++ {
+		id := uuidpkg.New().String()
+		teamCopy := team
+		profileCopy := profile
+		entries = append(entries, towerRoomEntry{
+			Kind: "published", TeamID: &id, Profile: &profileCopy, Team: &teamCopy, TeamSHA256: &teamSHA,
+		})
+	}
+	frozenBytes, err := json.Marshal(towerFrozenEntries{
+		CompetitionRuleset: towerDefaultRule, SupportedCapabilities: support, Entries: entries,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(frozenBytes) > towerSnapshotMaxBytes {
+		t.Fatalf("largest frozen snapshot = %d bytes, want within %d", len(frozenBytes), towerSnapshotMaxBytes)
 	}
 }

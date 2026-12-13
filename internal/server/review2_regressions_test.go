@@ -104,11 +104,12 @@ func TestRankingRetryAfterWeekRolloverReplaysAcknowledgement(t *testing.T) {
 			wire[i] = map[string]any{"record_id": records[i], "value": values[i]}
 		}
 		body, err := json.Marshal(map[string]any{
-			"profile":          terminalProfile("RetryTrainer", 1, 2),
-			"trainer_type":     1,
-			"birth_month":      1,
-			"favorite_species": 25,
-			"records":          wire,
+			"profile":             terminalProfile("RetryTrainer", 1, 2),
+			"trainer_type":        1,
+			"birth_month":         1,
+			"competition_ruleset": "gen4-retail@1",
+			"favorite_species":    qualifiedRefWire("gen4", "25"),
+			"records":             wire,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -271,7 +272,7 @@ func TestTowerLeadersReleaseConnectionBeforeResponseWrite(t *testing.T) {
 	owner := mustCreateAccount(t, h, "LeaderOwner", "leader-owner-phone")
 	ctx := context.Background()
 	profileJSON := `{"game_id":"heartgold","trainer_name":"Leader","avatar_id":"avatar-01","language":"eng","country":1,"region":2,"report_ref":"x"}`
-	teamJSON := `{"schema":"gen4-tower-team-v1","mons":[]}`
+	teamJSON := `{"schema":"gen4-tower-team-v2","required_capabilities":[],"mons":[]}`
 	// 31 rooms with a winner each, plus a second (later) winning
 	// team in room 1 that must not displace the earliest.
 	for room := 1; room <= 31; room++ {
@@ -282,8 +283,8 @@ func TestTowerLeadersReleaseConnectionBeforeResponseWrite(t *testing.T) {
 			t.Fatal(err)
 		}
 		if _, err := h.db.ExecContext(ctx,
-			`INSERT INTO tower_teams (id, owner_account_id, playthrough_id, rank, room, profile_json, team_json, team_sha256, wins, created_at, expires_at)
-			 VALUES (?, ?, ?, 1, ?, ?, ?, ?, 7, ?, ?)`,
+			`INSERT INTO tower_teams (id, owner_account_id, playthrough_id, competition_ruleset, required_capabilities_json, rank, room, profile_json, team_json, team_sha256, wins, created_at, expires_at)
+			 VALUES (?, ?, ?, 'gen4-retail@1', '[]', 1, ?, ?, ?, ?, 7, ?, ?)`,
 			uuidpkg.New().String(), owner.AccountID, pt, room,
 			profileJSON, teamJSON, strings.Repeat("0", 64), int64(room), time.Now().Unix()+86400); err != nil {
 			t.Fatal(err)
@@ -292,7 +293,7 @@ func TestTowerLeadersReleaseConnectionBeforeResponseWrite(t *testing.T) {
 
 	writer := newBlockingResponseWriter()
 	defer writer.unblock()
-	req := httptest.NewRequest(http.MethodGet, "/v1/wifi-tower/leaders?rank=1", nil)
+	req := httptest.NewRequest(http.MethodGet, "/v1/wifi-tower/leaders?rank=1&competition_ruleset=gen4-retail@1&capabilities=", nil)
 	req.Header.Set("Authorization", "Bearer "+owner.DeviceToken)
 	req.Header.Set("X-Portemon-Recovery-Epoch", h.epoch)
 	done := make(chan struct{})
@@ -327,7 +328,7 @@ func TestTowerLeadersReleaseConnectionBeforeResponseWrite(t *testing.T) {
 	if writer.status != http.StatusOK {
 		t.Fatalf("leaders status = %d, want 200", writer.status)
 	}
-	status, data := towerGet(t, h, owner.DeviceToken, "/v1/wifi-tower/leaders?rank=1")
+	status, data := towerGet(t, h, owner.DeviceToken, "/v1/wifi-tower/leaders?rank=1&competition_ruleset=gen4-retail@1&capabilities=")
 	expectStatus(t, "leaders after release", status, http.StatusOK, data)
 	obj := giftDecodeObject(t, data)
 	leaders, _ := obj["leaders"].([]any)

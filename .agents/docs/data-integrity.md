@@ -303,7 +303,34 @@ configured total item budget (`PORTEMON_STORAGE_BUDGET_ITEMS`).
   hides the team from selection, counts, and leaders but never
   rewrites a downloaded snapshot, and an old-epoch open
   challenge after restore is indeterminate until explicitly
-  abandoned.
+  abandoned. Competitive records are partitioned by the
+  declared `competition_ruleset`: rank rows key on
+  (account, playthrough, ruleset), published teams occupy one
+  slot per (account, playthrough, ruleset, rank, room) but
+  still charge the account-wide twenty-team cap across every
+  pool, and exactly one challenge stays open per playthrough
+  across all pools. Candidate, room-count, and leader
+  selection filter by exact ruleset and by the subset
+  predicate over each team's stored `required_capabilities`
+  projection (a bounded canonical JSON column written from
+  the one validated team object, at most 128 entries) in SQL
+  before the candidate bound, grouping, or window —
+  incompatible teams are never loaded or counted. The frozen
+  snapshot row stores the canonical object binding ruleset,
+  frozen supported set, and entries, and its digest commits
+  to exactly those bytes: reads verify digest and pool before
+  serving, a result's optional publication must fit the
+  frozen support set (409 otherwise, no mutation), and no
+  current capability check ever gates replay, abandon, or
+  expiry. Weekly ranking rows likewise key on (account,
+  week, ruleset, record) with the favorite species stored as
+  its canonical qualified key, so group sums never conflate
+  namespaces or pools. The cutover to this schema (final
+  schema version 14) applied only while the accounts table
+  was empty and refuses a populated pre-release database
+  with rollback, recreating only the empty competitive
+  tables; a populated disposable database is recreated
+  explicitly with `init` rather than upgraded in place.
 - **Physical reserve.** The same admission predicate charges
   worst-case growth headroom against a 32 MiB free-space floor
   for *every* persistent-growth path: new accounts/devices and

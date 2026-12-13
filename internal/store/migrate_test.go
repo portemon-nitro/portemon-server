@@ -192,8 +192,8 @@ func TestContentCapabilitiesMigrationEmptyUpgradeAndPopulatedRefusal(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(migrations) != 13 {
-		t.Fatalf("embedded migrations = %d, want 13", len(migrations))
+	if len(migrations) != 14 {
+		t.Fatalf("embedded migrations = %d, want 14", len(migrations))
 	}
 	prefix := migrations[:10]
 
@@ -266,8 +266,8 @@ func TestContentCapabilitiesMigrationEmptyUpgradeAndPopulatedRefusal(t *testing.
 	if err := migrateFS(ctx, empty, migrations); err != nil {
 		t.Fatalf("migrate empty prefix through capability column: %v", err)
 	}
-	if got := ledgerCount(t, empty); got != 13 {
-		t.Fatalf("ledger entries after empty upgrade = %d, want 13", got)
+	if got := ledgerCount(t, empty); got != 14 {
+		t.Fatalf("ledger entries after empty upgrade = %d, want 14", got)
 	}
 	if !hasCapabilitiesColumn(t, empty) {
 		t.Fatal("capability column missing after empty upgrade")
@@ -367,8 +367,8 @@ func TestQualifiedTradesMigrationEmptyUpgradePopulatedRefusalAndChecks(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(migrations) != 13 {
-		t.Fatalf("embedded migrations = %d, want 13", len(migrations))
+	if len(migrations) != 14 {
+		t.Fatalf("embedded migrations = %d, want 14", len(migrations))
 	}
 	prefix11 := migrations[:11]
 
@@ -442,8 +442,8 @@ func TestQualifiedTradesMigrationEmptyUpgradePopulatedRefusalAndChecks(t *testin
 	if err := migrateFS(ctx, empty, migrations); err != nil {
 		t.Fatalf("migrate empty prefix11 through qualified trades: %v", err)
 	}
-	if got := ledgerCount(t, empty); got != 13 {
-		t.Fatalf("ledger entries after empty upgrade = %d, want 13", got)
+	if got := ledgerCount(t, empty); got != 14 {
+		t.Fatalf("ledger entries after empty upgrade = %d, want 14", got)
 	}
 	for table, column := range map[string]string{
 		"trade_participants": "mon_requirements_json",
@@ -608,8 +608,8 @@ func TestQualifiedTerminalMigrationEmptyUpgradePopulatedRefusalAndChecks(t *test
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(migrations) != 13 {
-		t.Fatalf("embedded migrations = %d, want 13", len(migrations))
+	if len(migrations) != 14 {
+		t.Fatalf("embedded migrations = %d, want 14", len(migrations))
 	}
 	prefix12 := migrations[:12]
 	ledgerCount := func(t *testing.T, db *sql.DB) int {
@@ -677,8 +677,8 @@ func TestQualifiedTerminalMigrationEmptyUpgradePopulatedRefusalAndChecks(t *test
 	if err := migrateFS(ctx, empty, migrations); err != nil {
 		t.Fatalf("migrate empty prefix12 through qualified terminal: %v", err)
 	}
-	if got := ledgerCount(t, empty); got != 13 {
-		t.Fatalf("ledger entries after empty upgrade = %d, want 13", got)
+	if got := ledgerCount(t, empty); got != 14 {
+		t.Fatalf("ledger entries after empty upgrade = %d, want 14", got)
 	}
 	for _, column := range []string{"wallpaper", "species", "backdrop", "compatibility_json"} {
 		if !hasColumn(t, empty, "terminal_publications", column) {
@@ -809,5 +809,334 @@ func TestQualifiedTerminalMigrationEmptyUpgradePopulatedRefusalAndChecks(t *test
 	}
 	if fkViolations != 0 {
 		t.Fatalf("foreign key violations after upgrade and seeds = %d, want 0", fkViolations)
+	}
+}
+
+// TestCompetitivePoolsMigrationEmptyUpgradePopulatedRefusalAndChecks
+// proves the final competitive-pool migration applies to an
+// empty schema-13 database and to a fresh database, refuses a
+// populated database with rollback (data and ledger intact),
+// and guards the pool keys and requirement projection in schema.
+func TestCompetitivePoolsMigrationEmptyUpgradePopulatedRefusalAndChecks(t *testing.T) {
+	ctx := context.Background()
+	migrations, err := currentMigrations()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(migrations) != 14 {
+		t.Fatalf("embedded migrations = %d, want 14", len(migrations))
+	}
+	prefix13 := migrations[:13]
+	ledgerCount := func(t *testing.T, db *sql.DB) int {
+		t.Helper()
+		var count int
+		if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM schema_migrations").Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+		return count
+	}
+	hasColumn := func(t *testing.T, db *sql.DB, table, column string) bool {
+		t.Helper()
+		rows, err := db.QueryContext(ctx, "PRAGMA table_info("+table+")")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = rows.Close() }()
+		for rows.Next() {
+			var cid int
+			var name, typ string
+			var notNull, pk int
+			var defaultValue sql.NullString
+			if err := rows.Scan(&cid, &name, &typ, &notNull, &defaultValue, &pk); err != nil {
+				t.Fatal(err)
+			}
+			if name == column {
+				return true
+			}
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		return false
+	}
+	pkColumns := func(t *testing.T, db *sql.DB, table string) []string {
+		t.Helper()
+		rows, err := db.QueryContext(ctx, "PRAGMA table_info("+table+")")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = rows.Close() }()
+		type col struct {
+			pos  int
+			name string
+		}
+		var cols []col
+		for rows.Next() {
+			var cid, notNull, pk int
+			var name, typ string
+			var defaultValue sql.NullString
+			if err := rows.Scan(&cid, &name, &typ, &notNull, &defaultValue, &pk); err != nil {
+				t.Fatal(err)
+			}
+			if pk > 0 {
+				cols = append(cols, col{pos: pk, name: name})
+			}
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		// Positions arrive in table order; sort by PK position.
+		for i := 0; i < len(cols); i++ {
+			for j := i + 1; j < len(cols); j++ {
+				if cols[j].pos < cols[i].pos {
+					cols[i], cols[j] = cols[j], cols[i]
+				}
+			}
+		}
+		names := make([]string, len(cols))
+		for i, c := range cols {
+			names[i] = c.name
+		}
+		return names
+	}
+
+	// Populated refusal at schema 13: nothing is applied and
+	// the existing account survives untouched.
+	populated := openEmptyTestDB(t)
+	if err := migrateFS(ctx, populated, prefix13); err != nil {
+		t.Fatalf("migrate prefix13 on populated candidate: %v", err)
+	}
+	if _, err := populated.ExecContext(ctx,
+		"INSERT INTO accounts (id, display_name, friend_code, recovery_hash, created_at) VALUES ('account-one', 'Fixture', '000000000001', zeroblob(32), 1)"); err != nil {
+		t.Fatalf("insert account: %v", err)
+	}
+	if err := migrateFS(ctx, populated, migrations); err == nil {
+		t.Fatal("migrate with an existing account succeeded, want refusal")
+	}
+	if got := ledgerCount(t, populated); got != 13 {
+		t.Fatalf("ledger entries after refusal = %d, want 13", got)
+	}
+	for table, column := range map[string]string{
+		"tower_ranks": "competition_ruleset", "tower_teams": "required_capabilities_json",
+		"terminal_rankings": "competition_ruleset",
+	} {
+		if hasColumn(t, populated, table, column) {
+			t.Fatalf("column %s.%s exists after refused migration", table, column)
+		}
+	}
+	var accounts int
+	if err := populated.QueryRowContext(ctx, "SELECT COUNT(*) FROM accounts").Scan(&accounts); err != nil {
+		t.Fatal(err)
+	}
+	if accounts != 1 {
+		t.Fatalf("accounts after refusal = %d, want the seeded row preserved", accounts)
+	}
+
+	// Empty upgrade from schema 13, and a fresh full migration,
+	// both land on the final schema with sound foreign keys.
+	empty := openEmptyTestDB(t)
+	if err := migrateFS(ctx, empty, prefix13); err != nil {
+		t.Fatalf("migrate prefix13 on empty candidate: %v", err)
+	}
+	if err := migrateFS(ctx, empty, migrations); err != nil {
+		t.Fatalf("migrate empty prefix13 through competitive pools: %v", err)
+	}
+	if got := ledgerCount(t, empty); got != 14 {
+		t.Fatalf("ledger entries after empty upgrade = %d, want 14", got)
+	}
+	fresh := openEmptyTestDB(t)
+	if err := migrateFS(ctx, fresh, migrations); err != nil {
+		t.Fatalf("migrate fresh database through competitive pools: %v", err)
+	}
+	if got := ledgerCount(t, fresh); got != 14 {
+		t.Fatalf("ledger entries on fresh database = %d, want 14", got)
+	}
+	for _, db := range []*sql.DB{empty, fresh} {
+		for _, tableColumn := range [][2]string{
+			{"tower_ranks", "competition_ruleset"},
+			{"tower_challenges", "competition_ruleset"},
+			{"tower_teams", "competition_ruleset"},
+			{"tower_teams", "required_capabilities_json"},
+			{"terminal_rankings", "competition_ruleset"},
+		} {
+			if !hasColumn(t, db, tableColumn[0], tableColumn[1]) {
+				t.Fatalf("column %s.%s missing after upgrade", tableColumn[0], tableColumn[1])
+			}
+		}
+		var fkViolations int
+		if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM pragma_foreign_key_check").Scan(&fkViolations); err != nil {
+			t.Fatal(err)
+		}
+		if fkViolations != 0 {
+			t.Fatalf("foreign key violations after upgrade = %d, want 0", fkViolations)
+		}
+	}
+	if got := strings.Join(pkColumns(t, empty, "tower_ranks"), ","); got != "account_id,playthrough_id,competition_ruleset" {
+		t.Fatalf("tower_ranks primary key = %s, want account_id,playthrough_id,competition_ruleset", got)
+	}
+	if got := strings.Join(pkColumns(t, empty, "terminal_rankings"), ","); got != "account_id,week,competition_ruleset,record_id" {
+		t.Fatalf("terminal_rankings primary key = %s, want account_id,week,competition_ruleset,record_id", got)
+	}
+	// The single-open challenge guard still spans pools: some
+	// index on the challenges table keys account, playthrough,
+	// and the open state together (with no pool column).
+	indexRows, err := empty.QueryContext(ctx,
+		"SELECT sql FROM sqlite_master WHERE type = 'index' AND tbl_name = 'tower_challenges' AND sql IS NOT NULL")
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundOneOpen := false
+	for indexRows.Next() {
+		var indexSQL string
+		if err := indexRows.Scan(&indexSQL); err != nil {
+			_ = indexRows.Close()
+			t.Fatal(err)
+		}
+		if strings.Contains(indexSQL, "account_id") && strings.Contains(indexSQL, "playthrough_id") && strings.Contains(indexSQL, "state") && !strings.Contains(indexSQL, "competition_ruleset") {
+			foundOneOpen = true
+		}
+	}
+	if err := indexRows.Err(); err != nil {
+		_ = indexRows.Close()
+		t.Fatal(err)
+	}
+	_ = indexRows.Close()
+	if !foundOneOpen {
+		t.Fatal("no cross-pool one-open challenge index keyed by account, playthrough, and state")
+	}
+
+	seed := `
+		INSERT INTO accounts (id, display_name, friend_code, recovery_hash, created_at)
+		VALUES ('account-one', 'Fixture', '000000000001', zeroblob(32), 1);
+		INSERT INTO devices (id, account_id, name, token_hash, issued_epoch, created_at)
+		VALUES ('device-one', 'account-one', 'fixture-device', zeroblob(32), 'epoch', 1);
+		INSERT INTO playthroughs (account_id, playthrough_id) VALUES ('account-one', 'save-one');`
+	if _, err := empty.ExecContext(ctx, seed); err != nil {
+		t.Fatalf("seed identity chain: %v", err)
+	}
+	insertRank := func(rule string) error {
+		_, err := empty.ExecContext(ctx,
+			"INSERT INTO tower_ranks (account_id, playthrough_id, competition_ruleset, rank, updated_at) VALUES ('account-one', 'save-one', ?, 1, 1)", rule)
+		return err
+	}
+	if err := insertRank("gen4-retail@1"); err != nil {
+		t.Fatalf("insert first pool rank: %v", err)
+	}
+	if err := insertRank("custom-rules@1"); err != nil {
+		t.Fatalf("insert second pool rank for the same playthrough: %v", err)
+	}
+	if err := insertRank("gen4-retail@1"); err == nil {
+		t.Fatal("duplicate pool rank was accepted, want primary-key refusal")
+	}
+	insertTeam := func(id, caps string) error {
+		_, err := empty.ExecContext(ctx,
+			`INSERT INTO tower_teams (id, owner_account_id, playthrough_id, rank, room, competition_ruleset, required_capabilities_json, profile_json, team_json, team_sha256, wins, created_at, expires_at)
+			 VALUES (?, 'account-one', 'save-one', 1, 1, 'gen4-retail@1', ?, '{}', '{}', ?, 3, 1, 2)`,
+			id, caps, strings.Repeat("0", 64))
+		return err
+	}
+	if err := insertTeam("team-base", `[]`); err != nil {
+		t.Fatalf("insert base team: %v", err)
+	}
+	if err := insertTeam("team-custom", `["species.gen5@1"]`); err == nil {
+		// A second row in the same slot and pool must conflict;
+		// a different pool would be required to coexist.
+		t.Fatal("second team in the same pool slot was accepted, want unique refusal")
+	}
+	for _, bad := range []string{`not-json`, `{"capability":"species.gen5@1"}`} {
+		if err := insertTeam("team-bad", bad); err == nil {
+			t.Errorf("team with %s requirements was accepted, want CHECK refusal", bad)
+		}
+	}
+	insertRanking := func(rule, favorite string) error {
+		_, err := empty.ExecContext(ctx,
+			`INSERT INTO terminal_rankings (account_id, week, competition_ruleset, record_id, trainer_type, birth_month, favorite_species, value, profile_json, updated_at)
+			 VALUES ('account-one', 0, ?, 1, 1, 1, ?, 7, '{}', 1)`, rule, favorite)
+		return err
+	}
+	if err := insertRanking("gen4-retail@1", "species.gen5@1:494"); err != nil {
+		t.Fatalf("insert qualified ranking: %v", err)
+	}
+	if err := insertRanking("custom-rules@1", "species.gen9@1:494"); err != nil {
+		t.Fatalf("insert ranking in a second pool: %v", err)
+	}
+	if err := insertRanking("gen4-retail@1", "gen4:25"); err == nil {
+		t.Fatal("duplicate pool ranking was accepted, want primary-key refusal")
+	}
+	if err := insertRanking("other-rules@1", "ab"); err == nil {
+		t.Error("short favorite species key was accepted, want CHECK refusal")
+	}
+	var fkViolations int
+	if err := empty.QueryRowContext(ctx, "SELECT COUNT(*) FROM pragma_foreign_key_check").Scan(&fkViolations); err != nil {
+		t.Fatal(err)
+	}
+	if fkViolations != 0 {
+		t.Fatalf("foreign key violations after seeds = %d, want 0", fkViolations)
+	}
+}
+
+// TestCompetitivePoolsMigrationFromEmpty010Prefix proves the
+// whole 011-014 cutover chain applies to an empty schema-10
+// database, and that the final pool keys admit the same slot in
+// two pools while the requirement projection check refuses
+// malformed arrays in a fresh slot.
+func TestCompetitivePoolsMigrationFromEmpty010Prefix(t *testing.T) {
+	ctx := context.Background()
+	migrations, err := currentMigrations()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(migrations) != 14 {
+		t.Fatalf("embedded migrations = %d, want 14", len(migrations))
+	}
+	db := openEmptyTestDB(t)
+	if err := migrateFS(ctx, db, migrations[:10]); err != nil {
+		t.Fatalf("migrate prefix10 on empty candidate: %v", err)
+	}
+	if err := migrateFS(ctx, db, migrations); err != nil {
+		t.Fatalf("migrate empty prefix10 through competitive pools: %v", err)
+	}
+	var ledger int
+	if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM schema_migrations").Scan(&ledger); err != nil {
+		t.Fatal(err)
+	}
+	if ledger != 14 {
+		t.Fatalf("ledger entries after empty prefix10 upgrade = %d, want 14", ledger)
+	}
+	var fkViolations int
+	if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM pragma_foreign_key_check").Scan(&fkViolations); err != nil {
+		t.Fatal(err)
+	}
+	if fkViolations != 0 {
+		t.Fatalf("foreign key violations after prefix10 upgrade = %d, want 0", fkViolations)
+	}
+
+	seed := `
+		INSERT INTO accounts (id, display_name, friend_code, recovery_hash, created_at)
+		VALUES ('account-one', 'Fixture', '000000000001', zeroblob(32), 1);
+		INSERT INTO playthroughs (account_id, playthrough_id) VALUES ('account-one', 'save-one');`
+	if _, err := db.ExecContext(ctx, seed); err != nil {
+		t.Fatalf("seed identity chain: %v", err)
+	}
+	insertTeam := func(id, rule, caps string, room int) error {
+		_, err := db.ExecContext(ctx,
+			`INSERT INTO tower_teams (id, owner_account_id, playthrough_id, competition_ruleset, required_capabilities_json, rank, room, profile_json, team_json, team_sha256, wins, created_at, expires_at)
+			 VALUES (?, 'account-one', 'save-one', ?, ?, 1, ?, '{}', '{}', ?, 3, 1, 2)`,
+			id, rule, caps, room, strings.Repeat("0", 64))
+		return err
+	}
+	if err := insertTeam("team-a", "gen4-retail@1", `[]`, 7); err != nil {
+		t.Fatalf("insert first pool team: %v", err)
+	}
+	if err := insertTeam("team-b", "custom-rules@1", `[]`, 7); err != nil {
+		t.Fatalf("insert same slot in a second pool: %v", err)
+	}
+	if err := insertTeam("team-c", "gen4-retail@1", `[]`, 7); err == nil {
+		t.Fatal("third team in the same pool slot was accepted, want unique refusal")
+	}
+	for _, bad := range []string{`{}`, `["unterminated`, `123`} {
+		if err := insertTeam("team-bad", "other-rules@1", bad, 9); err == nil {
+			t.Errorf("team with requirements %s in a fresh slot was accepted, want CHECK refusal", bad)
+		}
 	}
 }

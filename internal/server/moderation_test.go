@@ -291,6 +291,31 @@ func buildSchemaFourFixture(t *testing.T, dir string, displayNames [2]string) (i
 	}); writeErr != nil {
 		t.Fatalf("complete fixture qualified terminal schema: %v", writeErr)
 	}
+	// The competitive-ruleset cutover carries the same refusal, so
+	// this fixture completes its schema step directly as well.
+	body014, readErr := os.ReadFile(filepath.Join("..", "store", "migrations", "014_competitive_rulesets.sql")) // #nosec G304 -- fixed fixture path inside the repository tree
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	sum014 := sha256.Sum256(body014)
+	ddl014 := make([]string, 0, len(body014))
+	for _, line := range strings.Split(string(body014), "\n") {
+		if strings.Contains(line, "capability_cutover_guard") {
+			continue
+		}
+		ddl014 = append(ddl014, line)
+	}
+	if writeErr := store.Write(ctx, db, func(tx *sql.Tx) error {
+		if _, execErr := tx.ExecContext(ctx, strings.Join(ddl014, "\n")); execErr != nil {
+			return execErr
+		}
+		_, execErr := tx.ExecContext(ctx,
+			"INSERT INTO schema_migrations (version, name, sha256, applied_at) VALUES (?, ?, ?, ?)",
+			14, "014_competitive_rulesets.sql", fmt.Sprintf("%x", sum014), time.Now().UTC().Format(time.RFC3339))
+		return execErr
+	}); writeErr != nil {
+		t.Fatalf("complete fixture competitive pools schema: %v", writeErr)
+	}
 	version, versionErr := store.SchemaVersion(ctx, db, false)
 	if versionErr != nil {
 		t.Fatalf("read fixture schema version: %v", versionErr)
@@ -397,8 +422,8 @@ func moderationDeviceCount(t *testing.T, db *sql.DB, accountID string) int {
 func TestModerationMigrationAttributionAndProjections(t *testing.T) {
 	dir := t.TempDir()
 	version, _, fixtures := buildSchemaFourFixture(t, dir, [2]string{"SameName", "SameName"})
-	if version != 13 {
-		t.Errorf("schema version after migrating the fixture = %d, want 13 with attribution, gift receipt, exchange, terminal, tower, attempt-generation, save-capability, qualified-trade, and qualified-terminal migrations", version)
+	if version != 14 {
+		t.Errorf("schema version after migrating the fixture = %d, want 14 with attribution, gift receipt, exchange, terminal, tower, attempt-generation, save-capability, qualified-trade, qualified-terminal, and competitive-ruleset migrations", version)
 	}
 	h := startSvc(t, dir, nil)
 

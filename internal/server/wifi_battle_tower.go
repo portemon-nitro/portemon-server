@@ -27,7 +27,7 @@ const (
 	towerChallengeRetention  = 90 * 86400
 )
 
-const towerTeamSchema = "gen4-tower-team-v1"
+const towerTeamSchema = "gen4-tower-team-v2"
 
 var towerGenders = map[string]bool{"male": true, "female": true, "genderless": true}
 
@@ -35,55 +35,59 @@ var towerGenders = map[string]bool{"male": true, "female": true, "genderless": t
 // Every field needed to reconstruct the local tower record is
 // carried explicitly; there are no opaque payload bytes.
 type towerMonRecord struct {
-	Species       int    `json:"species"`
-	Form          int    `json:"form"`
-	Level         int    `json:"level"`
-	Moves         []int  `json:"moves"`
-	HeldItem      int    `json:"held_item"`
-	Nature        int    `json:"nature"`
-	IVs           []int  `json:"ivs"`
-	EVs           []int  `json:"evs"`
-	AbilitySlot   int    `json:"ability_slot"`
-	Gender        string `json:"gender"`
-	Shiny         bool   `json:"shiny"`
-	Friendship    int    `json:"friendship"`
-	Nickname      string `json:"nickname"`
-	OTName        string `json:"ot_name"`
-	PID           int64  `json:"pid"`
-	TrainerID     int64  `json:"trainer_id"`
-	IntroPhraseID *int   `json:"intro_phrase_id,omitempty"`
-	WinPhraseID   *int   `json:"win_phrase_id,omitempty"`
-	LossPhraseID  *int   `json:"loss_phrase_id,omitempty"`
+	Species       qualifiedRef   `json:"species"`
+	Form          qualifiedRef   `json:"form"`
+	Level         int            `json:"level"`
+	Moves         []qualifiedRef `json:"moves"`
+	HeldItem      qualifiedRef   `json:"held_item"`
+	Nature        int            `json:"nature"`
+	IVs           []int          `json:"ivs"`
+	EVs           []int          `json:"evs"`
+	Ability       qualifiedRef   `json:"ability"`
+	AbilitySlot   int            `json:"ability_slot"`
+	Gender        string         `json:"gender"`
+	Shiny         bool           `json:"shiny"`
+	Friendship    int            `json:"friendship"`
+	Nickname      string         `json:"nickname"`
+	OTName        string         `json:"ot_name"`
+	PID           int64          `json:"pid"`
+	TrainerID     int64          `json:"trainer_id"`
+	IntroPhraseID *qualifiedRef  `json:"intro_phrase_id,omitempty"`
+	WinPhraseID   *qualifiedRef  `json:"win_phrase_id,omitempty"`
+	LossPhraseID  *qualifiedRef  `json:"loss_phrase_id,omitempty"`
 }
 
 type towerTeamRecord struct {
-	Schema string           `json:"schema"`
-	Mons   []towerMonRecord `json:"mons"`
+	Schema               string           `json:"schema"`
+	RequiredCapabilities []string         `json:"required_capabilities"`
+	Mons                 []towerMonRecord `json:"mons"`
 }
 
 type towerMonInput struct {
-	Species       *int    `json:"species"`
-	Form          *int    `json:"form"`
-	Level         *int    `json:"level"`
-	Moves         *[]int  `json:"moves"`
-	HeldItem      *int    `json:"held_item"`
-	Nature        *int    `json:"nature"`
-	IVs           *[]int  `json:"ivs"`
-	EVs           *[]int  `json:"evs"`
-	AbilitySlot   *int    `json:"ability_slot"`
-	Gender        *string `json:"gender"`
-	Shiny         *bool   `json:"shiny"`
-	Friendship    *int    `json:"friendship"`
-	Nickname      *string `json:"nickname"`
-	OTName        *string `json:"ot_name"`
-	PID           *int64  `json:"pid"`
-	TrainerID     *int64  `json:"trainer_id"`
-	IntroPhraseID *int    `json:"intro_phrase_id,omitempty"`
-	WinPhraseID   *int    `json:"win_phrase_id,omitempty"`
-	LossPhraseID  *int    `json:"loss_phrase_id,omitempty"`
+	Species       *qualifiedRefInput    `json:"species"`
+	Form          *qualifiedRefInput    `json:"form"`
+	Level         *int                  `json:"level"`
+	Moves         *[]*qualifiedRefInput `json:"moves"`
+	HeldItem      *qualifiedRefInput    `json:"held_item"`
+	Nature        *int                  `json:"nature"`
+	IVs           *[]int                `json:"ivs"`
+	EVs           *[]int                `json:"evs"`
+	Ability       *qualifiedRefInput    `json:"ability"`
+	AbilitySlot   *int                  `json:"ability_slot"`
+	Gender        *string               `json:"gender"`
+	Shiny         *bool                 `json:"shiny"`
+	Friendship    *int                  `json:"friendship"`
+	Nickname      *string               `json:"nickname"`
+	OTName        *string               `json:"ot_name"`
+	PID           *int64                `json:"pid"`
+	TrainerID     *int64                `json:"trainer_id"`
+	IntroPhraseID *qualifiedRefInput    `json:"intro_phrase_id,omitempty"`
+	WinPhraseID   *qualifiedRefInput    `json:"win_phrase_id,omitempty"`
+	LossPhraseID  *qualifiedRefInput    `json:"loss_phrase_id,omitempty"`
 }
 
 type towerTeamInput struct {
-	Schema *string          `json:"schema"`
-	Mons   []*towerMonInput `json:"mons"`
+	Schema               *string          `json:"schema"`
+	RequiredCapabilities []string         `json:"required_capabilities"`
+	Mons                 []*towerMonInput `json:"mons"`
 }

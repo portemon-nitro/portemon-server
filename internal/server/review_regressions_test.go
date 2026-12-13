@@ -1130,7 +1130,7 @@ func TestTowerCreateReplayBindsPlaythroughAndExactBytes(t *testing.T) {
 	}
 
 	// Reordered JSON members are different request bytes.
-	reordered := []byte(`{"mode":"ranked","room":1,"rank":1,"game_id":"heartgold","challenge_id":"` + challengeID + `"}`)
+	reordered := []byte(`{"mode":"ranked","room":1,"rank":1,"game_id":"heartgold","challenge_id":"` + challengeID + `","supported_capabilities":[],"competition_ruleset":"gen4-retail@1"}`)
 	status, data = towerPost(t, h, owner.DeviceToken, pathA, reordered, challengeID)
 	if status != http.StatusConflict || errorBodyOf(t, data).Code != "idempotency_conflict" {
 		t.Fatalf("reordered create replay = %d (%s), want 409 idempotency_conflict", status, data)

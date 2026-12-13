@@ -1160,35 +1160,43 @@ most 256 retained rows in total.
 
 ## Weekly rankings and location
 
-`GET /v1/terminal/rankings` returns the current UTC week (the
-same Monday anchor as the gift rotation), its three selected
-record identifiers, the current group standings, and last
-week's group results. The three records rotate deterministically
+`GET /v1/terminal/rankings?competition_ruleset=<id>` (the
+ruleset parameter is required, with no default) returns the
+current UTC week (the same Monday anchor as the gift
+rotation), its three selected record identifiers, the current
+group standings, and last week's group results, all scoped
+to that one competition pool. The three records rotate deterministically
 (`(week * 3) mod 71` over the supported record identifiers in
 ascending order) over the game's ranked-record list: records
 the game defines without a statistic are never selected. The
 record-to-statistic mapping is committed in
 `internal/server/terminal_records.go`. Standings are group
 totals only — trainer type (16 groups), birth month (12), and
-favorite species (top 20) — ordered by score descending then
-group identifier ascending, with zero-filled trainer-type and
-birth-month groups. There is no individual leaderboard, and the
+favorite species (top 20) — ordered by score descending, then
+by group identifier ascending (species groups tie-break by
+their canonical qualified key), with zero-filled trainer-type
+and birth-month groups. There is no individual leaderboard, and the
 aggregation is this service's documented adaptation rather than
 the original service's algorithm. Last week's results are
 computed on read, so banning a contributor changes visible
 totals there too.
 
 - `PUT /v1/terminal/rankings/{week}` with `{profile,
-  trainer_type (0-15), birth_month (1-12), favorite_species
-  (0-493; 0 is the egg/no-species sentinel and stands in no
-  species group), records: [{record_id, value}]}` submits the
-  week's three selected records exactly. `value` is a canonical
-  decimal uint32 string. The week must be the current week
+  trainer_type (0-15), birth_month (1-12),
+  competition_ruleset (required identifier),
+  favorite_species (a qualified reference; base ids 0..493,
+  where `gen4:0` is the egg/no-species sentinel and stands in
+  no species group), records: [{record_id, value}]}` submits
+  the week's three selected records exactly, inside the one
+  named competition pool. `value` is a canonical decimal
+  uint32 string. The week must be the current week
   (`409 ranking_week_changed` for any other, including closed
-  weeks). Group memberships freeze at the first submission for
-  the week (`409 ranking_group_changed` afterwards), and a
-  resubmission keeps the largest value per record, so one
-  account contributes at most once per record and week. Rows
+  weeks). Group memberships freeze at the first submission
+  for the week and pool (`409 ranking_group_changed`
+  afterwards), and a resubmission keeps the largest value per
+  record, so one account contributes at most once per record,
+  week, and pool; the same account may contribute
+  independently to a different pool. Rows
   charge one item each against the shared budgets; the
   current and three previous weeks are retained and older rows
   are removed by bounded cleanup.
@@ -1220,33 +1228,56 @@ a claim recorded against the frozen snapshot. `/v1/info` lists
 the challenge created in the same session).
 
 Ranks run 1..10 and each rank holds fifty virtual rooms
-(1..50); HeartGold and SoulSilver share one pool. A
-playthrough's rank starts at 1. The adapted rank policy is:
+(1..50); HeartGold and SoulSilver share one pool. Every
+competitive record is additionally partitioned by an explicit
+`competition_ruleset` identifier (1-96 characters, exact
+case): it keys the playthrough's rank row, the published-team
+slot, candidate selection, and room/leader visibility. It is
+an opaque comparable-pool label, not a hash of installed
+mods — clients must declare the same ruleset only when the
+rules, allowed competitive content, scoring, and sample data
+are genuinely comparable, and a different label otherwise
+(e.g. a mod that changes battle mechanics or the allowed
+roster); cosmetic or unused content does not split a pool.
+Base retail clients use the conventional label
+`gen4-retail@1`. A playthrough's rank starts at 1 in each pool. The adapted rank policy is:
 seven wins promote one rank (capped at 10), two or fewer wins
 demote one rank (floored at 1), and three to six wins keep the
 rank. This is this service's documented policy, not a
 reconstruction of any earlier service's ranking algorithm.
 
-- `GET /v1/playthroughs/{id}/wifi-tower` (Bearer) returns the
-  playthrough's current `rank` and `current_challenge_id`
-  (null when none is open). An identity that has never created
-  a challenge is `404`; the read creates nothing.
-- `GET /v1/wifi-tower/rooms?rank=N` returns all fifty rooms
-  with the count of eligible published teams in each.
-  `GET /v1/wifi-tower/leaders?rank=N` returns at most thirty
-  room leaders (wins = 7 only; earliest achieved wins a room,
-  then team id), each with room, rank, wins, team id, the
-  publisher's public trainer profile (its `report_ref` is the
-  only attribution), and the team's species list. An empty
-  rank returns no leaders; none are fabricated.
+- `GET /v1/playthroughs/{id}/wifi-tower?competition_ruleset=<id>`
+  (Bearer; the ruleset parameter is required) returns that
+  pool's `rank` and `current_challenge_id` (null when none is
+  open), plus `current_challenge_ruleset` naming the open
+  challenge's own pool when one exists in any pool. An
+  identity that has never created a challenge is `404`; the
+  read creates nothing. State is not content-filtered: it
+  takes no capability set, and an open challenge stays
+  discoverable (and abandonable) whichever pool is queried.
+- `GET /v1/wifi-tower/rooms?rank=N&competition_ruleset=<id>&capabilities=<set>`
+  and `GET /v1/wifi-tower/leaders?rank=N&competition_ruleset=<id>&capabilities=<set>`
+  both require the ruleset and one capability set (possibly
+  empty). Rooms returns all fifty rooms with the count of
+  eligible published teams the caller's set can interpret in
+  that pool. Leaders returns at most thirty room leaders
+  (wins = 7 only; earliest achieved wins a room, then team
+  id), each with room, rank, wins, team id, the publisher's
+  public trainer profile (its `report_ref` is the only
+  attribution), and the team's species as qualified
+  references in team order. Both responses carry the
+  `competition_ruleset`. An empty rank returns no leaders;
+  none are fabricated.
 - `POST /v1/playthroughs/{id}/wifi-tower/challenges`
-  `{challenge_id, game_id, rank, room, mode}` (Bearer + epoch;
+  `{challenge_id, game_id, rank, room, mode,
+  competition_ruleset, supported_capabilities}` (Bearer + epoch;
   `challenge_id` must equal the `Idempotency-Key`) freezes a
   challenge and returns `201`. `mode` is `ranked` or
   `practice`. A ranked creation must name the playthrough's
-  current rank (`409 tower_rank_changed` otherwise); practice
-  may name any rank and room. Only one challenge is open per
-  playthrough (`409 tower_challenge_active`). No cloud save
+  current rank in that pool (`409 tower_rank_changed`
+  otherwise); practice may name any rank and room. Only one
+  challenge is open per playthrough across every pool
+  (`409 tower_challenge_active`). No cloud save
   bytes are needed or read. The challenge row itself (owner,
   playthrough, exact request hash) is the whole replay
   binding -- no receipt row is stored -- for exactly its
@@ -1258,8 +1289,14 @@ reconstruction of any earlier service's ranking algorithm.
 - `POST /v1/wifi-tower/challenges/{id}/result`
   `{snapshot_sha256, wins, completed, publish, profile?, team?}`
   (Bearer + epoch + key) records the outcome once and returns
-  `{challenge_id, wins, old_rank, new_rank, published_team_id,
-  completed_at}`. `wins` is 0..7 and `completed` must be true.
+  `{challenge_id, competition_ruleset, wins, old_rank,
+  new_rank, published_team_id, completed_at}`; the pool is
+  the frozen challenge's own, never caller-supplied. `wins`
+  is 0..7 and `completed` must be true. A publishing team's
+  `required_capabilities` must be a subset of the support set
+  frozen at download, otherwise `409
+  content_capability_incompatible` with no mutation; a
+  non-publishing result needs no capabilities.
   With `publish: false`, `profile` and `team` must be absent;
   practice results never publish and never move rank. A
   publishing result must be ranked and carries the shared
@@ -1282,21 +1319,33 @@ reconstruction of any earlier service's ranking algorithm.
 Each frozen snapshot holds exactly seven ordered entries. A
 `published` entry is `{kind, team_id, profile, team,
 team_sha256}` copied from another account's eligible team in
-the requested room at download time; candidates are the newest
-teams in the room, deduplicated by publisher account (the
-requester's own teams and banned publishers' teams are
-excluded), ordered by a deterministic digest of the challenge
-and team ids, capped at seven. Remaining slots are `sample`
+the requested room at download time; candidates are the
+newest teams in the requested pool and room whose declared
+`required_capabilities` are a subset of the caller's
+`supported_capabilities` — the exact-pool and subset
+predicates apply in SQL before the candidate bound, so
+incompatible newer teams never crowd out older compatible
+ones — deduplicated by publisher account (the requester's
+own teams and banned publishers' teams are excluded),
+ordered by a deterministic digest of the challenge and team
+ids, capped at seven. Remaining slots are `sample`
 entries `{kind:"sample", sample_index}` using the lowest
 unused indices in 0..6. A sample index names the sample-room
 trainer at that position in the client's local sample data, in
 order; the server stores no sample team bytes and invents no
-human records to fill a sparse room. `snapshot_sha256` is the
-SHA-256 of the canonical entries array and never changes for a
-retained challenge: later publications, replacements, and
-publisher bans do not rewrite a frozen snapshot, although
-banned teams disappear from new downloads, room counts, and
-leader lists.
+human records to fill a sparse room. The challenge response
+carries `competition_ruleset` and the frozen
+`supported_capabilities`, and `snapshot_sha256` is the
+SHA-256 of the canonical frozen object
+`{competition_ruleset, supported_capabilities, entries}`
+held on the challenge row. It never changes for a retained
+challenge: later publications, replacements, publisher bans,
+or a client changing its local content set do not rewrite a
+frozen snapshot, although banned teams disappear from new
+downloads, room counts, and leader lists. A pruned snapshot
+keeps its ruleset, digest, and outcome summary, reports
+`snapshot_expired: true`, and omits both entries and
+`supported_capabilities`.
 
 An open challenge expires thirty days after creation; expiry
 frees the slot with no inferred result. Terminal snapshots are
@@ -1311,25 +1360,38 @@ An unknown, expired, or pruned-away challenge is never proof
 of a result (`404 tower_unknown`).
 
 A published tower team is
-`{schema:"gen4-tower-team-v1", mons:[...]}` with exactly three
-monsters. Each monster carries `species` (1..493, distinct
-across the team), `form`, `level` (exactly 50), `moves`
-(exactly four ids, zero only as trailing unused slots, at
-least one nonzero), `held_item` (distinct when nonzero),
-`nature` (0..24), `ivs` and `evs` (six each; IVs 0..31, EVs
-0..255 with a total of at most 510), `ability_slot` (0 or 1),
-`gender` (`male`, `female`, or `genderless`), `shiny`,
-`friendship` (0..255), `nickname` and `ot_name` (bounded
-display names, no controls), `pid` and `trainer_id` (uint32),
-and optional structured phrase ids (`intro_phrase_id`,
-`win_phrase_id`, `loss_phrase_id`). Teams are typed data only
+`{schema:"gen4-tower-team-v2", required_capabilities:[...],
+mons:[...]}` with exactly three monsters.
+`required_capabilities` is a sorted, distinct capability set
+(at most 128 entries, at most 4096 canonical bytes) declaring
+every non-base content vocabulary the team's references
+resolve through. Each monster carries qualified references
+(shared identity contract) for `species` (base 1..493;
+distinct by full qualified key, so the same numeric token in
+two namespaces may coexist), `form` (base sentinel `gen4:0`
+or 0..31), `moves` (exactly four; `gen4:0` only as trailing
+unused slots, at least one real move), `held_item`
+(`gen4:0` means none; distinct by full key when present),
+`ability` (a required qualified reference, base 1..65535)
+and optional structured phrase references
+(`intro_phrase_id`, `win_phrase_id`, `loss_phrase_id`; base
+0..65535), plus `level` (exactly 50), `nature` (0..24),
+`ivs` and `evs` (six each; IVs 0..31, EVs 0..255 with a total
+of at most 510), `ability_slot` (0..255; an index the client
+verifies against the resolved ability, not a content
+identity), `gender` (`male`, `female`, or `genderless`),
+`shiny`, `friendship` (0..255), `nickname` and `ot_name`
+(bounded display names, no controls), and `pid` and
+`trainer_id` (uint32). Every visible non-base namespace must
+appear in `required_capabilities`. Teams are typed data only
 — no opaque bytes. Publication happens only inside a ranked
-result: one active team per publisher, playthrough, rank, and
-room, at most twenty active teams per account (a new
-publication at the cap replaces the oldest own team in the
-same transaction), visible for ninety days. Teams are display
-and local-battle data, never collectible records; publishing
-moves no ownership and no trade sequence.
+result, under the frozen challenge's pool and support set:
+one active team per publisher, playthrough, pool, and room,
+at most twenty active teams per account across every pool
+(a new publication at the cap replaces the oldest own team
+in the same transaction), visible for ninety days. Teams are
+display and local-battle data, never collectible records;
+publishing moves no ownership and no trade sequence.
 
 Item charges (shared account and aggregate budgets): one item
 per rank row, per challenge row, and per published team row.

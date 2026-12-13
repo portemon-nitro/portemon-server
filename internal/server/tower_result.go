@@ -69,12 +69,13 @@ type towerResultRequest struct {
 }
 
 type towerResultResponse struct {
-	ChallengeID     string  `json:"challenge_id"`
-	Wins            int     `json:"wins"`
-	OldRank         int     `json:"old_rank"`
-	NewRank         int     `json:"new_rank"`
-	PublishedTeamID *string `json:"published_team_id"`
-	CompletedAt     string  `json:"completed_at"`
+	ChallengeID        string  `json:"challenge_id"`
+	CompetitionRuleset string  `json:"competition_ruleset"`
+	Wins               int     `json:"wins"`
+	OldRank            int     `json:"old_rank"`
+	NewRank            int     `json:"new_rank"`
+	PublishedTeamID    *string `json:"published_team_id"`
+	CompletedAt        string  `json:"completed_at"`
 }
 
 func towerRankAfterWins(rank, wins int) int {
@@ -225,7 +226,14 @@ func (s *Server) submitTowerResult(w http.ResponseWriter, r *http.Request, chall
 		if publish && ch.mode != "ranked" {
 			return mutationReply{}, invalidRequest("only a ranked result can publish a team")
 		}
-		currentRank, hasRank, rankErr := towerRankTx(ctx, tx, p.accountID, ch.playthroughID)
+		frozen, frozenErr := decodeTowerFrozenEntries(ch.snapshot, ch.snapshotSHA256, ch.competitionRuleset)
+		if frozenErr != nil {
+			return mutationReply{}, frozenErr
+		}
+		if publish && !capabilitiesContain(frozen.SupportedCapabilities, validatedTeam.RequiredCapabilities) {
+			return mutationReply{}, contentCapabilityIncompatibleError()
+		}
+		currentRank, hasRank, rankErr := towerRankTx(ctx, tx, p.accountID, ch.playthroughID, ch.competitionRuleset)
 		if rankErr != nil {
 			return mutationReply{}, rankErr
 		}
@@ -253,11 +261,16 @@ func (s *Server) submitTowerResult(w http.ResponseWriter, r *http.Request, chall
 			}
 			teamSum := sha256.Sum256(teamJSON)
 			teamID := uuid.New().String()
-			// One active team per publisher slot; the account cap
-			// replaces the oldest own team in the same transaction.
+			requiredJSON, reqErr := json.Marshal(validatedTeam.RequiredCapabilities)
+			if reqErr != nil {
+				return mutationReply{}, reqErr
+			}
+			// One active team per publisher slot in this pool;
+			// the account cap replaces the oldest own team in
+			// the same transaction across every pool.
 			if _, delErr := tx.ExecContext(ctx,
-				"DELETE FROM tower_teams WHERE owner_account_id = ? AND playthrough_id = ? AND rank = ? AND room = ?",
-				p.accountID, ch.playthroughID, ch.rank, ch.room); delErr != nil {
+				"DELETE FROM tower_teams WHERE owner_account_id = ? AND playthrough_id = ? AND competition_ruleset = ? AND rank = ? AND room = ?",
+				p.accountID, ch.playthroughID, ch.competitionRuleset, ch.rank, ch.room); delErr != nil {
 				return mutationReply{}, delErr
 			}
 			var activeTeams int
@@ -282,9 +295,9 @@ func (s *Server) submitTowerResult(w http.ResponseWriter, r *http.Request, chall
 			}
 			if _, insertErr := tx.ExecContext(ctx,
 				`INSERT INTO tower_teams
-				 (id, owner_account_id, playthrough_id, rank, room, profile_json, team_json, team_sha256, wins, created_at, expires_at)
-				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-				teamID, p.accountID, ch.playthroughID, ch.rank, ch.room, string(profileJSON), string(teamJSON),
+				 (id, owner_account_id, playthrough_id, competition_ruleset, required_capabilities_json, rank, room, profile_json, team_json, team_sha256, wins, created_at, expires_at)
+				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				teamID, p.accountID, ch.playthroughID, ch.competitionRuleset, string(requiredJSON), ch.rank, ch.room, string(profileJSON), string(teamJSON),
 				hex.EncodeToString(teamSum[:]), wins, now, now+towerTeamLifetime); insertErr != nil {
 				return mutationReply{}, insertErr
 			}
@@ -293,18 +306,18 @@ func (s *Server) submitTowerResult(w http.ResponseWriter, r *http.Request, chall
 		if ch.mode == "ranked" {
 			if !hasRank {
 				if _, insertErr := tx.ExecContext(ctx,
-					"INSERT INTO tower_ranks (account_id, playthrough_id, rank, updated_at) VALUES (?, ?, ?, ?)",
-					p.accountID, ch.playthroughID, newRank, now); insertErr != nil {
+					"INSERT INTO tower_ranks (account_id, playthrough_id, competition_ruleset, rank, updated_at) VALUES (?, ?, ?, ?, ?)",
+					p.accountID, ch.playthroughID, ch.competitionRuleset, newRank, now); insertErr != nil {
 					return mutationReply{}, insertErr
 				}
 			} else if _, updateErr := tx.ExecContext(ctx,
-				"UPDATE tower_ranks SET rank = ?, updated_at = ? WHERE account_id = ? AND playthrough_id = ?",
-				newRank, now, p.accountID, ch.playthroughID); updateErr != nil {
+				"UPDATE tower_ranks SET rank = ?, updated_at = ? WHERE account_id = ? AND playthrough_id = ? AND competition_ruleset = ?",
+				newRank, now, p.accountID, ch.playthroughID, ch.competitionRuleset); updateErr != nil {
 				return mutationReply{}, updateErr
 			}
 		}
 		result := towerResultResponse{
-			ChallengeID: ch.id, Wins: wins, OldRank: oldRank, NewRank: newRank,
+			ChallengeID: ch.id, CompetitionRuleset: ch.competitionRuleset, Wins: wins, OldRank: oldRank, NewRank: newRank,
 			PublishedTeamID: publishedTeamID, CompletedAt: formatUnix(now),
 		}
 		resultBody, encErr := encodeReply(result)

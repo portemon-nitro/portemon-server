@@ -3,5 +3,7 @@
   "game_id": "heartgold",
   "rank": 1,
   "room": 1,
-  "mode": "ranked"
+  "mode": "ranked",
+  "competition_ruleset": "gen4-retail@1",
+  "supported_capabilities": []
 }

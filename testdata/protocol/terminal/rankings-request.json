@@ -9,7 +9,10 @@
   },
   "trainer_type": 1,
   "birth_month": 1,
-  "favorite_species": 25,
+  "favorite_species": {
+    "namespace": "gen4",
+    "id": "25"
+  },
   "records": [
     {
       "record_id": 1,
@@ -23,5 +26,6 @@
       "record_id": 3,
       "value": "300"
     }
-  ]
+  ],
+  "competition_ruleset": "gen4-retail@1"
 }

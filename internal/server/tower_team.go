@@ -1,5 +1,9 @@
 package server
 
+func isBaseZeroRef(ref qualifiedRef) bool {
+	return ref.Namespace == "gen4" && ref.ID == "0"
+}
+
 func validateTowerTeam(in *towerTeamInput) (towerTeamRecord, error) {
 	var out towerTeamRecord
 	if in == nil {
@@ -12,66 +16,94 @@ func validateTowerTeam(in *towerTeamInput) (towerTeamRecord, error) {
 	if schema != towerTeamSchema {
 		return out, invalidRequest("team schema is not supported")
 	}
+	required, err := validateCapabilitySet(in.RequiredCapabilities, maxCapabilities)
+	if err != nil {
+		return out, err
+	}
 	if len(in.Mons) != 3 {
 		return out, invalidRequest("a tower team holds exactly three monsters")
 	}
 	out.Schema = towerTeamSchema
-	seenSpecies := map[int]bool{}
-	seenItems := map[int]bool{}
+	out.RequiredCapabilities = required
+	seenSpecies := map[string]bool{}
+	seenItems := map[string]bool{}
 	for _, mon := range in.Mons {
 		if mon == nil || mon.Species == nil || mon.Form == nil || mon.Level == nil || mon.Moves == nil ||
 			mon.HeldItem == nil || mon.Nature == nil || mon.IVs == nil || mon.EVs == nil ||
-			mon.AbilitySlot == nil || mon.Gender == nil || mon.Shiny == nil || mon.Friendship == nil ||
+			mon.Ability == nil || mon.AbilitySlot == nil || mon.Gender == nil || mon.Shiny == nil || mon.Friendship == nil ||
 			mon.Nickname == nil || mon.OTName == nil || mon.PID == nil || mon.TrainerID == nil {
 			return out, invalidRequest("all tower monster fields are required")
 		}
-		species, err := reqIntRange(mon.Species, terminalSpeciesMin, terminalSpeciesMax, "tower species is out of range")
+		species, err := validateQualifiedRef(mon.Species, terminalSpeciesMin, terminalSpeciesMax, false)
 		if err != nil {
 			return out, err
 		}
-		if seenSpecies[species] {
+		if err := requireRefCapability(species, required); err != nil {
+			return out, err
+		}
+		if seenSpecies[species.key()] {
 			return out, invalidRequest("tower species are duplicated")
 		}
-		seenSpecies[species] = true
-		form, err := reqIntRange(mon.Form, 0, 9999, "tower form is out of range")
+		seenSpecies[species.key()] = true
+		form, err := validateQualifiedRef(mon.Form, 0, 31, true)
 		if err != nil {
+			return out, err
+		}
+		if err := requireRefCapability(form, required); err != nil {
 			return out, err
 		}
 		level, err := reqIntRange(mon.Level, 50, 50, "tower monsters are level 50")
 		if err != nil {
 			return out, err
 		}
-		moves := *mon.Moves
-		if len(moves) != 4 {
+		moveInputs := *mon.Moves
+		if len(moveInputs) != 4 {
 			return out, invalidRequest("a tower monster holds exactly four move slots")
 		}
+		moves := make([]qualifiedRef, 0, 4)
 		seenUnused := false
 		nonzeroMoves := 0
-		for _, move := range moves {
-			if move < 0 || move > 65535 {
-				return out, invalidRequest("tower move id is out of range")
+		for _, moveIn := range moveInputs {
+			move, moveErr := validateQualifiedRef(moveIn, 0, 65535, true)
+			if moveErr != nil {
+				return out, moveErr
 			}
-			if move == 0 {
+			if err := requireRefCapability(move, required); err != nil {
+				return out, err
+			}
+			if isBaseZeroRef(move) {
 				seenUnused = true
+				moves = append(moves, move)
 				continue
 			}
 			if seenUnused {
 				return out, invalidRequest("tower moves after an unused slot are malformed")
 			}
 			nonzeroMoves++
+			moves = append(moves, move)
 		}
 		if nonzeroMoves == 0 {
 			return out, invalidRequest("a tower monster knows at least one move")
 		}
-		heldItem, err := reqIntRange(mon.HeldItem, 0, 65535, "tower held item is out of range")
+		heldItem, err := validateQualifiedRef(mon.HeldItem, 0, 65535, true)
 		if err != nil {
 			return out, err
 		}
-		if heldItem != 0 {
-			if seenItems[heldItem] {
+		if err := requireRefCapability(heldItem, required); err != nil {
+			return out, err
+		}
+		if !isBaseZeroRef(heldItem) {
+			if seenItems[heldItem.key()] {
 				return out, invalidRequest("tower held items are duplicated")
 			}
-			seenItems[heldItem] = true
+			seenItems[heldItem.key()] = true
+		}
+		ability, err := validateQualifiedRef(mon.Ability, 1, 65535, false)
+		if err != nil {
+			return out, err
+		}
+		if err := requireRefCapability(ability, required); err != nil {
+			return out, err
 		}
 		nature, err := reqIntRange(mon.Nature, 0, 24, "tower nature is out of range")
 		if err != nil {
@@ -100,7 +132,7 @@ func validateTowerTeam(in *towerTeamInput) (towerTeamRecord, error) {
 		if evSum > 510 {
 			return out, invalidRequest("tower EV total exceeds 510")
 		}
-		abilitySlot, err := reqIntRange(mon.AbilitySlot, 0, 1, "tower ability slot is out of range")
+		abilitySlot, err := reqIntRange(mon.AbilitySlot, 0, 255, "tower ability slot is out of range")
 		if err != nil {
 			return out, err
 		}
@@ -129,26 +161,39 @@ func validateTowerTeam(in *towerTeamInput) (towerTeamRecord, error) {
 		if *mon.PID < 0 || *mon.PID > 4294967295 || *mon.TrainerID < 0 || *mon.TrainerID > 4294967295 {
 			return out, invalidRequest("tower identifiers are out of range")
 		}
-		for _, phrase := range []*int{mon.IntroPhraseID, mon.WinPhraseID, mon.LossPhraseID} {
-			if phrase != nil && (*phrase < 0 || *phrase > 65535) {
-				return out, invalidRequest("tower phrase id is out of range")
+		clonePhrase := func(in *qualifiedRefInput) (*qualifiedRef, error) {
+			if in == nil {
+				return nil, nil
 			}
+			ref, refErr := validateQualifiedRef(in, 0, 65535, true)
+			if refErr != nil {
+				return nil, refErr
+			}
+			if err := requireRefCapability(ref, required); err != nil {
+				return nil, err
+			}
+			return &ref, nil
 		}
-		clonePhraseID := func(phrase *int) *int {
-			if phrase == nil {
-				return nil
-			}
-			value := *phrase
-			return &value
+		introPhrase, err := clonePhrase(mon.IntroPhraseID)
+		if err != nil {
+			return out, err
+		}
+		winPhrase, err := clonePhrase(mon.WinPhraseID)
+		if err != nil {
+			return out, err
+		}
+		lossPhrase, err := clonePhrase(mon.LossPhraseID)
+		if err != nil {
+			return out, err
 		}
 		out.Mons = append(out.Mons, towerMonRecord{
 			Species: species, Form: form, Level: level,
-			Moves: append([]int(nil), moves...), HeldItem: heldItem,
+			Moves: moves, HeldItem: heldItem,
 			Nature: nature, IVs: append([]int(nil), ivs...), EVs: append([]int(nil), evs...),
-			AbilitySlot: abilitySlot, Gender: gender, Shiny: *mon.Shiny,
+			Ability: ability, AbilitySlot: abilitySlot, Gender: gender, Shiny: *mon.Shiny,
 			Friendship: friendship, Nickname: nickname, OTName: otName,
 			PID: *mon.PID, TrainerID: *mon.TrainerID,
-			IntroPhraseID: clonePhraseID(mon.IntroPhraseID), WinPhraseID: clonePhraseID(mon.WinPhraseID), LossPhraseID: clonePhraseID(mon.LossPhraseID),
+			IntroPhraseID: introPhrase, WinPhraseID: winPhrase, LossPhraseID: lossPhrase,
 		})
 	}
 	return out, nil

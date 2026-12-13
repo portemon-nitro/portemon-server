@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"net/url"
 )
 
 func (s *Server) getTowerState(w http.ResponseWriter, r *http.Request, playthroughID string) {
@@ -20,9 +21,19 @@ func (s *Server) getTowerState(w http.ResponseWriter, r *http.Request, playthrou
 		s.writeError(w, r, invalidRequest("playthrough_id must be a canonical UUID"))
 		return
 	}
+	values, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		s.writeError(w, r, invalidRequest("query is malformed"))
+		return
+	}
+	competitionRuleset, rulesetErr := parseCompetitionRuleset(values)
+	if rulesetErr != nil {
+		s.writeError(w, r, rulesetErr)
+		return
+	}
 	ctx := r.Context()
 	var exists int
-	err := s.db.QueryRowContext(ctx,
+	err = s.db.QueryRowContext(ctx,
 		"SELECT COUNT(*) FROM playthroughs WHERE account_id = ? AND playthrough_id = ?",
 		p.accountID, playthroughID).Scan(&exists)
 	if err != nil {
@@ -36,8 +47,8 @@ func (s *Server) getTowerState(w http.ResponseWriter, r *http.Request, playthrou
 	}
 	rank := 1
 	err = s.db.QueryRowContext(ctx,
-		"SELECT rank FROM tower_ranks WHERE account_id = ? AND playthrough_id = ?",
-		p.accountID, playthroughID).Scan(&rank)
+		"SELECT rank FROM tower_ranks WHERE account_id = ? AND playthrough_id = ? AND competition_ruleset = ?",
+		p.accountID, playthroughID, competitionRuleset).Scan(&rank)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		s.log.Error("read tower rank failed", slog.String("request_id", requestIDFrom(r)), slog.String("error", err.Error()))
 		s.writeError(w, r, unavailableError())
@@ -50,29 +61,34 @@ func (s *Server) getTowerState(w http.ResponseWriter, r *http.Request, playthrou
 	// current (indeterminate) regardless of expiry, so its owner
 	// can always discover the ID that explicit abandon closes.
 	var current sql.NullString
+	var currentRuleset sql.NullString
 	err = s.db.QueryRowContext(ctx,
-		`SELECT id FROM tower_challenges
+		`SELECT id, competition_ruleset FROM tower_challenges
 		 WHERE account_id = ? AND playthrough_id = ? AND state = 'open'
 		   AND (creation_epoch <> ? OR expires_at > ?)
 		 ORDER BY created_at DESC LIMIT 1`,
-		p.accountID, playthroughID, s.meta.RecoveryEpoch, now).Scan(&current)
+		p.accountID, playthroughID, s.meta.RecoveryEpoch, now).Scan(&current, &currentRuleset)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		s.log.Error("read tower current challenge failed", slog.String("request_id", requestIDFrom(r)), slog.String("error", err.Error()))
 		s.writeError(w, r, unavailableError())
 		return
 	}
-	resp := towerStateResponse{PlaythroughID: playthroughID, Rank: rank}
+	resp := towerStateResponse{PlaythroughID: playthroughID, CompetitionRuleset: competitionRuleset, Rank: rank}
 	if current.Valid {
 		value := current.String
 		resp.CurrentChallengeID = &value
+		if currentRuleset.Valid {
+			ruleValue := currentRuleset.String
+			resp.CurrentChallengeRuleset = &ruleValue
+		}
 	}
 	s.writeJSON(w, r, http.StatusOK, resp)
 }
 
 // --- rooms and leaders ---
 
-func (s *Server) towerRankQuery(w http.ResponseWriter, r *http.Request) (int, bool) {
-	raw := r.URL.Query().Get("rank")
+func (s *Server) towerRankQuery(w http.ResponseWriter, r *http.Request, values url.Values) (int, bool) {
+	raw := values.Get("rank")
 	rank, ok := parseDecimalString(raw)
 	if !ok || rank < 1 || rank > 10 {
 		s.writeError(w, r, invalidRequest("rank must be an integer in 1..10"))
@@ -87,8 +103,9 @@ type towerRoomSummary struct {
 }
 
 type towerRoomsResponse struct {
-	Rank  int                `json:"rank"`
-	Rooms []towerRoomSummary `json:"rooms"`
+	Rank               int                `json:"rank"`
+	CompetitionRuleset string             `json:"competition_ruleset"`
+	Rooms              []towerRoomSummary `json:"rooms"`
 }
 
 func (s *Server) listTowerRooms(w http.ResponseWriter, r *http.Request) {
@@ -99,16 +116,39 @@ func (s *Server) listTowerRooms(w http.ResponseWriter, r *http.Request) {
 	if !s.normalAllowed(w, r, p) {
 		return
 	}
-	rank, ok := s.towerRankQuery(w, r)
+	values, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		s.writeError(w, r, invalidRequest("query is malformed"))
+		return
+	}
+	rank, ok := s.towerRankQuery(w, r, values)
 	if !ok {
+		return
+	}
+	competitionRuleset, rulesetErr := parseCompetitionRuleset(values)
+	if rulesetErr != nil {
+		s.writeError(w, r, rulesetErr)
+		return
+	}
+	supported, supportedErr := parseCapabilityQuery(values)
+	if supportedErr != nil {
+		s.writeError(w, r, supportedErr)
+		return
+	}
+	supportedJSON, jsonErr := json.Marshal(supported)
+	if jsonErr != nil {
+		s.writeError(w, r, unavailableError())
 		return
 	}
 	now := s.now().Unix()
 	rows, err := s.db.QueryContext(r.Context(),
 		`SELECT t.room, COUNT(*) FROM tower_teams t
 		 JOIN account_moderation m ON m.account_id = t.owner_account_id AND m.banned_at IS NULL
-		 WHERE t.rank = ? AND t.expires_at > ? GROUP BY t.room`,
-		rank, now)
+		 WHERE t.competition_ruleset = ? AND t.rank = ? AND t.expires_at > ?
+		 AND NOT EXISTS (SELECT 1 FROM json_each(t.required_capabilities_json) AS req
+		    WHERE NOT EXISTS (SELECT 1 FROM json_each(?) AS have WHERE have.value = req.value COLLATE BINARY))
+		 GROUP BY t.room`,
+		competitionRuleset, rank, now, string(supportedJSON))
 	if err != nil {
 		s.log.Error("list tower rooms failed", slog.String("request_id", requestIDFrom(r)), slog.String("error", err.Error()))
 		s.writeError(w, r, unavailableError())
@@ -135,7 +175,7 @@ func (s *Server) listTowerRooms(w http.ResponseWriter, r *http.Request) {
 	for _, summary := range summaries {
 		counts[summary.Room] = summary.TeamCount
 	}
-	resp := towerRoomsResponse{Rank: rank, Rooms: make([]towerRoomSummary, 0, 50)}
+	resp := towerRoomsResponse{Rank: rank, CompetitionRuleset: competitionRuleset, Rooms: make([]towerRoomSummary, 0, 50)}
 	for room := 1; room <= 50; room++ {
 		resp.Rooms = append(resp.Rooms, towerRoomSummary{Room: room, TeamCount: counts[room]})
 	}
@@ -148,12 +188,13 @@ type towerLeaderEntry struct {
 	Wins    int                  `json:"wins"`
 	TeamID  string               `json:"team_id"`
 	Profile publicTrainerProfile `json:"profile"`
-	Species []int                `json:"species"`
+	Species []qualifiedRef       `json:"species"`
 }
 
 type towerLeadersResponse struct {
-	Rank    int                `json:"rank"`
-	Leaders []towerLeaderEntry `json:"leaders"`
+	Rank               int                `json:"rank"`
+	CompetitionRuleset string             `json:"competition_ruleset"`
+	Leaders            []towerLeaderEntry `json:"leaders"`
 }
 
 func (s *Server) listTowerLeaders(w http.ResponseWriter, r *http.Request) {
@@ -164,8 +205,28 @@ func (s *Server) listTowerLeaders(w http.ResponseWriter, r *http.Request) {
 	if !s.normalAllowed(w, r, p) {
 		return
 	}
-	rank, ok := s.towerRankQuery(w, r)
+	values, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		s.writeError(w, r, invalidRequest("query is malformed"))
+		return
+	}
+	rank, ok := s.towerRankQuery(w, r, values)
 	if !ok {
+		return
+	}
+	competitionRuleset, rulesetErr := parseCompetitionRuleset(values)
+	if rulesetErr != nil {
+		s.writeError(w, r, rulesetErr)
+		return
+	}
+	supported, supportedErr := parseCapabilityQuery(values)
+	if supportedErr != nil {
+		s.writeError(w, r, supportedErr)
+		return
+	}
+	supportedJSON, jsonErr := json.Marshal(supported)
+	if jsonErr != nil {
+		s.writeError(w, r, unavailableError())
 		return
 	}
 	now := s.now().Unix()
@@ -179,9 +240,11 @@ func (s *Server) listTowerLeaders(w http.ResponseWriter, r *http.Request) {
 				ROW_NUMBER() OVER (PARTITION BY t.room ORDER BY t.created_at ASC, t.id ASC) AS rn
 			 FROM tower_teams t
 			 JOIN account_moderation m ON m.account_id = t.owner_account_id AND m.banned_at IS NULL
-			 WHERE t.rank = ? AND t.wins = 7 AND t.expires_at > ?)
+			 WHERE t.competition_ruleset = ? AND t.rank = ? AND t.wins = 7 AND t.expires_at > ?
+			 AND NOT EXISTS (SELECT 1 FROM json_each(t.required_capabilities_json) AS req
+			    WHERE NOT EXISTS (SELECT 1 FROM json_each(?) AS have WHERE have.value = req.value COLLATE BINARY)))
 		 WHERE rn = 1 ORDER BY room ASC LIMIT 30`,
-		rank, now)
+		competitionRuleset, rank, now, string(supportedJSON))
 	if err != nil {
 		s.log.Error("list tower leaders failed", slog.String("request_id", requestIDFrom(r)), slog.String("error", err.Error()))
 		s.writeError(w, r, unavailableError())
@@ -210,7 +273,7 @@ func (s *Server) listTowerLeaders(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, unavailableError())
 		return
 	}
-	resp := towerLeadersResponse{Rank: rank, Leaders: []towerLeaderEntry{}}
+	resp := towerLeadersResponse{Rank: rank, CompetitionRuleset: competitionRuleset, Leaders: []towerLeaderEntry{}}
 	for _, row := range leaderRows {
 		var profile publicTrainerProfile
 		if profileErr := json.Unmarshal([]byte(row.profileJSON), &profile, json.RejectUnknownMembers(true)); profileErr != nil {
@@ -224,7 +287,7 @@ func (s *Server) listTowerLeaders(w http.ResponseWriter, r *http.Request) {
 			s.writeError(w, r, unavailableError())
 			return
 		}
-		species := make([]int, 0, len(team.Mons))
+		species := make([]qualifiedRef, 0, len(team.Mons))
 		for _, mon := range team.Mons {
 			species = append(species, mon.Species)
 		}

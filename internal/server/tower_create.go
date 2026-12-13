@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json/v2"
 	"errors"
+	"fmt"
 	"net/http"
 	"sort"
 	"strings"
@@ -16,11 +17,13 @@ import (
 // --- challenge creation ---
 
 type towerCreateRequest struct {
-	ChallengeID *string `json:"challenge_id"`
-	GameID      *string `json:"game_id"`
-	Rank        *int    `json:"rank"`
-	Room        *int    `json:"room"`
-	Mode        *string `json:"mode"`
+	ChallengeID           *string  `json:"challenge_id"`
+	GameID                *string  `json:"game_id"`
+	Rank                  *int     `json:"rank"`
+	Room                  *int     `json:"room"`
+	Mode                  *string  `json:"mode"`
+	CompetitionRuleset    *string  `json:"competition_ruleset"`
+	SupportedCapabilities []string `json:"supported_capabilities"`
 }
 
 type towerCandidate struct {
@@ -32,14 +35,20 @@ type towerCandidate struct {
 	orderHash [32]byte
 }
 
-func towerCandidatesTx(ctx context.Context, tx *sql.Tx, challengeID, excludeAccount string, rank, room int, now int64) ([]towerCandidate, error) {
+func towerCandidatesTx(ctx context.Context, tx *sql.Tx, challengeID, excludeAccount string, rank, room int, now int64, competitionRuleset string, supported []string) ([]towerCandidate, error) {
+	supportedJSON, err := json.Marshal(supported)
+	if err != nil {
+		return nil, err
+	}
 	rows, err := tx.QueryContext(ctx,
 		`SELECT t.id, t.owner_account_id
 		 FROM tower_teams t
 		 JOIN account_moderation m ON m.account_id = t.owner_account_id AND m.banned_at IS NULL
-		 WHERE t.rank = ? AND t.room = ? AND t.expires_at > ? AND t.owner_account_id <> ?
+		 WHERE t.competition_ruleset = ? AND t.rank = ? AND t.room = ? AND t.expires_at > ? AND t.owner_account_id <> ?
+		 AND NOT EXISTS (SELECT 1 FROM json_each(t.required_capabilities_json) AS req
+		    WHERE NOT EXISTS (SELECT 1 FROM json_each(?) AS have WHERE have.value = req.value COLLATE BINARY))
 		 ORDER BY t.created_at DESC, t.id DESC LIMIT ?`,
-		rank, room, now, excludeAccount, towerCandidateBound)
+		competitionRuleset, rank, room, now, excludeAccount, string(supportedJSON), towerCandidateBound)
 	if err != nil {
 		return nil, err
 	}
@@ -84,13 +93,14 @@ func towerCandidatesTx(ctx context.Context, tx *sql.Tx, challengeID, excludeAcco
 		args[i] = cand.id
 	}
 	type teamDetail struct {
-		profileJSON string
-		teamJSON    string
-		teamSHA     string
+		profileJSON  string
+		teamJSON     string
+		teamSHA      string
+		requiredJSON string
 	}
 	detailByID := map[string]teamDetail{}
 	rows, err = tx.QueryContext(ctx,
-		"SELECT id, profile_json, team_json, team_sha256 FROM tower_teams WHERE id IN ("+
+		"SELECT id, profile_json, team_json, team_sha256, required_capabilities_json FROM tower_teams WHERE id IN ("+
 			strings.Join(marks, ",")+")", args...)
 	if err != nil {
 		return nil, err
@@ -98,7 +108,7 @@ func towerCandidatesTx(ctx context.Context, tx *sql.Tx, challengeID, excludeAcco
 	for rows.Next() {
 		var id string
 		var detail teamDetail
-		if scanErr := rows.Scan(&id, &detail.profileJSON, &detail.teamJSON, &detail.teamSHA); scanErr != nil {
+		if scanErr := rows.Scan(&id, &detail.profileJSON, &detail.teamJSON, &detail.teamSHA, &detail.requiredJSON); scanErr != nil {
 			_ = rows.Close()
 			return nil, scanErr
 		}
@@ -119,9 +129,29 @@ func towerCandidatesTx(ctx context.Context, tx *sql.Tx, challengeID, excludeAcco
 		if err := json.Unmarshal([]byte(detail.profileJSON), &candidates[i].profile, json.RejectUnknownMembers(true)); err != nil {
 			return nil, err
 		}
-		if err := json.Unmarshal([]byte(detail.teamJSON), &candidates[i].team, json.RejectUnknownMembers(true)); err != nil {
+		var teamInput towerTeamInput
+		if err := json.Unmarshal([]byte(detail.teamJSON), &teamInput, json.RejectUnknownMembers(true)); err != nil {
 			return nil, err
 		}
+		team, teamErr := validateTowerTeam(&teamInput)
+		if teamErr != nil {
+			return nil, teamErr
+		}
+		teamSum := sha256.Sum256([]byte(detail.teamJSON))
+		if hex.EncodeToString(teamSum[:]) != detail.teamSHA {
+			return nil, fmt.Errorf("stored tower team %s digest mismatch", candidates[i].id)
+		}
+		requiredJSON, reqErr := json.Marshal(team.RequiredCapabilities)
+		if reqErr != nil {
+			return nil, reqErr
+		}
+		if string(requiredJSON) != detail.requiredJSON {
+			return nil, fmt.Errorf("stored tower team %s capability projection mismatch", candidates[i].id)
+		}
+		if !capabilitiesContain(supported, team.RequiredCapabilities) {
+			return nil, fmt.Errorf("stored tower team %s violates its capability projection", candidates[i].id)
+		}
+		candidates[i].team = team
 		candidates[i].teamSHA = detail.teamSHA
 	}
 	return candidates, nil
@@ -152,8 +182,17 @@ func (s *Server) createTowerChallenge(w http.ResponseWriter, r *http.Request, pl
 		s.writeError(w, r, err)
 		return
 	}
-	if req.ChallengeID == nil || req.GameID == nil || req.Rank == nil || req.Room == nil || req.Mode == nil {
+	if req.ChallengeID == nil || req.GameID == nil || req.Rank == nil || req.Room == nil || req.Mode == nil || req.CompetitionRuleset == nil {
 		s.writeError(w, r, invalidRequest("all challenge fields are required"))
+		return
+	}
+	if !validOnlineIdentifier(*req.CompetitionRuleset) {
+		s.writeError(w, r, invalidRequest("competition_ruleset is invalid"))
+		return
+	}
+	supported, supportedErr := validateCapabilitySet(req.SupportedCapabilities, maxCapabilities)
+	if supportedErr != nil {
+		s.writeError(w, r, supportedErr)
 		return
 	}
 	if !canonicalUUID(*req.ChallengeID) {
@@ -181,6 +220,7 @@ func (s *Server) createTowerChallenge(w http.ResponseWriter, r *http.Request, pl
 	rank := *req.Rank
 	room := *req.Room
 	mode := *req.Mode
+	competitionRuleset := *req.CompetitionRuleset
 	// Request identity is the exact original body bytes, as for
 	// every other mutation: a retry with reordered JSON members
 	// is a different request, not a replay. Canonical encoding is
@@ -265,18 +305,18 @@ func (s *Server) createTowerChallenge(w http.ResponseWriter, r *http.Request, pl
 		if retainedCount >= towerMaxRetained {
 			return mutationReply{}, quotaError("tower challenge retention limit reached")
 		}
-		currentRank, hasRank, rankErr := towerRankTx(ctx, tx, p.accountID, playthroughID)
+		currentRank, hasRank, rankErr := towerRankTx(ctx, tx, p.accountID, playthroughID, competitionRuleset)
 		if rankErr != nil {
 			return mutationReply{}, rankErr
 		}
 		if mode == "ranked" && rank != currentRank {
 			return mutationReply{}, conflictError("tower_rank_changed", "ranked room does not match the current rank")
 		}
-		candidates, candErr := towerCandidatesTx(ctx, tx, challengeID, p.accountID, rank, room, now)
+		candidates, candErr := towerCandidatesTx(ctx, tx, challengeID, p.accountID, rank, room, now, competitionRuleset, supported)
 		if candErr != nil {
 			return mutationReply{}, candErr
 		}
-		snap := towerSnapshot{ChallengeID: challengeID, Rank: rank, Room: room, Mode: mode, Entries: []towerRoomEntry{}}
+		snap := towerSnapshot{ChallengeID: challengeID, Rank: rank, Room: room, Mode: mode, CompetitionRuleset: competitionRuleset, SupportedCapabilities: supported, Entries: []towerRoomEntry{}}
 		for _, cand := range candidates {
 			teamID := cand.id
 			profile := cand.profile
@@ -290,7 +330,7 @@ func (s *Server) createTowerChallenge(w http.ResponseWriter, r *http.Request, pl
 			index := sample
 			snap.Entries = append(snap.Entries, towerRoomEntry{Kind: "sample", SampleIndex: &index})
 		}
-		snapshotBytes, encErr := json.Marshal(snap.Entries)
+		snapshotBytes, encErr := json.Marshal(towerFrozenEntries{CompetitionRuleset: competitionRuleset, SupportedCapabilities: supported, Entries: snap.Entries})
 		if encErr != nil {
 			return mutationReply{}, encErr
 		}
@@ -305,19 +345,19 @@ func (s *Server) createTowerChallenge(w http.ResponseWriter, r *http.Request, pl
 		}
 		if !hasRank {
 			if _, insertErr := tx.ExecContext(ctx,
-				"INSERT INTO tower_ranks (account_id, playthrough_id, rank, updated_at) VALUES (?, ?, 1, ?)",
-				p.accountID, playthroughID, now); insertErr != nil {
+				"INSERT INTO tower_ranks (account_id, playthrough_id, competition_ruleset, rank, updated_at) VALUES (?, ?, ?, 1, ?)",
+				p.accountID, playthroughID, competitionRuleset, now); insertErr != nil {
 				return mutationReply{}, insertErr
 			}
 		}
 		expiresAt := now + towerChallengeLifetime
 		if _, insertErr := tx.ExecContext(ctx,
 			`INSERT INTO tower_challenges
-			 (id, account_id, playthrough_id, creation_epoch, rank, room, mode, state, request_hash,
+			 (id, account_id, playthrough_id, competition_ruleset, creation_epoch, rank, room, mode, state, request_hash,
 			  snapshot, snapshot_sha256, created_at, expires_at, terminal_at, result_json, result_sha256,
 			  result_hash, result_key, published_team_id)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, NULL)`,
-			challengeID, p.accountID, playthroughID, s.meta.RecoveryEpoch, rank, room, mode,
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, NULL)`,
+			challengeID, p.accountID, playthroughID, competitionRuleset, s.meta.RecoveryEpoch, rank, room, mode,
 			requestHash[:], snapshotBytes, digest, now, expiresAt); insertErr != nil {
 			return mutationReply{}, insertErr
 		}

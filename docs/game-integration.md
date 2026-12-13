@@ -335,7 +335,11 @@ player can receive a gift in game, the client must:
   re-grant.
 
 The server does not generate PIDs, simulate the card album, or know
-whether local redemption succeeded.
+whether local redemption succeeded. Gift templates are a fixed
+HGSS catalog: there is no capability- or mod-dependent gift
+schedule, and a client whose supported content cannot interpret a
+template must refuse it locally rather than the server varying
+the offer by declared capabilities.
 
 ## Global Terminal display and replays
 
@@ -387,7 +391,13 @@ publishes or views terminal content must:
 - measure its own ranking record values locally (the server
   records claims and group sums, never verified scores) and
   keep its game-data group memberships (trainer type, birth
-  month, favorite species) stable within a week;
+  month, favorite species) stable within a week and within
+  one competition pool: declare a `competition_ruleset` only
+  for genuinely comparable rules/content/scoring, submit a
+  qualified favorite-species reference (render an unfamiliar
+  namespace with a placeholder rather than guessing an
+  identity), and never treat pre-release weekly rows from a
+  recreated database as carried over;
 - take its Geonet location only from the player's explicit
   in-game selection. The server never infers a location from
   the connection and never writes encountered locations back
@@ -410,20 +420,45 @@ A client that plays tower rooms must:
   order. There is no server-side sample content to download:
   an empty or sparse deployment is a normal cold start, not an
   error, and the client must be able to play all seven sample
-  entries;
+  entries. Sample data belongs to the declared
+  `competition_ruleset`: never play a frozen room's samples
+  under different competitive rules than the pool declares;
+- declare the exact `competition_ruleset` for the pool being
+  played and the usable `supported_capabilities` set for the
+  download. The server partitions ranks, rooms, leaders,
+  and submissions by that label and filters candidate teams
+  to those whose `required_capabilities` the declared set
+  admits, before any bound. The label is a comparability
+  claim, not a mod fingerprint: same-pool clients with
+  different support sets share the teams both can interpret.
+  Refuse to play a downloaded challenge if the local content
+  set or effective rules no longer match the frozen
+  environment — abandon it instead of submitting a changed
+  environment;
 - reconstruct opponents from the typed published entries
-  alone (species, form, level, moves, held item, nature, IVs,
-  EVs, ability slot, gender, shiny, friendship, nickname, OT
-  name, PID, trainer id, and any phrase ids). Move PP and the
-  concrete ability are derived client-side from the move ids,
-  species, and ability slot; the server sends no opaque team
-  bytes to decode. Verify `team_sha256` against the canonical
-  team record before play;
+  alone, resolving every qualified reference (species, form,
+  moves, held item, ability, phrase ids) through the local
+  catalog by its exact namespace and token — never by numeric
+  suffix or a locally assigned ordinal — plus level, nature,
+  IVs, EVs, ability slot, gender, shiny, friendship, nickname,
+  OT name, PID, and trainer id. Verify each team's declared
+  `required_capabilities` are contained in the frozen
+  challenge's `supported_capabilities` before play, and
+  refuse (do not guess or partially substitute content) when
+  a reference cannot be resolved. Move PP and stats are
+  derived client-side under the frozen pool's known rules;
+  the concrete ability identity comes from the `ability`
+  reference, with `ability_slot` verified against it. The
+  server sends no opaque team bytes to decode. Verify
+  `team_sha256` against the canonical team record before play;
 - verify the challenge `snapshot_sha256` before submitting a
   result and submit the exact digest of the frozen snapshot
-  actually played. The server refuses any other digest and
-  never re-rolls a room on a lost response: an exact create
-  retry returns the same frozen challenge;
+  actually played. The digest commits to the pool, frozen
+  support set, and entries together. The server refuses any
+  other digest and never re-rolls a room on a lost response:
+  an exact create retry returns the same frozen challenge,
+  even after restarts, publisher bans, or local content
+  changes;
 - run all seven battles locally (the server simulates nothing
   and awards no battle points), keep local streaks and rewards
   local, and treat a submitted result as a claim: the server
