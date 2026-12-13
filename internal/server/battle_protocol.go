@@ -18,7 +18,7 @@ import (
 // interprets team or choice bytes.
 
 const (
-	battleTeamSchema     = "gen4-team-v1"
+	battleTeamSchema     = "gen4-team-v2"
 	battleChoiceSchema   = "gen4-choice-batch-v1"
 	battleRNGAlgorithm   = "gen4-lcrng"
 	maxBattleTeamBytes   = 64 << 10

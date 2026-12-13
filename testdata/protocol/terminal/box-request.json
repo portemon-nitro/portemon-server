@@ -10,11 +10,20 @@
   },
   "box_name": "ExampleBox",
   "category": 0,
-  "wallpaper": 0,
+  "wallpaper": {
+    "namespace": "gen4",
+    "id": "0"
+  },
   "slots": [
     {
-      "species": 25,
-      "form": 0,
+      "species": {
+        "namespace": "gen4",
+        "id": "25"
+      },
+      "form": {
+        "namespace": "gen4",
+        "id": "0"
+      },
       "shiny": false,
       "is_egg": false,
       "nickname": "Sparky",
@@ -22,8 +31,14 @@
       "gender": "male"
     },
     {
-      "species": 133,
-      "form": 0,
+      "species": {
+        "namespace": "gen4",
+        "id": "133"
+      },
+      "form": {
+        "namespace": "gen4",
+        "id": "0"
+      },
       "shiny": true,
       "is_egg": true,
       "nickname": "",
@@ -58,5 +73,6 @@
     null,
     null,
     null
-  ]
+  ],
+  "required_capabilities": []
 }

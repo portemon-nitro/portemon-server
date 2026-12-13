@@ -28,11 +28,17 @@
     }
   ],
   "species": [
-    25,
-    133
+    {
+      "namespace": "gen4",
+      "id": "25"
+    },
+    {
+      "namespace": "gen4",
+      "id": "133"
+    }
   ],
   "replay": {
-    "schema": "gen4-replay-v1",
+    "schema": "gen4-replay-v2",
     "initial_state_base64": "c3ludGhldGljLWluaXRpYWwtc3RhdGUtZXhhbXBsZQ==",
     "initial_state_sha256": "e71e257df027f20a09a20eb78bcb7d5daeaf1ad517aa6ba6e4ae3a54eae4e52e",
     "rng": {
@@ -86,5 +92,7 @@
       "reason": "win",
       "final_state_sha256": "357bf50cd3e5a0dd4240bf1135cee2dd510a459d3bc65348c90303f89490156c"
     }
-  }
+  },
+  "required_capabilities": [],
+  "simulation_capabilities": []
 }

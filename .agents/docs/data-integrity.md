@@ -256,6 +256,24 @@ configured total item budget (`PORTEMON_STORAGE_BUDGET_ITEMS`).
   the current and three previous weeks. A location row also
   offsets the one receipt item its later clear stores, so
   clearing is a net-negative (reclamation) transition.
+  Each publication also stores, on its own row, the bounded
+  compatibility projection derived from the validated payload:
+  the record's `required_capabilities` and, for a video, its
+  exact `simulation_capabilities` with engine and ruleset
+  (a bounded object column, at most 12288 bytes enforced by
+  schema check in addition to application validation). The
+  indexed wallpaper, species, and backdrop projections are the
+  canonical qualified keys (`namespace:id` text) from the same
+  payload, and a video's species projection rows hold those
+  keys, so list, top, and filter reads resolve headers from
+  the narrow projection without loading the 256 KiB payload.
+  The projection is written atomically with the payload and
+  shares its retention, tombstone, and cascade lifetime; a
+  stored projection that fails validation on read fails the
+  read closed rather than defaulting to an empty set. The
+  cutover to qualified keys applied only while the accounts
+  table was empty and refuses a populated pre-release database
+  with rollback, recreating only the empty display tables.
   Publications expire 90
   days after upload (views never extend retention); owner
   deletion hides a record immediately and leaves a tombstone

@@ -351,16 +351,36 @@ publishes or views terminal content must:
   the Easy Chat message words (bank, message, and word
   identifiers only), drawing accessories in the published
   order and escaping all published names as plain text;
+- treat every terminal reference as the qualified pair it
+  arrives as: map `namespace`+`id` through the local semantic
+  catalog, never by numeric suffix, and render a safe
+  unavailable placeholder for any species, form, wallpaper,
+  backdrop, accessory, or word the local catalog cannot
+  resolve. A box view is never imported into PC storage, and
+  no unknown reference is coerced to a base identity.
+  Publication headers carry `required_capabilities` (and, for
+  videos, `engine`, `ruleset`, and
+  `simulation_capabilities`) so a reader can decide before
+  loading any payload; display content stays listed even when
+  the reader cannot render it;
 - define the canonical data-only serialization of the replay
   initial state (all teams, NPC identity/control, and
   engine-specific initial context) and of each choice batch,
   verify every digest and the declared engine version before
   decoding, and treat the payload strictly as data — never as
-  code to load. Compatibility with an older engine is an
-  explicit client-side refusal, not a server conversion. The
-  server validates shapes, bounds, and digests only; it does
-  not simulate the battle, verify the claimed result, or
-  certify that the replay came from a fair match;
+  code to load. Before decode or execution, refuse playback
+  when the engine version or ruleset is unknown, when any
+  declared `required_capabilities` entry is outside the
+  configured content set, or when the configured simulation
+  set is not exactly the video's `simulation_capabilities`
+  (disable incompatible extra mechanics only where the engine
+  supports doing so exactly, otherwise refuse). Compatibility
+  with an older engine is an explicit client-side refusal, not
+  a server conversion. The server validates shapes, bounds,
+  and digests only; it does not simulate the battle, verify
+  the claimed result, or certify that the replay came from a
+  fair match. Rendering-only differences do not change
+  playback compatibility; differing effective mechanics do;
 - remember the twelve-digit video number of videos it saves
   locally, because numbers are the only lookup key and records
   expire ninety days after upload;
@@ -433,7 +453,16 @@ The game still owns every mechanic: its native session executor
 each bound client can:
 
 - project its team for the frozen format/topology/regulation into
-  the opaque `gen4-team-v1` payload (Mix candidate selection and
+  the opaque `gen4-team-v2` payload using qualified references
+  for every resource identity (never bare numbers or newly
+  assigned local ordinals), advertise its usable content
+  capabilities as active in the existing negotiation, and
+  verify each decoded team's actual content requirements are
+  contained in the frozen contract before submitting, decoding,
+  or executing it — refusing or aborting safely instead of
+  enabling unagreed simulation effects. Diagnostic mod
+  declarations are support claims only and must never be used
+  as requirements or for matching. (Mix candidate selection and
   Flat/Free level scaling are temporary client projections; the
   server never alters saves or teams);
 - define the canonical shared starting state and canonical

@@ -10,6 +10,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 )
@@ -70,19 +71,24 @@ func terminalVideoResponseFromRow(pub terminalPublicationRow) (terminalVideoResp
 // --- public reads ---
 
 type terminalHeader struct {
-	PublicationID string               `json:"publication_id"`
-	Kind          string               `json:"kind"`
-	Profile       publicTrainerProfile `json:"profile"`
-	VideoNumber   *string              `json:"video_number,omitempty"`
-	BoxName       *string              `json:"box_name,omitempty"`
-	Category      *int                 `json:"category,omitempty"`
-	Wallpaper     *int                 `json:"wallpaper,omitempty"`
-	Species       []int                `json:"species,omitempty"`
-	Backdrop      *int                 `json:"backdrop,omitempty"`
-	Facility      *string              `json:"facility,omitempty"`
-	Views         string               `json:"views"`
-	Saved         string               `json:"saved"`
-	CreatedAt     string               `json:"created_at"`
+	PublicationID          string               `json:"publication_id"`
+	Kind                   string               `json:"kind"`
+	Schema                 string               `json:"schema"`
+	Profile                publicTrainerProfile `json:"profile"`
+	VideoNumber            *string              `json:"video_number,omitempty"`
+	BoxName                *string              `json:"box_name,omitempty"`
+	Category               *int                 `json:"category,omitempty"`
+	Wallpaper              *qualifiedRef        `json:"wallpaper,omitempty"`
+	Species                []qualifiedRef       `json:"species,omitempty"`
+	Backdrop               *qualifiedRef        `json:"backdrop,omitempty"`
+	Facility               *string              `json:"facility,omitempty"`
+	RequiredCapabilities   []string             `json:"required_capabilities"`
+	SimulationCapabilities capabilityList       `json:"simulation_capabilities,omitzero"`
+	Engine                 *engineRef           `json:"engine,omitempty"`
+	Ruleset                *string              `json:"ruleset,omitempty"`
+	Views                  string               `json:"views"`
+	Saved                  string               `json:"saved"`
+	CreatedAt              string               `json:"created_at"`
 }
 
 type terminalListResponse struct {
@@ -90,18 +96,42 @@ type terminalListResponse struct {
 	NextAfter *string          `json:"next_after"`
 }
 
-func terminalHeaderFromRow(pub terminalPublicationRow, species []int) (terminalHeader, error) {
+// terminalSchemaForKind returns the payload schema label a
+// header for the kind carries.
+func terminalSchemaForKind(kind string) string {
+	switch kind {
+	case terminalKindBox:
+		return terminalBoxSchema
+	case terminalKindDressUp:
+		return terminalDressUpSchema
+	case terminalKindVideo:
+		return terminalReplaySchema
+	default:
+		return ""
+	}
+}
+
+func terminalHeaderFromRow(pub terminalPublicationRow, species []qualifiedRef) (terminalHeader, error) {
 	profile, err := pub.profile()
 	if err != nil {
 		return terminalHeader{}, err
 	}
+	compat, err := decodeTerminalCompatibility(pub.compatibilityJSON, pub.kind)
+	if err != nil {
+		return terminalHeader{}, err
+	}
 	header := terminalHeader{
-		PublicationID: pub.id,
-		Kind:          pub.kind,
-		Profile:       profile,
-		Views:         strconv.FormatInt(pub.views, 10),
-		Saved:         strconv.FormatInt(pub.saves, 10),
-		CreatedAt:     formatUnix(pub.createdAt),
+		PublicationID:          pub.id,
+		Kind:                   pub.kind,
+		Schema:                 terminalSchemaForKind(pub.kind),
+		Profile:                profile,
+		RequiredCapabilities:   compat.RequiredCapabilities,
+		SimulationCapabilities: compat.SimulationCapabilities,
+		Engine:                 compat.Engine,
+		Ruleset:                compat.Ruleset,
+		Views:                  strconv.FormatInt(pub.views, 10),
+		Saved:                  strconv.FormatInt(pub.saves, 10),
+		CreatedAt:              formatUnix(pub.createdAt),
 	}
 	if pub.videoNumber.Valid {
 		value := pub.videoNumber.String
@@ -116,12 +146,18 @@ func terminalHeaderFromRow(pub terminalPublicationRow, species []int) (terminalH
 		header.Category = &value
 	}
 	if pub.wallpaper.Valid {
-		value := int(pub.wallpaper.Int64)
-		header.Wallpaper = &value
+		ref, parseErr := parseTerminalWallpaperKey(pub.wallpaper.String)
+		if parseErr != nil {
+			return terminalHeader{}, parseErr
+		}
+		header.Wallpaper = &ref
 	}
 	if pub.backdrop.Valid {
-		value := int(pub.backdrop.Int64)
-		header.Backdrop = &value
+		ref, parseErr := parseQualifiedRefKey(pub.backdrop.String, 1, terminalMaxBackdrop, true)
+		if parseErr != nil {
+			return terminalHeader{}, parseErr
+		}
+		header.Backdrop = &ref
 	}
 	if pub.facility.Valid {
 		value := pub.facility.String
@@ -130,7 +166,11 @@ func terminalHeaderFromRow(pub terminalPublicationRow, species []int) (terminalH
 	if pub.kind == terminalKindVideo {
 		header.Species = species
 	} else if pub.kind == terminalKindDressUp && pub.species.Valid {
-		header.Species = []int{int(pub.species.Int64)}
+		ref, parseErr := parseQualifiedRefKey(pub.species.String, terminalSpeciesMin, terminalSpeciesMax, false)
+		if parseErr != nil {
+			return terminalHeader{}, parseErr
+		}
+		header.Species = []qualifiedRef{ref}
 	}
 	return header, nil
 }
@@ -142,7 +182,7 @@ func terminalHeaderFromRow(pub terminalPublicationRow, species []int) (terminalH
 // and projection failures are returned separately so callers
 // keep their own log lines for each stage.
 func terminalHeadersFromPubs(s *Server, ctx context.Context, pubs []terminalPublicationRow, kind string) ([]terminalHeader, error, error) {
-	speciesByID := map[string][]int{}
+	speciesByID := map[string][]qualifiedRef{}
 	if kind == terminalKindVideo {
 		var err error
 		speciesByID, err = s.terminalVideoSpeciesByID(ctx, pubs)
@@ -167,8 +207,8 @@ type terminalListQuery struct {
 	limit      int64
 	filterKey  string
 	category   *int
-	species    *int
-	backdrop   *int
+	species    *qualifiedRef
+	backdrop   *qualifiedRef
 	facility   *string
 	country    *int
 	region     *int
@@ -205,9 +245,33 @@ func decodeTerminalCursor(cursor, sortMode, filterKey string) (string, string, b
 	return parts[2], parts[3], true
 }
 
+// parseQualifiedFilter reads one canonical qualified-key query
+// filter with the field's base bounds, refusing bare numbers and
+// malformed keys.
+func (s *Server) parseQualifiedFilter(w http.ResponseWriter, r *http.Request, values url.Values, name string, baseMin, baseMax int, allowZero bool) (*qualifiedRef, bool) {
+	rawValues, present := values[name]
+	if !present {
+		return nil, true
+	}
+	if len(rawValues) != 1 {
+		s.writeError(w, r, invalidRequest(name+" must appear once"))
+		return nil, false
+	}
+	ref, err := parseQualifiedRefKey(rawValues[0], baseMin, baseMax, allowZero)
+	if err != nil {
+		s.writeError(w, r, invalidRequest(name+" must be a qualified reference key"))
+		return nil, false
+	}
+	return &ref, true
+}
+
 func (s *Server) parseTerminalListQuery(w http.ResponseWriter, r *http.Request, kind string) (terminalListQuery, bool) {
-	values := r.URL.Query()
 	query := terminalListQuery{kind: kind, sortMode: "recent", limit: defaultTerminalListLimit}
+	values, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		s.writeError(w, r, invalidRequest("query is malformed"))
+		return query, false
+	}
 	if raw := values.Get("sort"); raw != "" {
 		query.sortMode = raw
 	}
@@ -243,14 +307,14 @@ func (s *Server) parseTerminalListQuery(w http.ResponseWriter, r *http.Request, 
 			return query, false
 		}
 	case terminalKindDressUp:
-		if query.species, ok = parseIntFilter("species", 1, 493); !ok {
+		if query.species, ok = s.parseQualifiedFilter(w, r, values, "species", terminalSpeciesMin, terminalSpeciesMax, false); !ok {
 			return query, false
 		}
-		if query.backdrop, ok = parseIntFilter("backdrop", 0, terminalMaxBackdrop); !ok {
+		if query.backdrop, ok = s.parseQualifiedFilter(w, r, values, "backdrop", 1, terminalMaxBackdrop, true); !ok {
 			return query, false
 		}
 	case terminalKindVideo:
-		if query.species, ok = parseIntFilter("species", 1, 493); !ok {
+		if query.species, ok = s.parseQualifiedFilter(w, r, values, "species", terminalSpeciesMin, terminalSpeciesMax, false); !ok {
 			return query, false
 		}
 		if query.country, ok = parseIntFilter("country", 0, 255); !ok {
@@ -275,8 +339,12 @@ func (s *Server) parseTerminalListQuery(w http.ResponseWriter, r *http.Request, 
 		}
 	}
 	intPart("category", query.category)
-	intPart("species", query.species)
-	intPart("backdrop", query.backdrop)
+	if query.species != nil {
+		parts = append(parts, "species="+query.species.key())
+	}
+	if query.backdrop != nil {
+		parts = append(parts, "backdrop="+query.backdrop.key())
+	}
 	intPart("country", query.country)
 	intPart("region", query.region)
 	if query.facility != nil {
@@ -300,8 +368,8 @@ func (s *Server) parseTerminalListQuery(w http.ResponseWriter, r *http.Request, 
 // rows for a page of video publications in one query. The caller
 // must have fully consumed any preceding rows on the single
 // connection.
-func (s *Server) terminalVideoSpeciesByID(ctx context.Context, pubs []terminalPublicationRow) (map[string][]int, error) {
-	speciesByID := map[string][]int{}
+func (s *Server) terminalVideoSpeciesByID(ctx context.Context, pubs []terminalPublicationRow) (map[string][]qualifiedRef, error) {
+	speciesByID := map[string][]qualifiedRef{}
 	if len(pubs) == 0 {
 		return speciesByID, nil
 	}
@@ -324,11 +392,15 @@ func (s *Server) terminalVideoSpeciesByID(ctx context.Context, pubs []terminalPu
 	defer func() { _ = rows.Close() }()
 	for rows.Next() {
 		var pubID string
-		var species int
-		if scanErr := rows.Scan(&pubID, &species); scanErr != nil {
+		var speciesKey string
+		if scanErr := rows.Scan(&pubID, &speciesKey); scanErr != nil {
 			return nil, scanErr
 		}
-		speciesByID[pubID] = append(speciesByID[pubID], species)
+		ref, parseErr := parseQualifiedRefKey(speciesKey, terminalSpeciesMin, terminalSpeciesMax, false)
+		if parseErr != nil {
+			return nil, parseErr
+		}
+		speciesByID[pubID] = append(speciesByID[pubID], ref)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -363,11 +435,11 @@ func (s *Server) listTerminalPublications(w http.ResponseWriter, r *http.Request
 	case terminalKindDressUp:
 		if query.species != nil {
 			sqlQuery += " AND p.species = ?"
-			args = append(args, *query.species)
+			args = append(args, query.species.key())
 		}
 		if query.backdrop != nil {
 			sqlQuery += " AND p.backdrop = ?"
-			args = append(args, *query.backdrop)
+			args = append(args, query.backdrop.key())
 		}
 	case terminalKindVideo:
 		if query.facility != nil {
@@ -385,7 +457,7 @@ func (s *Server) listTerminalPublications(w http.ResponseWriter, r *http.Request
 		if query.species != nil {
 			sqlQuery += ` AND EXISTS (SELECT 1 FROM terminal_video_species vs
 				WHERE vs.publication_id = p.id AND vs.species = ?)`
-			args = append(args, *query.species)
+			args = append(args, query.species.key())
 		}
 	}
 	switch query.sortMode {
@@ -577,7 +649,12 @@ func (s *Server) listTerminalTopVideos(w http.ResponseWriter, r *http.Request) {
 	if !s.normalAllowed(w, r, p) {
 		return
 	}
-	scope := r.URL.Query().Get("scope")
+	values, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		s.writeError(w, r, invalidRequest("query is malformed"))
+		return
+	}
+	scope := values.Get("scope")
 	var facilityClause string
 	var args []any
 	now := s.now().Unix()

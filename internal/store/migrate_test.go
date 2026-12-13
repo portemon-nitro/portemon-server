@@ -192,8 +192,8 @@ func TestContentCapabilitiesMigrationEmptyUpgradeAndPopulatedRefusal(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(migrations) != 12 {
-		t.Fatalf("embedded migrations = %d, want 12", len(migrations))
+	if len(migrations) != 13 {
+		t.Fatalf("embedded migrations = %d, want 13", len(migrations))
 	}
 	prefix := migrations[:10]
 
@@ -266,8 +266,8 @@ func TestContentCapabilitiesMigrationEmptyUpgradeAndPopulatedRefusal(t *testing.
 	if err := migrateFS(ctx, empty, migrations); err != nil {
 		t.Fatalf("migrate empty prefix through capability column: %v", err)
 	}
-	if got := ledgerCount(t, empty); got != 12 {
-		t.Fatalf("ledger entries after empty upgrade = %d, want 12", got)
+	if got := ledgerCount(t, empty); got != 13 {
+		t.Fatalf("ledger entries after empty upgrade = %d, want 13", got)
 	}
 	if !hasCapabilitiesColumn(t, empty) {
 		t.Fatal("capability column missing after empty upgrade")
@@ -367,8 +367,8 @@ func TestQualifiedTradesMigrationEmptyUpgradePopulatedRefusalAndChecks(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(migrations) != 12 {
-		t.Fatalf("embedded migrations = %d, want 12", len(migrations))
+	if len(migrations) != 13 {
+		t.Fatalf("embedded migrations = %d, want 13", len(migrations))
 	}
 	prefix11 := migrations[:11]
 
@@ -442,8 +442,8 @@ func TestQualifiedTradesMigrationEmptyUpgradePopulatedRefusalAndChecks(t *testin
 	if err := migrateFS(ctx, empty, migrations); err != nil {
 		t.Fatalf("migrate empty prefix11 through qualified trades: %v", err)
 	}
-	if got := ledgerCount(t, empty); got != 12 {
-		t.Fatalf("ledger entries after empty upgrade = %d, want 12", got)
+	if got := ledgerCount(t, empty); got != 13 {
+		t.Fatalf("ledger entries after empty upgrade = %d, want 13", got)
 	}
 	for table, column := range map[string]string{
 		"trade_participants": "mon_requirements_json",
@@ -587,6 +587,220 @@ func TestQualifiedTradesMigrationEmptyUpgradePopulatedRefusalAndChecks(t *testin
 		}
 		if !tc.wantErr && err != nil {
 			t.Errorf("listing %s refused: %v", tc.name, err)
+		}
+	}
+	var fkViolations int
+	if err := empty.QueryRowContext(ctx, "SELECT COUNT(*) FROM pragma_foreign_key_check").Scan(&fkViolations); err != nil {
+		t.Fatal(err)
+	}
+	if fkViolations != 0 {
+		t.Fatalf("foreign key violations after upgrade and seeds = %d, want 0", fkViolations)
+	}
+}
+
+// TestQualifiedTerminalMigrationEmptyUpgradePopulatedRefusalAndChecks
+// proves the qualified-terminal migration applies to an empty
+// schema-12 database, refuses a populated one with rollback, and
+// guards the qualified keys and compatibility projection in schema.
+func TestQualifiedTerminalMigrationEmptyUpgradePopulatedRefusalAndChecks(t *testing.T) {
+	ctx := context.Background()
+	migrations, err := currentMigrations()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(migrations) != 13 {
+		t.Fatalf("embedded migrations = %d, want 13", len(migrations))
+	}
+	prefix12 := migrations[:12]
+	ledgerCount := func(t *testing.T, db *sql.DB) int {
+		t.Helper()
+		var count int
+		if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM schema_migrations").Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+		return count
+	}
+	hasColumn := func(t *testing.T, db *sql.DB, table, column string) bool {
+		t.Helper()
+		rows, err := db.QueryContext(ctx, "PRAGMA table_info("+table+")")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = rows.Close() }()
+		for rows.Next() {
+			var cid int
+			var name, typ string
+			var notNull, pk int
+			var defaultValue sql.NullString
+			if err := rows.Scan(&cid, &name, &typ, &notNull, &defaultValue, &pk); err != nil {
+				t.Fatal(err)
+			}
+			if name == column {
+				return true
+			}
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		return false
+	}
+
+	populated := openEmptyTestDB(t)
+	if err := migrateFS(ctx, populated, prefix12); err != nil {
+		t.Fatalf("migrate prefix12 on populated candidate: %v", err)
+	}
+	if _, err := populated.ExecContext(ctx,
+		"INSERT INTO accounts (id, display_name, friend_code, recovery_hash, created_at) VALUES ('account-one', 'Fixture', '000000000001', zeroblob(32), 1)"); err != nil {
+		t.Fatalf("insert account: %v", err)
+	}
+	if err := migrateFS(ctx, populated, migrations); err == nil {
+		t.Fatal("migrate with an existing account succeeded, want refusal")
+	}
+	if got := ledgerCount(t, populated); got != 12 {
+		t.Fatalf("ledger entries after refusal = %d, want 12", got)
+	}
+	if hasColumn(t, populated, "terminal_publications", "compatibility_json") {
+		t.Fatal("compatibility column exists after refused migration")
+	}
+	var accounts int
+	if err := populated.QueryRowContext(ctx, "SELECT COUNT(*) FROM accounts").Scan(&accounts); err != nil {
+		t.Fatal(err)
+	}
+	if accounts != 1 {
+		t.Fatalf("accounts after refusal = %d, want the seeded row preserved", accounts)
+	}
+
+	empty := openEmptyTestDB(t)
+	if err := migrateFS(ctx, empty, prefix12); err != nil {
+		t.Fatalf("migrate prefix12 on empty candidate: %v", err)
+	}
+	if err := migrateFS(ctx, empty, migrations); err != nil {
+		t.Fatalf("migrate empty prefix12 through qualified terminal: %v", err)
+	}
+	if got := ledgerCount(t, empty); got != 13 {
+		t.Fatalf("ledger entries after empty upgrade = %d, want 13", got)
+	}
+	for _, column := range []string{"wallpaper", "species", "backdrop", "compatibility_json"} {
+		if !hasColumn(t, empty, "terminal_publications", column) {
+			t.Fatalf("column terminal_publications.%s missing after upgrade", column)
+		}
+	}
+	for _, index := range []string{
+		"terminal_publications_kind_recent", "terminal_publications_kind_category",
+		"terminal_publications_kind_name", "terminal_publications_kind_species",
+		"terminal_publications_kind_backdrop", "terminal_publications_kind_facility",
+		"terminal_publications_kind_popularity", "terminal_publications_by_owner",
+		"terminal_video_species_by_species", "terminal_views_by_viewer",
+	} {
+		var name string
+		err := empty.QueryRowContext(ctx,
+			"SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?", index).Scan(&name)
+		if err != nil {
+			t.Fatalf("index %s missing after upgrade: %v", index, err)
+		}
+	}
+	for _, table := range []string{"terminal_rankings", "terminal_geonet"} {
+		var name string
+		if err := empty.QueryRowContext(ctx,
+			"SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?", table).Scan(&name); err != nil {
+			t.Fatalf("table %s missing after upgrade: %v", table, err)
+		}
+	}
+
+	if _, err := empty.ExecContext(ctx, `
+		INSERT INTO accounts (id, display_name, friend_code, recovery_hash, created_at)
+		VALUES ('account-one', 'Fixture', '000000000001', zeroblob(32), 1);
+		INSERT INTO devices (id, account_id, name, token_hash, issued_epoch, created_at)
+		VALUES ('device-one', 'account-one', 'fixture-device', zeroblob(32), 'epoch', 1);`); err != nil {
+		t.Fatalf("seed identity chain: %v", err)
+	}
+	insertPublication := func(id, kind string, wallpaper, species, backdrop, facility, compat any) error {
+		var videoNumber, boxName any
+		var category any
+		if kind == "box" {
+			boxName, category = "Box", 0
+		}
+		if kind == "video" {
+			videoNumber = "000000000001"
+		}
+		_, err := empty.ExecContext(ctx,
+			`INSERT INTO terminal_publications (id, owner_account_id, kind, game_id, profile_json, payload,
+				payload_sha256, request_sha256, created_at, expires_at, video_number, box_name, category,
+				wallpaper, species, backdrop, facility, country, region, compatibility_json)
+			 VALUES (?, 'account-one', ?, 'heartgold', '{}', zeroblob(4), zeroblob(32), zeroblob(32),
+				1, 2, ?, ?, ?, ?, ?, ?, ?, 1, 2, ?)`,
+			id, kind, videoNumber, boxName, category, wallpaper, species, backdrop, facility, compat)
+		return err
+	}
+	validCompat := `{"required_capabilities":[]}`
+	if err := insertPublication("box-one", "box", "gen4:0", nil, nil, nil, validCompat); err != nil {
+		t.Fatalf("insert base box publication: %v", err)
+	}
+	cases := []struct {
+		name                                                     string
+		id, kind, wallpaper, species, backdrop, facility, compat string
+	}{
+		{"wallpaper key too short", "box-short", "box", "ab", "", "", "", validCompat},
+		{"compatibility not object", "box-array", "box", "gen4:0", "", "", "", `[]`},
+		{"compatibility malformed", "box-badjson", "box", "gen4:0", "", "", "", `not-json`},
+	}
+	for _, tc := range cases {
+		// Empty strings stand in for SQL NULL for the unused projections.
+		var wallpaper, species, backdrop, facility any
+		if tc.wallpaper != "" {
+			wallpaper = tc.wallpaper
+		}
+		if tc.species != "" {
+			species = tc.species
+		}
+		if tc.backdrop != "" {
+			backdrop = tc.backdrop
+		}
+		if tc.facility != "" {
+			facility = tc.facility
+		}
+		_, err := empty.ExecContext(ctx,
+			`INSERT INTO terminal_publications (id, owner_account_id, kind, game_id, profile_json, payload,
+				payload_sha256, request_sha256, created_at, expires_at, video_number, box_name, category,
+				wallpaper, species, backdrop, facility, country, region, compatibility_json)
+			 VALUES (?, 'account-one', 'box', 'heartgold', '{}', zeroblob(4), zeroblob(32), zeroblob(32),
+				1, 2, NULL, 'Box', 0, ?, ?, ?, ?, 1, 2, ?)`,
+			tc.id, wallpaper, species, backdrop, facility, tc.compat)
+		if err == nil {
+			t.Errorf("%s was accepted, want CHECK refusal", tc.name)
+		}
+	}
+	tooLong := `{"required_capabilities":["` + strings.Repeat("a", 12290) + `"]}`
+	if err := insertPublication("box-long", "box", "gen4:0", nil, nil, nil, tooLong); err == nil {
+		t.Error("oversized compatibility projection was accepted, want CHECK refusal")
+	}
+
+	videoCompat := `{"required_capabilities":[],"simulation_capabilities":[],"engine":{"id":"synthetic-engine","version":"1"},"ruleset":"gen4-colosseum-single-free"}`
+	if err := insertPublication("video-one", "video", nil, nil, nil, "colosseum", videoCompat); err != nil {
+		t.Fatalf("insert video publication: %v", err)
+	}
+	if _, err := empty.ExecContext(ctx,
+		"INSERT INTO terminal_video_species (publication_id, species) VALUES ('video-one', 'species.gen5@1:494')"); err != nil {
+		t.Fatalf("insert qualified video species: %v", err)
+	}
+	if _, err := empty.ExecContext(ctx,
+		"INSERT INTO terminal_video_species (publication_id, species) VALUES ('video-one', 'ab')"); err == nil {
+		t.Error("short video species key was accepted, want CHECK refusal")
+	}
+	if _, err := empty.ExecContext(ctx,
+		"INSERT INTO terminal_views (publication_id, viewer_account_id, kind, created_at) VALUES ('video-one', 'account-one', 'view', 1)"); err != nil {
+		t.Fatalf("insert view: %v", err)
+	}
+	if _, err := empty.ExecContext(ctx, "DELETE FROM terminal_publications WHERE id = 'video-one'"); err != nil {
+		t.Fatalf("delete video publication: %v", err)
+	}
+	for table := range map[string]string{"terminal_video_species": "publication_id", "terminal_views": "publication_id"} {
+		var count int
+		if err := empty.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+table+" WHERE publication_id = 'video-one'").Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+		if count != 0 {
+			t.Fatalf("%s rows after cascade delete = %d, want 0", table, count)
 		}
 	}
 	var fkViolations int

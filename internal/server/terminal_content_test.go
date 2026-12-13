@@ -4,7 +4,9 @@ import (
 	"encoding/base64"
 	"encoding/json/v2"
 	"fmt"
+	"io"
 	"net/http"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -39,13 +41,13 @@ func terminalBoxSlots(count int) []any {
 	}
 	if count > 0 {
 		slots[0] = map[string]any{
-			"species": 25, "form": 0, "shiny": false, "is_egg": false,
+			"species": qualifiedRefWire("gen4", "25"), "form": qualifiedRefWire("gen4", "0"), "shiny": false, "is_egg": false,
 			"nickname": "Sparky", "ot_name": "OtAlice", "gender": "male",
 		}
 	}
 	if count > 1 {
 		slots[1] = map[string]any{
-			"species": 133, "form": 0, "shiny": true, "is_egg": true,
+			"species": qualifiedRefWire("gen4", "133"), "form": qualifiedRefWire("gen4", "0"), "shiny": true, "is_egg": true,
 			"nickname": "", "ot_name": "OtAlice", "gender": "genderless",
 		}
 	}
@@ -55,12 +57,13 @@ func terminalBoxSlots(count int) []any {
 func terminalBoxBody(t *testing.T, publicationID, trainer, boxName string, country, region int) []byte {
 	t.Helper()
 	body, err := json.Marshal(map[string]any{
-		"publication_id": publicationID,
-		"profile":        terminalProfile(trainer, country, region),
-		"box_name":       boxName,
-		"category":       0,
-		"wallpaper":      0,
-		"slots":          terminalBoxSlots(30),
+		"publication_id":        publicationID,
+		"profile":               terminalProfile(trainer, country, region),
+		"box_name":              boxName,
+		"category":              0,
+		"wallpaper":             qualifiedRefWire("gen4", "0"),
+		"slots":                 terminalBoxSlots(30),
+		"required_capabilities": []any{},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -72,23 +75,24 @@ func terminalDressUpBody(t *testing.T, publicationID, trainer string, country, r
 	t.Helper()
 	items := make([]any, accessories)
 	for i := range items {
-		items[i] = map[string]any{"asset_id": 1, "x": 1, "y": 2, "z": 3}
+		items[i] = map[string]any{"asset_id": qualifiedRefWire("gen4", "1"), "x": 1, "y": 2, "z": 3}
 	}
 	body, err := json.Marshal(map[string]any{
 		"publication_id": publicationID,
 		"profile":        terminalProfile(trainer, country, region),
 		"composition": map[string]any{
-			"species":          25,
-			"form":             0,
+			"species":          qualifiedRefWire("gen4", "25"),
+			"form":             qualifiedRefWire("gen4", "0"),
 			"shiny":            false,
 			"gender":           "male",
 			"pokemon_name":     "Sparky",
 			"ot_name":          "OtAlice",
 			"pokemon_position": map[string]any{"x": 10, "y": 20, "z": -5},
-			"backdrop":         0,
+			"backdrop":         qualifiedRefWire("gen4", "0"),
 			"accessories":      items,
 			"message":          nil,
 		},
+		"required_capabilities": []any{},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -127,7 +131,7 @@ func terminalReplay(label string, corruptDigest, swapSeats bool) map[string]any 
 		secondSeats = []int{1, 0}
 	}
 	return map[string]any{
-		"schema":               "gen4-replay-v1",
+		"schema":               "gen4-replay-v2",
 		"initial_state_base64": base64.StdEncoding.EncodeToString(initial),
 		"initial_state_sha256": initialSHA,
 		"rng":                  map[string]any{"algorithm": "gen4-lcrng", "seed": 305419896},
@@ -144,7 +148,7 @@ func terminalVideoBody(t *testing.T, publicationID, trainer string, country, reg
 	t.Helper()
 	speciesWire := make([]any, len(species))
 	for i, value := range species {
-		speciesWire[i] = value
+		speciesWire[i] = qualifiedRefWire("gen4", strconv.Itoa(value))
 	}
 	body, err := json.Marshal(map[string]any{
 		"publication_id": publicationID,
@@ -157,8 +161,10 @@ func terminalVideoBody(t *testing.T, publicationID, trainer string, country, reg
 			map[string]any{"trainer_name": trainer, "avatar_id": "avatar-01", "side": 0},
 			map[string]any{"trainer_name": "OpponentTrainer", "avatar_id": "avatar-02", "side": 1},
 		},
-		"species": speciesWire,
-		"replay":  replay,
+		"species":                 speciesWire,
+		"required_capabilities":   []any{},
+		"simulation_capabilities": []any{},
+		"replay":                  replay,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -436,11 +442,13 @@ func TestTerminalBoxAndDressUpSharing(t *testing.T) {
 		t.Fatalf("box slots = %v, want exactly thirty slots", box["slots"])
 	}
 	first, _ := slots[0].(map[string]any)
-	if first["species"] != float64(25) || first["nickname"] != "Sparky" || first["ot_name"] != "OtAlice" {
+	assertQualifiedRefValue(t, "first slot species", first["species"], "gen4", "25")
+	if first["nickname"] != "Sparky" || first["ot_name"] != "OtAlice" {
 		t.Errorf("first slot = %v, want the published species and names", first)
 	}
 	egg, _ := slots[1].(map[string]any)
-	if egg["is_egg"] != true || egg["species"] != float64(133) {
+	assertQualifiedRefValue(t, "egg slot species", egg["species"], "gen4", "133")
+	if egg["is_egg"] != true {
 		t.Errorf("egg slot = %v, want the published egg preserved", egg)
 	}
 	assertAbsentFromBytes(t, "box detail", data, alice.AccountID, alice.DeviceID, bob.AccountID, bob.DeviceID)
@@ -471,7 +479,8 @@ func TestTerminalBoxAndDressUpSharing(t *testing.T) {
 	if composition == nil {
 		t.Fatalf("dress-up detail carries no composition: %s", data)
 	}
-	if composition["species"] != float64(25) || composition["pokemon_name"] != "Sparky" {
+	assertQualifiedRefValue(t, "composition species", composition["species"], "gen4", "25")
+	if composition["pokemon_name"] != "Sparky" {
 		t.Errorf("composition = %v, want the published species and name", composition)
 	}
 	accessories, _ := composition["accessories"].([]any)
@@ -506,7 +515,7 @@ func TestTerminalBoxAndDressUpSharing(t *testing.T) {
 	decodeInto(t, badBox, &badBoxObj)
 	badSlots := terminalBoxSlots(30)
 	badSlots[0] = map[string]any{
-		"species": 494, "form": 0, "shiny": false, "is_egg": false,
+		"species": qualifiedRefWire("gen4", "494"), "form": qualifiedRefWire("gen4", "0"), "shiny": false, "is_egg": false,
 		"nickname": "Bad", "ot_name": "OtAlice", "gender": "male",
 	}
 	badBoxObj["slots"] = badSlots
@@ -623,8 +632,8 @@ func TestTerminalBattleVideos(t *testing.T) {
 		replay["initial_state_sha256"] != wantReplay["initial_state_sha256"] {
 		t.Errorf("replay initial state changed in transit: %v", replay)
 	}
-	if replay["schema"] != "gen4-replay-v1" {
-		t.Errorf("replay schema = %v, want gen4-replay-v1", replay["schema"])
+	if replay["schema"] != "gen4-replay-v2" {
+		t.Errorf("replay schema = %v, want gen4-replay-v2", replay["schema"])
 	}
 	batches, _ := replay["batches"].([]any)
 	if len(batches) != 2 {
@@ -654,7 +663,7 @@ func TestTerminalBattleVideos(t *testing.T) {
 		notCode string
 	}{
 		{query: "facility=tower", wantID: bobVideoID, notID: aliceVideoID, code: bobCode, notCode: aliceCode},
-		{query: "species=25", wantID: aliceVideoID, notID: bobVideoID, code: aliceCode, notCode: bobCode},
+		{query: "species=gen4%3A25", wantID: aliceVideoID, notID: bobVideoID, code: aliceCode, notCode: bobCode},
 		{query: "country=2", wantID: bobVideoID, notID: aliceVideoID, code: bobCode, notCode: aliceCode},
 	}
 	for _, tc := range filterCases {
@@ -709,9 +718,7 @@ func TestTerminalBattleVideos(t *testing.T) {
 	if len(topEntries) != 1 {
 		t.Fatalf("colosseum top videos = %d entries, want 1", len(topEntries))
 	}
-	if topSpecies := topEntries[0].(map[string]any)["species"]; fmt.Sprint(topSpecies) != "[25 133]" {
-		t.Errorf("colosseum top video species = %v, want [25 133]", topSpecies)
-	}
+	assertQualifiedRefList(t, "colosseum top video species", topEntries[0].(map[string]any)["species"], [][2]string{{"gen4", "133"}, {"gen4", "25"}})
 	status, data = terminalGet(t, h, carol.DeviceToken, "/v1/terminal/videos/top?scope=frontier")
 	expectStatus(t, "frontier top videos", status, http.StatusOK, data)
 	if !strings.Contains(string(data), bobCode) {
@@ -758,4 +765,504 @@ func mustJSONBytes(t *testing.T, value any) []byte {
 		t.Fatal(err)
 	}
 	return raw
+}
+
+// Qualified wire fixtures: resource identities are namespaced
+// objects and capability requirements travel with the record.
+func qualifiedRefWire(namespace, id string) map[string]any {
+	return map[string]any{"namespace": namespace, "id": id}
+}
+
+func qualifiedCapsWire(values []string) []any {
+	out := make([]any, len(values))
+	for i, value := range values {
+		out[i] = value
+	}
+	return out
+}
+
+func qualifiedStringList(t *testing.T, what string, obj map[string]any, key string) []string {
+	t.Helper()
+	raw, ok := obj[key].([]any)
+	if !ok {
+		t.Fatalf("%s: %q = %v, want a string array", what, key, obj[key])
+	}
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		text, isText := item.(string)
+		if !isText {
+			t.Fatalf("%s: %q entry %v is not a string", what, key, item)
+		}
+		out = append(out, text)
+	}
+	return out
+}
+
+func assertQualifiedCaps(t *testing.T, what string, obj map[string]any, key string, want []string) {
+	t.Helper()
+	got := qualifiedStringList(t, what, obj, key)
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Errorf("%s: %s = %v, want %v", what, key, got, want)
+	}
+}
+
+func assertQualifiedRefValue(t *testing.T, what string, value any, namespace, id string) {
+	t.Helper()
+	ref, ok := value.(map[string]any)
+	if !ok || ref["namespace"] != namespace || ref["id"] != id || len(ref) != 2 {
+		t.Errorf("%s = %v, want {%s %s}", what, value, namespace, id)
+	}
+}
+
+func assertQualifiedRefList(t *testing.T, what string, value any, want [][2]string) {
+	t.Helper()
+	raw, ok := value.([]any)
+	if !ok || len(raw) != len(want) {
+		t.Fatalf("%s = %v, want %d qualified references", what, value, len(want))
+	}
+	for i, pair := range want {
+		assertQualifiedRefValue(t, fmt.Sprintf("%s[%d]", what, i), raw[i], pair[0], pair[1])
+	}
+}
+
+func qualifiedBoxBody(t *testing.T, publicationID, trainer, boxName string, slots []any, wallpaper any, required []string) []byte {
+	t.Helper()
+	body, err := json.Marshal(map[string]any{
+		"publication_id":        publicationID,
+		"profile":               terminalProfile(trainer, 1, 2),
+		"box_name":              boxName,
+		"category":              0,
+		"wallpaper":             wallpaper,
+		"slots":                 slots,
+		"required_capabilities": qualifiedCapsWire(required),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return body
+}
+
+func qualifiedBoxSlots() []any {
+	slots := make([]any, 30)
+	slots[0] = map[string]any{
+		"species": qualifiedRefWire("species.gen5@1", "494"),
+		"form":    qualifiedRefWire("gen4", "0"),
+		"shiny":   false, "is_egg": false,
+		"nickname": "Aurora", "ot_name": "OtAlice", "gender": "female",
+	}
+	slots[1] = map[string]any{
+		"species": qualifiedRefWire("species.gen9@1", "494"),
+		"form":    qualifiedRefWire("forms.regional@1", "kantonian"),
+		"shiny":   true, "is_egg": true,
+		"nickname": "", "ot_name": "OtAlice", "gender": "genderless",
+	}
+	return slots
+}
+
+func qualifiedDressUpBody(t *testing.T, publicationID, trainer string, composition map[string]any, required []string) []byte {
+	t.Helper()
+	body, err := json.Marshal(map[string]any{
+		"publication_id":        publicationID,
+		"profile":               terminalProfile(trainer, 1, 2),
+		"composition":           composition,
+		"required_capabilities": qualifiedCapsWire(required),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return body
+}
+
+func qualifiedReplayWire(label string) map[string]any {
+	initial := []byte("qualified-initial-state-" + label)
+	choice := func(batch, seat int) map[string]any {
+		raw := []byte(fmt.Sprintf("qualified-choice-%s-batch-%d-seat-%d", label, batch, seat))
+		return map[string]any{
+			"seat":          seat,
+			"choice_base64": base64.StdEncoding.EncodeToString(raw),
+			"sha256":        sha256Hex(raw),
+		}
+	}
+	batch := func(boundary int, seats []int) map[string]any {
+		choices := make([]any, len(seats))
+		for i, seat := range seats {
+			choices[i] = choice(boundary, seat)
+		}
+		return map[string]any{
+			"boundary":       boundary,
+			"required_slots": seats,
+			"choices":        choices,
+			"state_sha256":   sha256Hex([]byte(fmt.Sprintf("qualified-state-%s-before-%d", label, boundary))),
+		}
+	}
+	return map[string]any{
+		"schema":               "gen4-replay-v2",
+		"initial_state_base64": base64.StdEncoding.EncodeToString(initial),
+		"initial_state_sha256": sha256Hex(initial),
+		"rng":                  map[string]any{"algorithm": "gen4-lcrng", "seed": 305419896},
+		"batches":              []any{batch(0, []int{0, 1}), batch(1, []int{0, 1})},
+		"end": map[string]any{
+			"winner_side":        0,
+			"reason":             "win",
+			"final_state_sha256": sha256Hex([]byte("qualified-final-state-" + label)),
+		},
+	}
+}
+
+func qualifiedVideoBody(t *testing.T, publicationID, trainer, facility string, species []any, required, simulation []string, replay map[string]any) []byte {
+	t.Helper()
+	body, err := json.Marshal(map[string]any{
+		"publication_id": publicationID,
+		"profile":        terminalProfile(trainer, 1, 2),
+		"facility":       facility,
+		"format":         "single",
+		"engine":         map[string]any{"id": "synthetic-engine", "version": "1"},
+		"ruleset":        "gen4-colosseum-single-free",
+		"participants": []any{
+			map[string]any{"trainer_name": trainer, "avatar_id": "avatar-01", "side": 0},
+			map[string]any{"trainer_name": "OpponentTrainer", "avatar_id": "avatar-02", "side": 1},
+		},
+		"species":                 species,
+		"required_capabilities":   qualifiedCapsWire(required),
+		"simulation_capabilities": qualifiedCapsWire(simulation),
+		"replay":                  replay,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return body
+}
+
+// Display publications keep qualified identities distinct and
+// expose their requirements in headers without granting any
+// record ownership or moving durable save state.
+func TestTerminalQualifiedPublicationsAndDiscovery(t *testing.T) {
+	dir := t.TempDir()
+	h := startSvc(t, dir, nil)
+	clock := installGiftClock(h, giftEpoch.Add(2*time.Hour))
+
+	alice := mustCreateAccount(t, h, "QualifiedAlice", "qualified-alice-phone")
+	bob := mustCreateAccount(t, h, "QualifiedBob", "qualified-bob-phone")
+
+	saveID := uuidpkg.New().String()
+	mustPutSave(t, h, alice, saveID, randomKey(t), saveBody(t, "0", "0", []byte("alice-save-before-publications")))
+	before := mustGetSave(t, h, alice.DeviceToken, saveID, "")
+
+	boxRequired := []string{"forms.regional@1", "species.gen5@1", "species.gen9@1", "wallpaper.aurora@1"}
+	boxID := uuidpkg.New().String()
+	boxBody := qualifiedBoxBody(t, boxID, "SharedTrainer", "AuroraBox", qualifiedBoxSlots(),
+		qualifiedRefWire("wallpaper.aurora@1", "glimmer"), boxRequired)
+	boxKey := boxID
+	status, data := terminalPostKey(t, h, alice.DeviceToken, "/v1/terminal/boxes", boxBody, boxKey)
+	terminalExpectCreated(t, "alice publishes qualified box", status, data)
+	published := giftDecodeObject(t, data)
+	if published["schema"] != "gen4-box-v2" {
+		t.Errorf("box schema = %v, want gen4-box-v2", published["schema"])
+	}
+	assertQualifiedCaps(t, "box publication", published, "required_capabilities", boxRequired)
+	assertQualifiedRefValue(t, "box publication wallpaper", published["wallpaper"], "wallpaper.aurora@1", "glimmer")
+
+	// An exact retry replays the same publication; changed bytes
+	// under the same id conflict.
+	status, data = terminalPostKey(t, h, alice.DeviceToken, "/v1/terminal/boxes", boxBody, boxKey)
+	terminalExpectCreated(t, "alice retries qualified box", status, data)
+	changed := qualifiedBoxBody(t, boxID, "SharedTrainer", "ChangedBox", qualifiedBoxSlots(),
+		qualifiedRefWire("wallpaper.aurora@1", "glimmer"), boxRequired)
+	status, data = terminalPostKey(t, h, alice.DeviceToken, "/v1/terminal/boxes", changed, boxID)
+	expectStatus(t, "same box id with changed bytes", status, http.StatusConflict, data)
+
+	dressRequired := []string{"accessories.aurora@1", "backdrop.aurora@1", "species.gen5@1", "words.aurora@1"}
+	dressID := uuidpkg.New().String()
+	dressBody := qualifiedDressUpBody(t, dressID, "SharedTrainer", map[string]any{
+		"species":          qualifiedRefWire("species.gen5@1", "494"),
+		"form":             qualifiedRefWire("gen4", "0"),
+		"shiny":            false,
+		"gender":           "female",
+		"pokemon_name":     "Aurora",
+		"ot_name":          "OtAlice",
+		"pokemon_position": map[string]any{"x": 10, "y": 20, "z": -5},
+		"backdrop":         qualifiedRefWire("backdrop.aurora@1", "lagoon"),
+		"accessories": []any{
+			map[string]any{"asset_id": qualifiedRefWire("accessories.aurora@1", "ribbon-1"), "x": 1, "y": 2, "z": 3},
+		},
+		"message": map[string]any{
+			"bank_id":    qualifiedRefWire("gen4", "2"),
+			"message_id": qualifiedRefWire("gen4", "7"),
+			"word_ids":   []any{qualifiedRefWire("words.aurora@1", "hello")},
+		},
+	}, dressRequired)
+	status, data = terminalPost(t, h, alice.DeviceToken, "/v1/terminal/dress-up", dressBody)
+	terminalExpectCreated(t, "alice publishes qualified dress-up", status, data)
+	published = giftDecodeObject(t, data)
+	if published["schema"] != "gen4-dress-up-v2" {
+		t.Errorf("dress-up schema = %v, want gen4-dress-up-v2", published["schema"])
+	}
+	assertQualifiedCaps(t, "dress-up publication", published, "required_capabilities", dressRequired)
+
+	// A second composition shares the Gen5 species number so the
+	// qualified filter cursor is bound to the full canonical key.
+	dress2ID := uuidpkg.New().String()
+	dress2Body := qualifiedDressUpBody(t, dress2ID, "SharedTrainer", map[string]any{
+		"species":          qualifiedRefWire("species.gen5@1", "494"),
+		"form":             qualifiedRefWire("gen4", "0"),
+		"shiny":            false,
+		"gender":           "female",
+		"pokemon_name":     "Second",
+		"ot_name":          "OtAlice",
+		"pokemon_position": map[string]any{"x": 1, "y": 1, "z": 0},
+		"backdrop":         qualifiedRefWire("gen4", "0"),
+		"accessories":      []any{},
+		"message":          nil,
+	}, []string{"species.gen5@1"})
+	status, data = terminalPost(t, h, alice.DeviceToken, "/v1/terminal/dress-up", dress2Body)
+	terminalExpectCreated(t, "alice publishes second dress-up", status, data)
+
+	videoRequired := []string{"species.gen5@1", "species.gen9@1"}
+	videoSim := []string{"sim.weather@1"}
+	videoSpecies := []any{
+		qualifiedRefWire("species.gen9@1", "494"),
+		qualifiedRefWire("gen4", "25"),
+		qualifiedRefWire("species.gen5@1", "494"),
+	}
+	wantVideoSpecies := [][2]string{{"gen4", "25"}, {"species.gen5@1", "494"}, {"species.gen9@1", "494"}}
+	videoID := uuidpkg.New().String()
+	replay := qualifiedReplayWire("qualified-main")
+	videoBody := qualifiedVideoBody(t, videoID, "SharedTrainer", "colosseum", videoSpecies, videoRequired, videoSim, replay)
+	status, data = terminalPost(t, h, alice.DeviceToken, "/v1/terminal/videos", videoBody)
+	terminalExpectCreated(t, "alice publishes qualified video", status, data)
+	published = giftDecodeObject(t, data)
+	code := terminalVideoNumber(published)
+	terminalAssertVideoNumber(t, "qualified video", code)
+	if published["schema"] != "gen4-replay-v2" {
+		t.Errorf("video schema = %v, want gen4-replay-v2", published["schema"])
+	}
+	assertQualifiedRefList(t, "video publication species", published["species"], wantVideoSpecies)
+	assertQualifiedCaps(t, "video publication", published, "required_capabilities", videoRequired)
+	assertQualifiedCaps(t, "video publication", published, "simulation_capabilities", videoSim)
+
+	// A visible non-base reference outside the declared set and
+	// a bare numeric identity are both refused, publishing nothing.
+	missingID := uuidpkg.New().String()
+	missingBody := qualifiedBoxBody(t, missingID, "SharedTrainer", "MissingBox", qualifiedBoxSlots(),
+		qualifiedRefWire("wallpaper.aurora@1", "glimmer"), []string{"forms.regional@1", "species.gen5@1", "species.gen9@1"})
+	status, data = terminalPost(t, h, alice.DeviceToken, "/v1/terminal/boxes", missingBody)
+	expectStatus(t, "box missing a visible requirement", status, http.StatusBadRequest, data)
+	status, data = terminalGet(t, h, bob.DeviceToken, "/v1/terminal/boxes/"+missingID)
+	expectStatus(t, "refused box detail", status, http.StatusNotFound, data)
+
+	bareObj := giftDecodeObject(t, boxBody)
+	bareSlots := bareObj["slots"].([]any)
+	bareSlots[0].(map[string]any)["species"] = 494
+	bareObj["publication_id"] = uuidpkg.New().String()
+	bareBody, err := json.Marshal(bareObj)
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, data = terminalPost(t, h, alice.DeviceToken, "/v1/terminal/boxes", bareBody)
+	expectStatus(t, "box with a bare species number", status, http.StatusBadRequest, data)
+
+	// Headers carry the requirements and qualified projections;
+	// display stays public regardless of the reader's own mods.
+	status, data = terminalGet(t, h, bob.DeviceToken, "/v1/terminal/boxes?limit=20")
+	expectStatus(t, "bob lists qualified boxes", status, http.StatusOK, data)
+	entry := terminalFindEntry(terminalEntries(t, "qualified box list", data), boxID)
+	if entry == nil {
+		t.Fatalf("qualified box missing from list: %s", data)
+	}
+	assertQualifiedCaps(t, "box header", entry, "required_capabilities", boxRequired)
+	assertQualifiedRefValue(t, "box header wallpaper", entry["wallpaper"], "wallpaper.aurora@1", "glimmer")
+	if _, present := entry["simulation_capabilities"]; present {
+		t.Errorf("box header carries simulation_capabilities: %v", entry)
+	}
+
+	gen5Key := url.QueryEscape("species.gen5@1:494")
+	status, data = terminalGet(t, h, bob.DeviceToken, "/v1/terminal/dress-up?species="+gen5Key+"&limit=1")
+	expectStatus(t, "filter dress-up by qualified species", status, http.StatusOK, data)
+	page := giftDecodeObject(t, data)
+	firstPage := terminalEntries(t, "qualified dress-up page", data)
+	if len(firstPage) != 1 {
+		t.Fatalf("qualified dress-up first page = %d entries, want 1", len(firstPage))
+	}
+	cursor, _ := page["next_after"].(string)
+	if cursor == "" {
+		t.Fatalf("qualified dress-up page carries no cursor: %s", data)
+	}
+	status, data = terminalGet(t, h, bob.DeviceToken, "/v1/terminal/dress-up?species="+url.QueryEscape("species.gen9@1:494")+"&limit=1&after="+url.QueryEscape(cursor))
+	expectStatus(t, "cursor reused under another species key", status, http.StatusBadRequest, data)
+	status, data = terminalGet(t, h, bob.DeviceToken, "/v1/terminal/dress-up?species="+gen5Key+"&limit=1&after="+url.QueryEscape(cursor))
+	expectStatus(t, "qualified dress-up second page", status, http.StatusOK, data)
+	secondPage := terminalEntries(t, "qualified dress-up second page", data)
+	if len(secondPage) != 1 || terminalEntryID(secondPage[0]) == terminalEntryID(firstPage[0]) {
+		t.Fatalf("qualified dress-up second page = %v, want the other composition", secondPage)
+	}
+
+	status, data = terminalGet(t, h, bob.DeviceToken, "/v1/terminal/dress-up?species="+url.QueryEscape("species.gen9@1:494"))
+	expectStatus(t, "filter dress-up by the other namespace", status, http.StatusOK, data)
+	if entry := terminalFindEntry(terminalEntries(t, "other-namespace dress-up list", data), dressID); entry != nil {
+		t.Errorf("Gen5 dress-up listed under the Gen9 species key: %v", entry)
+	}
+	status, data = terminalGet(t, h, bob.DeviceToken, "/v1/terminal/dress-up?backdrop="+url.QueryEscape("backdrop.aurora@1:lagoon"))
+	expectStatus(t, "filter dress-up by qualified backdrop", status, http.StatusOK, data)
+	entry = terminalFindEntry(terminalEntries(t, "qualified backdrop list", data), dressID)
+	if entry == nil {
+		t.Fatalf("qualified dress-up missing under its backdrop key: %s", data)
+	}
+	assertQualifiedCaps(t, "dress-up header", entry, "required_capabilities", dressRequired)
+	assertQualifiedRefValue(t, "dress-up header backdrop", entry["backdrop"], "backdrop.aurora@1", "lagoon")
+	assertQualifiedRefList(t, "dress-up header species", entry["species"], [][2]string{{"species.gen5@1", "494"}})
+	status, data = terminalGet(t, h, bob.DeviceToken, "/v1/terminal/dress-up?species=494")
+	expectStatus(t, "dress-up filter by bare number", status, http.StatusBadRequest, data)
+
+	for _, key := range []string{"species.gen9@1:494", "gen4:25"} {
+		status, data = terminalGet(t, h, bob.DeviceToken, "/v1/terminal/videos?species="+url.QueryEscape(key))
+		expectStatus(t, "filter videos by "+key, status, http.StatusOK, data)
+		entry = terminalFindEntry(terminalEntries(t, "qualified video list", data), videoID)
+		if entry == nil {
+			t.Fatalf("qualified video missing under species key %s: %s", key, data)
+		}
+	}
+	assertQualifiedCaps(t, "video header", entry, "required_capabilities", videoRequired)
+	assertQualifiedCaps(t, "video header", entry, "simulation_capabilities", videoSim)
+	assertQualifiedRefList(t, "video header species", entry["species"], wantVideoSpecies)
+	if engine, ok := entry["engine"].(map[string]any); !ok || engine["id"] != "synthetic-engine" || engine["version"] != "1" {
+		t.Errorf("video header engine = %v, want the published engine", entry["engine"])
+	}
+	if entry["ruleset"] != "gen4-colosseum-single-free" {
+		t.Errorf("video header ruleset = %v, want the published ruleset", entry["ruleset"])
+	}
+	if strings.Contains(string(data), "initial_state_base64") {
+		t.Errorf("video list leaked replay payloads: %s", data)
+	}
+	status, data = terminalGet(t, h, bob.DeviceToken, "/v1/terminal/videos/top?scope=colosseum")
+	expectStatus(t, "top qualified videos", status, http.StatusOK, data)
+	entry = terminalFindEntry(terminalEntries(t, "top qualified videos", data), videoID)
+	if entry == nil {
+		t.Fatalf("qualified video missing from top list: %s", data)
+	}
+	assertQualifiedCaps(t, "top video header", entry, "simulation_capabilities", videoSim)
+	assertQualifiedRefList(t, "top video species", entry["species"], wantVideoSpecies)
+	if strings.Contains(string(data), "initial_state_base64") {
+		t.Errorf("top video list leaked replay payloads: %s", data)
+	}
+
+	// Details round-trip the exact references and canonical order.
+	status, data = terminalGet(t, h, bob.DeviceToken, "/v1/terminal/boxes/"+boxID)
+	expectStatus(t, "bob reads qualified box", status, http.StatusOK, data)
+	box := giftDecodeObject(t, data)
+	if box["schema"] != "gen4-box-v2" {
+		t.Errorf("box detail schema = %v, want gen4-box-v2", box["schema"])
+	}
+	slots, ok := box["slots"].([]any)
+	if !ok || len(slots) != 30 {
+		t.Fatalf("qualified box slots = %v, want thirty slots", box["slots"])
+	}
+	first, _ := slots[0].(map[string]any)
+	assertQualifiedRefValue(t, "slot 0 species", first["species"], "species.gen5@1", "494")
+	assertQualifiedRefValue(t, "slot 0 form", first["form"], "gen4", "0")
+	second, _ := slots[1].(map[string]any)
+	assertQualifiedRefValue(t, "slot 1 species", second["species"], "species.gen9@1", "494")
+	assertQualifiedRefValue(t, "slot 1 form", second["form"], "forms.regional@1", "kantonian")
+	if second["is_egg"] != true {
+		t.Errorf("slot 1 = %v, want the published egg preserved", second)
+	}
+	assertAbsentFromBytes(t, "qualified box detail", data, alice.AccountID, alice.DeviceID)
+
+	status, data = terminalGet(t, h, bob.DeviceToken, "/v1/terminal/dress-up/"+dressID)
+	expectStatus(t, "bob reads qualified dress-up", status, http.StatusOK, data)
+	dress := giftDecodeObject(t, data)
+	composition, _ := dress["composition"].(map[string]any)
+	if composition == nil {
+		t.Fatalf("qualified dress-up carries no composition: %s", data)
+	}
+	assertQualifiedRefValue(t, "composition species", composition["species"], "species.gen5@1", "494")
+	assertQualifiedRefValue(t, "composition form", composition["form"], "gen4", "0")
+	assertQualifiedRefValue(t, "composition backdrop", composition["backdrop"], "backdrop.aurora@1", "lagoon")
+	accessories, _ := composition["accessories"].([]any)
+	if len(accessories) != 1 {
+		t.Fatalf("composition accessories = %v, want one entry", composition["accessories"])
+	}
+	assertQualifiedRefValue(t, "accessory asset_id", accessories[0].(map[string]any)["asset_id"], "accessories.aurora@1", "ribbon-1")
+	message, _ := composition["message"].(map[string]any)
+	if message == nil {
+		t.Fatalf("composition message = %v, want the published message", composition["message"])
+	}
+	assertQualifiedRefValue(t, "message bank_id", message["bank_id"], "gen4", "2")
+	assertQualifiedRefValue(t, "message message_id", message["message_id"], "gen4", "7")
+	assertQualifiedRefList(t, "message word_ids", message["word_ids"], [][2]string{{"words.aurora@1", "hello"}})
+
+	status, data = terminalGet(t, h, bob.DeviceToken, "/v1/terminal/videos/"+code)
+	expectStatus(t, "bob reads qualified video", status, http.StatusOK, data)
+	video := giftDecodeObject(t, data)
+	assertQualifiedRefList(t, "video detail species", video["species"], wantVideoSpecies)
+	replayDetail, _ := video["replay"].(map[string]any)
+	if replayDetail == nil || replayDetail["schema"] != "gen4-replay-v2" {
+		t.Fatalf("video detail replay = %v, want the v2 replay envelope", video["replay"])
+	}
+	if replayDetail["initial_state_base64"] != replay["initial_state_base64"] || replayDetail["initial_state_sha256"] != replay["initial_state_sha256"] {
+		t.Errorf("qualified replay initial state changed in transit: %v", replayDetail)
+	}
+
+	// Publication moved no durable save state.
+	after := mustGetSave(t, h, alice.DeviceToken, saveID, "")
+	if after.Revision != before.Revision || after.SHA256 != before.SHA256 || after.TradeSeq != before.TradeSeq {
+		t.Errorf("save moved across publications: %+v -> %+v", before, after)
+	}
+
+	// The qualified records survive restart, owner deletion hides
+	// only its target, and a publisher ban hides the rest.
+	h = h.restartSvc(t)
+	h.srv.setNow(clock.Now)
+	status, data = terminalGet(t, h, bob.DeviceToken, "/v1/terminal/boxes/"+boxID)
+	expectStatus(t, "qualified box after restart", status, http.StatusOK, data)
+	assertQualifiedRefValue(t, "restarted box wallpaper", giftDecodeObject(t, data)["wallpaper"], "wallpaper.aurora@1", "glimmer")
+
+	status, data = terminalDelete(t, h, alice.DeviceToken, "/v1/terminal/dress-up/"+dressID)
+	terminalExpectOK(t, "alice deletes qualified dress-up", status, data)
+	status, data = terminalGet(t, h, bob.DeviceToken, "/v1/terminal/dress-up/"+dressID)
+	expectStatus(t, "deleted qualified dress-up detail", status, http.StatusNotFound, data)
+
+	dirPath := h.dir
+	h.stop()
+	setModerationBanOffline(t, dirPath, alice.AccountID, "synthetic operator ban")
+	h = startSvc(t, dirPath, nil)
+	h.srv.setNow(clock.Now)
+	status, data = terminalGet(t, h, bob.DeviceToken, "/v1/terminal/boxes/"+boxID)
+	expectStatus(t, "banned publisher qualified box", status, http.StatusNotFound, data)
+	status, data = terminalGet(t, h, bob.DeviceToken, "/v1/terminal/videos/"+code)
+	expectStatus(t, "banned publisher qualified video", status, http.StatusNotFound, data)
+	status, data = terminalGet(t, h, bob.DeviceToken, "/v1/terminal/boxes?limit=20")
+	expectStatus(t, "qualified box list after ban", status, http.StatusOK, data)
+	if entry := terminalFindEntry(terminalEntries(t, "qualified box list after ban", data), boxID); entry != nil {
+		t.Errorf("banned publisher box still listed: %v", entry)
+	}
+}
+
+func TestTerminalMalformedQueryEscapeRejected(t *testing.T) {
+	h := startSvc(t, t.TempDir(), nil)
+	acct := mustCreateAccount(t, h, "QueryViewer", "query-viewer-phone")
+	// The malformed escape is set after construction because the
+	// request constructor itself rejects it client-side.
+	req, err := http.NewRequest(http.MethodGet, h.base+"/v1/terminal/videos", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for key, value := range readHeaders(acct.DeviceToken) {
+		req.Header.Set(key, value)
+	}
+	req.URL.RawQuery = "species=%zz"
+	resp, err := h.client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400 (body: %s)", resp.StatusCode, data)
+	}
+	if code := errorBodyOf(t, data).Code; code != "invalid_request" {
+		t.Fatalf("code = %q, want invalid_request (body: %s)", code, data)
+	}
 }

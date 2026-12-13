@@ -3,41 +3,43 @@ package server
 // --- box snapshots ---
 
 type terminalBoxSlotIn struct {
-	Species  *int    `json:"species"`
-	Form     *int    `json:"form"`
-	Shiny    *bool   `json:"shiny"`
-	IsEgg    *bool   `json:"is_egg"`
-	Nickname *string `json:"nickname"`
-	OTName   *string `json:"ot_name"`
-	Gender   *string `json:"gender"`
+	Species  *qualifiedRefInput `json:"species"`
+	Form     *qualifiedRefInput `json:"form"`
+	Shiny    *bool              `json:"shiny"`
+	IsEgg    *bool              `json:"is_egg"`
+	Nickname *string            `json:"nickname"`
+	OTName   *string            `json:"ot_name"`
+	Gender   *string            `json:"gender"`
 }
 
 type terminalBoxSlot struct {
-	Species  int    `json:"species"`
-	Form     int    `json:"form"`
-	Shiny    bool   `json:"shiny"`
-	IsEgg    bool   `json:"is_egg"`
-	Nickname string `json:"nickname"`
-	OTName   string `json:"ot_name"`
-	Gender   string `json:"gender"`
+	Species  qualifiedRef `json:"species"`
+	Form     qualifiedRef `json:"form"`
+	Shiny    bool         `json:"shiny"`
+	IsEgg    bool         `json:"is_egg"`
+	Nickname string       `json:"nickname"`
+	OTName   string       `json:"ot_name"`
+	Gender   string       `json:"gender"`
 }
 
 type terminalBoxPayload struct {
-	Schema    string               `json:"schema"`
-	Profile   publicTrainerProfile `json:"profile"`
-	BoxName   string               `json:"box_name"`
-	Category  int                  `json:"category"`
-	Wallpaper int                  `json:"wallpaper"`
-	Slots     []*terminalBoxSlot   `json:"slots"`
+	Schema               string               `json:"schema"`
+	Profile              publicTrainerProfile `json:"profile"`
+	BoxName              string               `json:"box_name"`
+	Category             int                  `json:"category"`
+	Wallpaper            qualifiedRef         `json:"wallpaper"`
+	Slots                []*terminalBoxSlot   `json:"slots"`
+	RequiredCapabilities []string             `json:"required_capabilities"`
 }
 
 type terminalBoxRequest struct {
-	PublicationID *string                    `json:"publication_id"`
-	Profile       *publicTrainerProfileInput `json:"profile"`
-	BoxName       *string                    `json:"box_name"`
-	Category      *int                       `json:"category"`
-	Wallpaper     *int                       `json:"wallpaper"`
-	Slots         []*terminalBoxSlotIn       `json:"slots"`
+	PublicationID        *string                    `json:"publication_id"`
+	Profile              *publicTrainerProfileInput `json:"profile"`
+	BoxName              *string                    `json:"box_name"`
+	Category             *int                       `json:"category"`
+	Wallpaper            *qualifiedRefInput         `json:"wallpaper"`
+	Slots                []*terminalBoxSlotIn       `json:"slots"`
+	RequiredCapabilities []string                   `json:"required_capabilities"`
 }
 
 type terminalBoxResponse struct {
@@ -56,10 +58,49 @@ func validTerminalWallpaper(wallpaper int) bool {
 	return (wallpaper >= 0 && wallpaper <= 15) || (wallpaper >= 32 && wallpaper <= 39)
 }
 
+// checkBaseWallpaper applies the base wallpaper gap to a
+// validated reference; non-base namespaces carry no gap rule.
+func checkBaseWallpaper(ref qualifiedRef) error {
+	if ref.Namespace != "gen4" {
+		return nil
+	}
+	value, ok := parseDecimalString(ref.ID)
+	if !ok || !validTerminalWallpaper(int(value)) {
+		return invalidRequest("wallpaper is not a defined wallpaper")
+	}
+	return nil
+}
+
+// validateTerminalWallpaperRef validates a wallpaper reference,
+// applying the base wallpaper gap only to the base namespace.
+func validateTerminalWallpaperRef(in *qualifiedRefInput) (qualifiedRef, error) {
+	ref, err := validateQualifiedRef(in, 0, 39, true)
+	if err != nil {
+		return ref, err
+	}
+	if err := checkBaseWallpaper(ref); err != nil {
+		return qualifiedRef{}, err
+	}
+	return ref, nil
+}
+
+// parseTerminalWallpaperKey validates one stored or queried
+// wallpaper key with the same base gap rule.
+func parseTerminalWallpaperKey(value string) (qualifiedRef, error) {
+	ref, err := parseQualifiedRefKey(value, 0, 39, true)
+	if err != nil {
+		return ref, err
+	}
+	if err := checkBaseWallpaper(ref); err != nil {
+		return qualifiedRef{}, err
+	}
+	return ref, nil
+}
+
 func validateTerminalBox(req *terminalBoxRequest) (string, publicTrainerProfileInput, terminalBoxPayload, error) {
 	var payload terminalBoxPayload
 	if req == nil || req.PublicationID == nil || req.Profile == nil || req.BoxName == nil ||
-		req.Category == nil || req.Wallpaper == nil || req.Slots == nil {
+		req.Category == nil || req.Wallpaper == nil || req.Slots == nil || req.RequiredCapabilities == nil {
 		return "", publicTrainerProfileInput{}, payload, invalidRequest("publication_id, profile, box_name, category, wallpaper, and slots are required")
 	}
 	if !canonicalUUID(*req.PublicationID) {
@@ -75,17 +116,26 @@ func validateTerminalBox(req *terminalBoxRequest) (string, publicTrainerProfileI
 	if err != nil {
 		return "", publicTrainerProfileInput{}, payload, err
 	}
-	if !validTerminalWallpaper(*req.Wallpaper) {
-		return "", publicTrainerProfileInput{}, payload, invalidRequest("wallpaper is not a defined wallpaper")
+	required, reqErr := validateCapabilitySet(req.RequiredCapabilities, maxCapabilities)
+	if reqErr != nil {
+		return "", publicTrainerProfileInput{}, payload, reqErr
+	}
+	wallpaper, wallpaperErr := validateTerminalWallpaperRef(req.Wallpaper)
+	if wallpaperErr != nil {
+		return "", publicTrainerProfileInput{}, payload, wallpaperErr
+	}
+	if err := requireRefCapability(wallpaper, required); err != nil {
+		return "", publicTrainerProfileInput{}, payload, err
 	}
 	if len(req.Slots) != 30 {
 		return "", publicTrainerProfileInput{}, payload, invalidRequest("slots must hold exactly thirty entries")
 	}
 	payload = terminalBoxPayload{
-		Schema:    terminalBoxSchema,
-		BoxName:   *req.BoxName,
-		Category:  category,
-		Wallpaper: *req.Wallpaper,
+		Schema:               terminalBoxSchema,
+		BoxName:              *req.BoxName,
+		Category:             category,
+		Wallpaper:            wallpaper,
+		RequiredCapabilities: required,
 	}
 	for _, slotIn := range req.Slots {
 		if slotIn == nil {
@@ -96,12 +146,18 @@ func validateTerminalBox(req *terminalBoxRequest) (string, publicTrainerProfileI
 			slotIn.Nickname == nil || slotIn.OTName == nil || slotIn.Gender == nil {
 			return "", publicTrainerProfileInput{}, payload, invalidRequest("all slot fields are required")
 		}
-		species, err := reqIntRange(slotIn.Species, terminalSpeciesMin, terminalSpeciesMax, "slot species is out of range")
-		if err != nil {
+		species, speciesErr := validateQualifiedRef(slotIn.Species, terminalSpeciesMin, terminalSpeciesMax, false)
+		if speciesErr != nil {
+			return "", publicTrainerProfileInput{}, payload, speciesErr
+		}
+		if err := requireRefCapability(species, required); err != nil {
 			return "", publicTrainerProfileInput{}, payload, err
 		}
-		form, err := reqIntRange(slotIn.Form, 0, 31, "slot form is out of range")
-		if err != nil {
+		form, formErr := validateQualifiedRef(slotIn.Form, 1, 31, true)
+		if formErr != nil {
+			return "", publicTrainerProfileInput{}, payload, formErr
+		}
+		if err := requireRefCapability(form, required); err != nil {
 			return "", publicTrainerProfileInput{}, payload, err
 		}
 		nickname, err := reqString(slotIn.Nickname, "slot names are malformed")

@@ -594,7 +594,7 @@ caller-generated battle UUID reserves the single session operation.
 A different battle ID for the same session conflicts and never
 displaces the installed battle.
 
-Each controller submits exactly one opaque `gen4-team-v1` payload
+Each controller submits exactly one opaque `gen4-team-v2` payload
 (at most 64 KiB decoded, 96 KiB body, canonical base64 bound to its
 SHA-256) plus a diagnostics declaration `{client_version,
 client_commit,mods}` (`client_commit` null or a lowercase
@@ -1023,35 +1023,62 @@ operator unbans the account; the publisher's own prior
 snapshots are then visible again while unexpired.
 
 - `POST /v1/terminal/boxes` `{publication_id, profile,
-  box_name, category, wallpaper, slots}` publishes a box:
-  `box_name` 1-20 scalars; `category` one of the six box display
-  categories (0-5); `wallpaper` a defined wallpaper (default
-  set 0-15, bonus set 32-39); exactly 30 slots, each null or
-  `{species (1-493), form (0-31), shiny, is_egg, nickname
-  (0-32), ot_name (0-32), gender (male|female|genderless)}`.
-  Slots carry no record bytes, items, or moves.
+  box_name, category, wallpaper, slots, required_capabilities}`
+  publishes a box under schema `gen4-box-v2`: `box_name` 1-20
+  scalars; `category` one of the six box display categories
+  (0-5); `wallpaper` a qualified reference (base wallpapers are
+  the default set 0-15 and bonus set 32-39; the gap between is
+  refused for the base namespace, while a non-base namespace
+  admits named keys such as
+  `{"namespace":"wallpaper.aurora@1","id":"glimmer"}`); exactly
+  30 slots, each null or `{species, form, shiny, is_egg,
+  nickname (0-32), ot_name (0-32), gender
+  (male|female|genderless)}` with `species` and `form` qualified
+  references (base species 1-493 and base forms 0-31; the base
+  default form `{"namespace":"gen4","id":"0"}` is valid for any
+  species). Slots carry no record bytes, items, or moves.
+  `required_capabilities` is a required top-level set (at most
+  128 entries, 4096 canonical bytes, `[]` for base-only) and
+  every non-base reference in the box must have its namespace
+  declared there entry-for-entry.
 - `POST /v1/terminal/dress-up` `{publication_id, profile,
-  composition}` publishes `{species (1-493), form (0-31),
-  shiny, gender, pokemon_name (0-32), ot_name (0-32),
-  pokemon_position {x, y (0-255), z (-128..127)}, backdrop
-  (0-17, the defined backdrops), accessories (at most 10 of
-  {asset_id (0-99, the defined accessories), x, y, z} in draw
-  order), message}` where `message` is null or
-  `{bank_id (0-4), message_id (0-255), word_ids (at most two
-  Easy Chat word identifiers)}`. No image bytes or free text
-  beyond names is accepted; the client renders the assets.
+  composition, required_capabilities}` publishes under schema
+  `gen4-dress-up-v2` a composition whose `species`, `form`,
+  `backdrop`, every accessory `asset_id`, and — when `message`
+  is present — its `bank_id`, `message_id`, and each of its at
+  most two `word_ids` are qualified references. Base ranges stay
+  as before (backdrop 0-17, asset 0-99, bank 0-4, message
+  0-255, word 0-65535, with base zero allowed for these resource
+  indices; species 1-493, form 0-31), and `pokemon_position
+  {x, y (0-255), z (-128..127)}`, accessory coordinates, draw
+  order (at most 10), names, gender, and shiny are unchanged.
+  `required_capabilities` is the same required top-level set
+  and must declare every non-base reference the composition
+  uses. No image bytes or free text beyond names is accepted;
+  the client renders the assets.
 - `POST /v1/terminal/videos` `{publication_id, profile,
   facility, format, engine {id, version}, ruleset,
-  participants, species, replay}` publishes a battle video.
+  participants, species, required_capabilities,
+  simulation_capabilities, replay}` publishes a battle video.
   `facility` is one of `colosseum`, `union_room`, `wifi_club`,
   `tower`, `factory`, `hall`, `castle`, `arcade`; `format` one
   of the negotiated battle formats (`single`, `double`, `mix`,
   `flat_single`, `flat_double`, `multi`); `participants` 1-4
   display records `{trainer_name, avatar_id, side (0|1)}` with
-  no account identifiers; `species` 1-24 distinct species
-  (1-493). The response carries a server-generated twelve-digit
-  `video_number` (leading zeros preserved). `replay` is the
-  data-only `gen4-replay-v1` envelope: canonical base64
+  no account identifiers; `species` holds 1-24 qualified species
+  references (base species 1-493), distinct by canonical key and
+  stored in canonical key order, so `species.gen5@1` token
+  `494` and `species.gen9@1` token `494` are two entries, never
+  one. `required_capabilities` declares the content contracts
+  the replay's species and opaque state/choice bytes actually
+  need, and `simulation_capabilities` separately declares the
+  exact effective non-base simulation contracts the replay was
+  produced under; both are required sets with the shared
+  128/4096 bounds, kept distinct because the same content under
+  different mechanics is a different replay. The response
+  carries a server-generated twelve-digit `video_number`
+  (leading zeros preserved). `replay` is the
+  data-only `gen4-replay-v2` envelope: canonical base64
   `initial_state_base64` (at most 64 KiB decoded) with
   `initial_state_sha256`, `rng {algorithm: "gen4-lcrng", seed}`,
   1-4096 `batches` whose `boundary` numbers increase
@@ -1083,9 +1110,22 @@ most 256 retained rows in total.
 - `GET /v1/terminal/boxes?category&sort=recent|name|popular&after&limit`,
   `GET /v1/terminal/dress-up?species&backdrop&sort=recent|popular&after&limit`,
   and `GET /v1/terminal/videos?facility&species&country&region&sort=recent|popular&after&limit`
-  return `{entries, next_after}` headers (id, profile, kind
-  projections, view/save counts, creation time) with no replay
-  payload. `limit` defaults to 10 and caps at 20, and `after`
+  return `{entries, next_after}` headers (id, profile, kind,
+  schema label, qualified wallpaper/species/backdrop
+  projections, `required_capabilities`, view/save counts,
+  creation time) with no replay payload; a video header
+  additionally carries its `engine`, `ruleset`,
+  `simulation_capabilities`, and sorted qualified species.
+  The `species` and `backdrop` list filters take the canonical
+  qualified key (`namespace:id`, for example `gen4:25` or
+  `species.gen5@1:494`, URL-encoded); a bare number is `400`,
+  the other namespace's key never matches, and the full key is
+  part of the cursor binding. Discovery takes no capability
+  advertisement and never hides a publication because the
+  reader lacks a declared capability: headers and details are
+  display data rendered with safe placeholders where local
+  catalogs cannot resolve a reference. `limit` defaults to 10
+  and caps at 20, and `after`
   is a keyset cursor bound to the filter and sort; a cursor
   that does not match is `400`. Lists are live views: ordering
   may drift as new publications and views land between pages.

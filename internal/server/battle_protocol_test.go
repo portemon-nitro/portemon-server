@@ -71,16 +71,16 @@ func TestBattleProtocolValidationBoundaries(t *testing.T) {
 	// oversized decoded team, and malformed diagnostics all fail
 	// without recording a setup.
 	otherHash := sha256Hex([]byte("not the submitted team"))
-	status, data := setupWith(alice, marshalSetup("gen4-team-v1", team0.TeamBase64, otherHash, goodDiagnostics))
+	status, data := setupWith(alice, marshalSetup("gen4-team-v2", team0.TeamBase64, otherHash, goodDiagnostics))
 	assertStatusIn(t, "setup digest mismatch", status, data, http.StatusBadRequest, http.StatusConflict)
 
 	unpadded := strings.TrimRight(team0.TeamBase64, "=")
-	status, data = setupWith(alice, marshalSetup("gen4-team-v1", unpadded, team0.SHA256, goodDiagnostics))
+	status, data = setupWith(alice, marshalSetup("gen4-team-v2", unpadded, team0.SHA256, goodDiagnostics))
 	if unpadded != team0.TeamBase64 {
 		expectStatus(t, "setup unpadded base64", status, http.StatusBadRequest, data)
 	}
 	withNewline := team0.TeamBase64[:8] + "\n" + team0.TeamBase64[8:]
-	status, data = setupWith(alice, marshalSetup("gen4-team-v1", withNewline, team0.SHA256, goodDiagnostics))
+	status, data = setupWith(alice, marshalSetup("gen4-team-v2", withNewline, team0.SHA256, goodDiagnostics))
 	assertStatusIn(t, "setup base64 with whitespace", status, data, http.StatusBadRequest, http.StatusConflict)
 
 	status, data = setupWith(alice, marshalSetup("other-team-v9", team0.TeamBase64, team0.SHA256, goodDiagnostics))
@@ -88,7 +88,7 @@ func TestBattleProtocolValidationBoundaries(t *testing.T) {
 
 	oversize := battlePayload("synthetic-oversize-team-", (64<<10)+1)
 	oversizeB64, oversizeHash := battleChoiceParts(oversize)
-	status, data = setupWith(alice, marshalSetup("gen4-team-v1", oversizeB64, oversizeHash, goodDiagnostics))
+	status, data = setupWith(alice, marshalSetup("gen4-team-v2", oversizeB64, oversizeHash, goodDiagnostics))
 	expectStatus(t, "setup oversized team", status, http.StatusRequestEntityTooLarge, data)
 
 	dupMods := map[string]any{
@@ -98,7 +98,7 @@ func TestBattleProtocolValidationBoundaries(t *testing.T) {
 			map[string]string{"id": "dup-mod", "version": "2"},
 		},
 	}
-	status, data = setupWith(alice, marshalSetup("gen4-team-v1", team0.TeamBase64, team0.SHA256, dupMods))
+	status, data = setupWith(alice, marshalSetup("gen4-team-v2", team0.TeamBase64, team0.SHA256, dupMods))
 	expectStatus(t, "setup duplicate mods", status, http.StatusBadRequest, data)
 
 	badCommit := map[string]any{
@@ -106,7 +106,7 @@ func TestBattleProtocolValidationBoundaries(t *testing.T) {
 		"client_commit":  strings.Repeat("AB", 20),
 		"mods":           []any{},
 	}
-	status, data = setupWith(alice, marshalSetup("gen4-team-v1", team0.TeamBase64, team0.SHA256, badCommit))
+	status, data = setupWith(alice, marshalSetup("gen4-team-v2", team0.TeamBase64, team0.SHA256, badCommit))
 	expectStatus(t, "setup uppercase commit", status, http.StatusBadRequest, data)
 
 	view, _ := mustBattleSnapshot(t, h, alice, battleID)

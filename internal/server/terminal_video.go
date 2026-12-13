@@ -4,6 +4,7 @@ import (
 	"encoding/json/v2"
 	"log/slog"
 	"net/http"
+	"sort"
 	"strconv"
 )
 
@@ -55,15 +56,17 @@ type terminalStoredReplay struct {
 }
 
 type terminalVideoPayload struct {
-	Schema       string                `json:"schema"`
-	Profile      publicTrainerProfile  `json:"profile"`
-	Facility     string                `json:"facility"`
-	Format       string                `json:"format"`
-	Engine       engineRef             `json:"engine"`
-	Ruleset      string                `json:"ruleset"`
-	Participants []terminalParticipant `json:"participants"`
-	Species      []int                 `json:"species"`
-	Replay       terminalStoredReplay  `json:"replay"`
+	Schema                 string                `json:"schema"`
+	Profile                publicTrainerProfile  `json:"profile"`
+	Facility               string                `json:"facility"`
+	Format                 string                `json:"format"`
+	Engine                 engineRef             `json:"engine"`
+	Ruleset                string                `json:"ruleset"`
+	Participants           []terminalParticipant `json:"participants"`
+	Species                []qualifiedRef        `json:"species"`
+	RequiredCapabilities   []string              `json:"required_capabilities"`
+	SimulationCapabilities []string              `json:"simulation_capabilities"`
+	Replay                 terminalStoredReplay  `json:"replay"`
 }
 
 type terminalChoiceIn struct {
@@ -105,15 +108,17 @@ type terminalEngineIn struct {
 }
 
 type terminalVideoRequest struct {
-	PublicationID *string                    `json:"publication_id"`
-	Profile       *publicTrainerProfileInput `json:"profile"`
-	Facility      *string                    `json:"facility"`
-	Format        *string                    `json:"format"`
-	Engine        *terminalEngineIn          `json:"engine"`
-	Ruleset       *string                    `json:"ruleset"`
-	Participants  []*terminalParticipantIn   `json:"participants"`
-	Species       []int                      `json:"species"`
-	Replay        *terminalReplayIn          `json:"replay"`
+	PublicationID          *string                    `json:"publication_id"`
+	Profile                *publicTrainerProfileInput `json:"profile"`
+	Facility               *string                    `json:"facility"`
+	Format                 *string                    `json:"format"`
+	Engine                 *terminalEngineIn          `json:"engine"`
+	Ruleset                *string                    `json:"ruleset"`
+	Participants           []*terminalParticipantIn   `json:"participants"`
+	Species                []*qualifiedRefInput       `json:"species"`
+	RequiredCapabilities   []string                   `json:"required_capabilities"`
+	SimulationCapabilities []string                   `json:"simulation_capabilities"`
+	Replay                 *terminalReplayIn          `json:"replay"`
 }
 
 type terminalVideoResponse struct {
@@ -259,7 +264,7 @@ func validateTerminalVideo(req *terminalVideoRequest) (string, publicTrainerProf
 	var payload terminalVideoPayload
 	if req == nil || req.PublicationID == nil || req.Profile == nil || req.Facility == nil ||
 		req.Format == nil || req.Engine == nil || req.Ruleset == nil || req.Participants == nil ||
-		req.Species == nil || req.Replay == nil {
+		req.Species == nil || req.RequiredCapabilities == nil || req.SimulationCapabilities == nil || req.Replay == nil {
 		return "", publicTrainerProfileInput{}, payload, invalidRequest("all video fields are required")
 	}
 	if !canonicalUUID(*req.PublicationID) {
@@ -330,33 +335,50 @@ func validateTerminalVideo(req *terminalVideoRequest) (string, publicTrainerProf
 			TrainerName: trainerName, AvatarID: avatarID, Side: side,
 		})
 	}
+	required, reqErr := validateCapabilitySet(req.RequiredCapabilities, maxCapabilities)
+	if reqErr != nil {
+		return "", publicTrainerProfileInput{}, payload, reqErr
+	}
+	simulation, simErr := validateCapabilitySet(req.SimulationCapabilities, maxCapabilities)
+	if simErr != nil {
+		return "", publicTrainerProfileInput{}, payload, simErr
+	}
 	if len(req.Species) < 1 || len(req.Species) > terminalMaxVideoSpecies {
 		return "", publicTrainerProfileInput{}, payload, invalidRequest("species must hold between one and twenty-four entries")
 	}
-	seen := map[int]bool{}
-	species := append([]int(nil), req.Species...)
-	for _, value := range species {
-		if value < terminalSpeciesMin || value > terminalSpeciesMax {
-			return "", publicTrainerProfileInput{}, payload, invalidRequest("species entries are out of range")
+	seen := map[string]bool{}
+	species := make([]qualifiedRef, 0, len(req.Species))
+	for _, speciesIn := range req.Species {
+		ref, refErr := validateQualifiedRef(speciesIn, terminalSpeciesMin, terminalSpeciesMax, false)
+		if refErr != nil {
+			return "", publicTrainerProfileInput{}, payload, refErr
 		}
-		if seen[value] {
+		if err := requireRefCapability(ref, required); err != nil {
+			return "", publicTrainerProfileInput{}, payload, err
+		}
+		key := ref.key()
+		if seen[key] {
 			return "", publicTrainerProfileInput{}, payload, invalidRequest("species entries must be distinct")
 		}
-		seen[value] = true
+		seen[key] = true
+		species = append(species, ref)
 	}
+	sort.Slice(species, func(i, j int) bool { return species[i].key() < species[j].key() })
 	replay, err := validateTerminalReplay(req.Replay)
 	if err != nil {
 		return "", publicTrainerProfileInput{}, payload, err
 	}
 	payload = terminalVideoPayload{
-		Schema:       terminalReplaySchema,
-		Facility:     facility,
-		Format:       format,
-		Engine:       engineRef{ID: engineID, Version: engineVersion},
-		Ruleset:      ruleset,
-		Participants: participants,
-		Species:      species,
-		Replay:       replay,
+		Schema:                 terminalReplaySchema,
+		Facility:               facility,
+		Format:                 format,
+		Engine:                 engineRef{ID: engineID, Version: engineVersion},
+		Ruleset:                ruleset,
+		Participants:           participants,
+		Species:                species,
+		RequiredCapabilities:   required,
+		SimulationCapabilities: simulation,
+		Replay:                 replay,
 	}
 	return *req.PublicationID, *req.Profile, payload, nil
 }

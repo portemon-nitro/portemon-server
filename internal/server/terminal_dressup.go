@@ -17,35 +17,36 @@ type terminalPosition struct {
 }
 
 type terminalAccessory struct {
-	AssetID int `json:"asset_id"`
-	X       int `json:"x"`
-	Y       int `json:"y"`
-	Z       int `json:"z"`
+	AssetID qualifiedRef `json:"asset_id"`
+	X       int          `json:"x"`
+	Y       int          `json:"y"`
+	Z       int          `json:"z"`
 }
 
 type terminalMessage struct {
-	BankID    int   `json:"bank_id"`
-	MessageID int   `json:"message_id"`
-	WordIDs   []int `json:"word_ids"`
+	BankID    qualifiedRef   `json:"bank_id"`
+	MessageID qualifiedRef   `json:"message_id"`
+	WordIDs   []qualifiedRef `json:"word_ids"`
 }
 
 type terminalComposition struct {
-	Species         int                 `json:"species"`
-	Form            int                 `json:"form"`
+	Species         qualifiedRef        `json:"species"`
+	Form            qualifiedRef        `json:"form"`
 	Shiny           bool                `json:"shiny"`
 	Gender          string              `json:"gender"`
 	PokemonName     string              `json:"pokemon_name"`
 	OTName          string              `json:"ot_name"`
 	PokemonPosition terminalPosition    `json:"pokemon_position"`
-	Backdrop        int                 `json:"backdrop"`
+	Backdrop        qualifiedRef        `json:"backdrop"`
 	Accessories     []terminalAccessory `json:"accessories"`
 	Message         *terminalMessage    `json:"message"`
 }
 
 type terminalDressUpPayload struct {
-	Schema      string               `json:"schema"`
-	Profile     publicTrainerProfile `json:"profile"`
-	Composition terminalComposition  `json:"composition"`
+	Schema               string               `json:"schema"`
+	Profile              publicTrainerProfile `json:"profile"`
+	Composition          terminalComposition  `json:"composition"`
+	RequiredCapabilities []string             `json:"required_capabilities"`
 }
 
 type terminalPositionIn struct {
@@ -55,35 +56,36 @@ type terminalPositionIn struct {
 }
 
 type terminalAccessoryIn struct {
-	AssetID *int `json:"asset_id"`
-	X       *int `json:"x"`
-	Y       *int `json:"y"`
-	Z       *int `json:"z"`
+	AssetID *qualifiedRefInput `json:"asset_id"`
+	X       *int               `json:"x"`
+	Y       *int               `json:"y"`
+	Z       *int               `json:"z"`
 }
 
 type terminalMessageIn struct {
-	BankID    *int  `json:"bank_id"`
-	MessageID *int  `json:"message_id"`
-	WordIDs   []int `json:"word_ids"`
+	BankID    *qualifiedRefInput   `json:"bank_id"`
+	MessageID *qualifiedRefInput   `json:"message_id"`
+	WordIDs   []*qualifiedRefInput `json:"word_ids"`
 }
 
 type terminalCompositionIn struct {
-	Species         *int                   `json:"species"`
-	Form            *int                   `json:"form"`
+	Species         *qualifiedRefInput     `json:"species"`
+	Form            *qualifiedRefInput     `json:"form"`
 	Shiny           *bool                  `json:"shiny"`
 	Gender          *string                `json:"gender"`
 	PokemonName     *string                `json:"pokemon_name"`
 	OTName          *string                `json:"ot_name"`
 	PokemonPosition *terminalPositionIn    `json:"pokemon_position"`
-	Backdrop        *int                   `json:"backdrop"`
+	Backdrop        *qualifiedRefInput     `json:"backdrop"`
 	Accessories     []*terminalAccessoryIn `json:"accessories"`
 	Message         *terminalMessageIn     `json:"message"`
 }
 
 type terminalDressUpRequest struct {
-	PublicationID *string                    `json:"publication_id"`
-	Profile       *publicTrainerProfileInput `json:"profile"`
-	Composition   *terminalCompositionIn     `json:"composition"`
+	PublicationID        *string                    `json:"publication_id"`
+	Profile              *publicTrainerProfileInput `json:"profile"`
+	Composition          *terminalCompositionIn     `json:"composition"`
+	RequiredCapabilities []string                   `json:"required_capabilities"`
 }
 
 type terminalDressUpResponse struct {
@@ -101,7 +103,7 @@ func validTerminalPosition(x, y, z int) bool {
 
 func validateTerminalDressUp(req *terminalDressUpRequest) (string, publicTrainerProfileInput, terminalDressUpPayload, error) {
 	var payload terminalDressUpPayload
-	if req == nil || req.PublicationID == nil || req.Profile == nil || req.Composition == nil {
+	if req == nil || req.PublicationID == nil || req.Profile == nil || req.Composition == nil || req.RequiredCapabilities == nil {
 		return "", publicTrainerProfileInput{}, payload, invalidRequest("publication_id, profile, and composition are required")
 	}
 	if !canonicalUUID(*req.PublicationID) {
@@ -115,12 +117,25 @@ func validateTerminalDressUp(req *terminalDressUpRequest) (string, publicTrainer
 		c.OTName == nil || c.PokemonPosition == nil || c.Backdrop == nil || c.Accessories == nil {
 		return "", publicTrainerProfileInput{}, payload, invalidRequest("all composition fields are required")
 	}
-	species, err := reqIntRange(c.Species, terminalSpeciesMin, terminalSpeciesMax, "composition species is out of range")
-	if err != nil {
+	required, reqErr := validateCapabilitySet(req.RequiredCapabilities, maxCapabilities)
+	if reqErr != nil {
+		return "", publicTrainerProfileInput{}, payload, reqErr
+	}
+	require := func(ref qualifiedRef) error {
+		return requireRefCapability(ref, required)
+	}
+	species, speciesErr := validateQualifiedRef(c.Species, terminalSpeciesMin, terminalSpeciesMax, false)
+	if speciesErr != nil {
+		return "", publicTrainerProfileInput{}, payload, speciesErr
+	}
+	if err := require(species); err != nil {
 		return "", publicTrainerProfileInput{}, payload, err
 	}
-	form, err := reqIntRange(c.Form, 0, 31, "composition form is out of range")
-	if err != nil {
+	form, formErr := validateQualifiedRef(c.Form, 1, 31, true)
+	if formErr != nil {
+		return "", publicTrainerProfileInput{}, payload, formErr
+	}
+	if err := require(form); err != nil {
 		return "", publicTrainerProfileInput{}, payload, err
 	}
 	gender, err := reqString(c.Gender, "composition gender is not supported")
@@ -145,8 +160,11 @@ func validateTerminalDressUp(req *terminalDressUpRequest) (string, publicTrainer
 		!validTerminalPosition(*c.PokemonPosition.X, *c.PokemonPosition.Y, *c.PokemonPosition.Z) {
 		return "", publicTrainerProfileInput{}, payload, invalidRequest("pokemon_position is out of range")
 	}
-	backdrop, err := reqIntRange(c.Backdrop, 0, terminalMaxBackdrop, "backdrop is not a defined backdrop")
-	if err != nil {
+	backdrop, backdropErr := validateQualifiedRef(c.Backdrop, 1, terminalMaxBackdrop, true)
+	if backdropErr != nil {
+		return "", publicTrainerProfileInput{}, payload, backdropErr
+	}
+	if err := require(backdrop); err != nil {
 		return "", publicTrainerProfileInput{}, payload, err
 	}
 	if len(c.Accessories) > terminalMaxAccessories {
@@ -169,8 +187,11 @@ func validateTerminalDressUp(req *terminalDressUpRequest) (string, publicTrainer
 		if accIn == nil || accIn.AssetID == nil || accIn.X == nil || accIn.Y == nil || accIn.Z == nil {
 			return "", publicTrainerProfileInput{}, payload, invalidRequest("all accessory fields are required")
 		}
-		assetID, err := reqIntRange(accIn.AssetID, 0, terminalMaxAssetID, "accessory asset_id is not a defined accessory")
-		if err != nil {
+		assetID, assetErr := validateQualifiedRef(accIn.AssetID, 1, terminalMaxAssetID, true)
+		if assetErr != nil {
+			return "", publicTrainerProfileInput{}, payload, assetErr
+		}
+		if err := require(assetID); err != nil {
 			return "", publicTrainerProfileInput{}, payload, err
 		}
 		if !validTerminalPosition(*accIn.X, *accIn.Y, *accIn.Z) {
@@ -185,25 +206,36 @@ func validateTerminalDressUp(req *terminalDressUpRequest) (string, publicTrainer
 		if m.BankID == nil || m.MessageID == nil || m.WordIDs == nil {
 			return "", publicTrainerProfileInput{}, payload, invalidRequest("all message fields are required")
 		}
-		bankID, err := reqIntRange(m.BankID, 0, terminalMaxMailBank, "message bank_id is not a defined message bank")
-		if err != nil {
+		bankID, bankErr := validateQualifiedRef(m.BankID, 1, terminalMaxMailBank, true)
+		if bankErr != nil {
+			return "", publicTrainerProfileInput{}, payload, bankErr
+		}
+		if err := require(bankID); err != nil {
 			return "", publicTrainerProfileInput{}, payload, err
 		}
-		messageID, err := reqIntRange(m.MessageID, 0, 255, "message_id is out of range")
-		if err != nil {
+		messageID, messageErr := validateQualifiedRef(m.MessageID, 1, 255, true)
+		if messageErr != nil {
+			return "", publicTrainerProfileInput{}, payload, messageErr
+		}
+		if err := require(messageID); err != nil {
 			return "", publicTrainerProfileInput{}, payload, err
 		}
 		if len(m.WordIDs) > terminalMaxMailWords {
 			return "", publicTrainerProfileInput{}, payload, invalidRequest("a message holds at most two words")
 		}
-		for _, word := range m.WordIDs {
-			if word < 0 || word > 65535 {
-				return "", publicTrainerProfileInput{}, payload, invalidRequest("message word_ids are out of range")
+		words := make([]qualifiedRef, 0, len(m.WordIDs))
+		for _, wordIn := range m.WordIDs {
+			word, wordErr := validateQualifiedRef(wordIn, 1, 65535, true)
+			if wordErr != nil {
+				return "", publicTrainerProfileInput{}, payload, wordErr
 			}
+			if err := require(word); err != nil {
+				return "", publicTrainerProfileInput{}, payload, err
+			}
+			words = append(words, word)
 		}
-		words := append([]int(nil), m.WordIDs...)
 		composition.Message = &terminalMessage{BankID: bankID, MessageID: messageID, WordIDs: words}
 	}
-	payload = terminalDressUpPayload{Schema: terminalDressUpSchema, Composition: composition}
+	payload = terminalDressUpPayload{Schema: terminalDressUpSchema, Composition: composition, RequiredCapabilities: required}
 	return *req.PublicationID, *req.Profile, payload, nil
 }

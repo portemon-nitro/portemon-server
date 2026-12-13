@@ -91,7 +91,7 @@ func loadBattleTeam(t *testing.T, seat int) battleTeamFixture {
 	}
 	var fixture battleTeamFixture
 	decodeInto(t, data, &fixture)
-	if fixture.Seat != seat || fixture.TeamSchema != "gen4-team-v1" {
+	if fixture.Seat != seat || fixture.TeamSchema != "gen4-team-v2" {
 		t.Fatalf("team fixture %d = %+v", seat, fixture)
 	}
 	raw, err := base64.StdEncoding.DecodeString(fixture.TeamBase64)
@@ -515,12 +515,12 @@ func TestBattleTwoControllerSealedRelay(t *testing.T) {
 	if view.Phase != "boundary" || view.Setup == nil {
 		t.Fatalf("snapshot after setup barrier = %+v", view)
 	}
-	if view.Setup.TeamSchema != "gen4-team-v1" || len(view.Setup.Teams) != 2 {
+	if view.Setup.TeamSchema != "gen4-team-v2" || len(view.Setup.Teams) != 2 {
 		t.Fatalf("released setup = %+v", view.Setup)
 	}
 	for seat, team := range []battleTeamFixture{team0, team1} {
 		got := view.Setup.Teams[seat]
-		if got.Seat != seat || got.SHA256 != team.SHA256 || got.TeamSchema != "gen4-team-v1" {
+		if got.Seat != seat || got.SHA256 != team.SHA256 || got.TeamSchema != "gen4-team-v2" {
 			t.Errorf("released team %d = %+v, want fixture digest", seat, got)
 		}
 		if got.Diagnostics == nil {
@@ -559,7 +559,7 @@ func TestBattleTwoControllerSealedRelay(t *testing.T) {
 			}
 			decodeInto(t, data, &got)
 			want := []battleTeamFixture{team0, team1}[seat]
-			if got.Seat != seat || got.TeamBase64 != want.TeamBase64 || got.SHA256 != want.SHA256 || got.TeamSchema != "gen4-team-v1" {
+			if got.Seat != seat || got.TeamBase64 != want.TeamBase64 || got.SHA256 != want.SHA256 || got.TeamSchema != "gen4-team-v2" {
 				t.Errorf("team %d fetch = %+v", seat, got)
 			}
 		}
@@ -1212,4 +1212,193 @@ func TestBattleTerminalReportReplacementDeviceAndExpiry(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	assertErrorCode(t, "expired terminal report", data, status, "report_expired")
+}
+
+// The sealed setup barrier carries the qualified team schema:
+// the frozen negotiation stays authoritative over differing
+// capability advertisements, diagnostic mod declarations never
+// drive matching, no team escapes before the barrier, the old
+// team label is refused, and a cooperative Frontier child runs
+// through the same sealed contract.
+func TestBattleSealedQualifiedTeamSchema(t *testing.T) {
+	h := startSvc(t, t.TempDir(), nil)
+	alice := newOnlinePlayer(t, h, "Alice", "sealed-alice-phone", "Ally")
+	bob := newOnlinePlayer(t, h, "Bob", "sealed-bob-phone", "Bobby")
+
+	teamParts := func(marker string) (string, string) {
+		raw := []byte(marker)
+		return base64.StdEncoding.EncodeToString(raw), sha256Hex(raw)
+	}
+	diagnosticsFor := func(modID string) map[string]any {
+		return map[string]any{
+			"client_version": "synthetic-client",
+			"client_commit":  nil,
+			"mods":           []any{map[string]string{"id": modID, "version": "1"}},
+		}
+	}
+	setupBodyFor := func(schema, teamB64, hash string, diagnostics map[string]any) []byte {
+		body, err := json.Marshal(map[string]any{
+			"team_schema": schema, "team_base64": teamB64, "sha256": hash, "diagnostics": diagnostics,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return body
+	}
+	assertOnlyHardcoreSelected := func(what string, contract sessionContractView) {
+		t.Helper()
+		if len(contract.Capabilities) != 1 || contract.Capabilities["hardcore"] != "active" {
+			t.Errorf("%s capabilities = %v, want only the mutually active hardcore selection", what, contract.Capabilities)
+		}
+		if contract.Engine == nil || contract.Engine.ID != "synthetic-engine" || contract.Engine.Version != "1" {
+			t.Errorf("%s engine = %+v, want the agreed synthetic engine", what, contract.Engine)
+		}
+	}
+	assertDiagnosticsMod := func(what string, diagnostics any, modID string) {
+		t.Helper()
+		decl, ok := diagnostics.(map[string]any)
+		if !ok {
+			t.Fatalf("%s diagnostics = %v, want the submitted declaration", what, diagnostics)
+		}
+		mods, ok := decl["mods"].([]any)
+		if !ok || len(mods) != 1 || mods[0].(map[string]any)["id"] != modID {
+			t.Fatalf("%s diagnostics mods = %v, want the single %s declaration", what, decl["mods"], modID)
+		}
+	}
+	playSealedBattle := func(what string, p0, p1 *onlinePlayer, frozen frozenPair, battleID string, mod0, mod1 string) {
+		t.Helper()
+		players := []*onlinePlayer{p0, p1}
+		mustBattleCreate(t, h, p0, frozen, battleID)
+		team0B64, team0Hash := teamParts("synthetic-sealed-team-seat0-" + battleID[:8])
+		team1B64, team1Hash := teamParts("synthetic-sealed-team-seat1-" + battleID[:8])
+
+		// The retired team label is refused before any state moves.
+		status, data := battleSetupRaw(t, h, p0, battleID,
+			setupBodyFor("gen4-team-v1", team0B64, team0Hash, diagnosticsFor(mod0)), randomKey(t))
+		expectStatus(t, what+" setup with the old team label", status, http.StatusBadRequest, data)
+		view, _ := mustBattleSnapshot(t, h, p0, battleID)
+		if view.Phase != "setup" || len(view.SubmittedSlots) != 0 {
+			t.Fatalf("%s: refused old-label setup mutated state: %+v", what, view)
+		}
+
+		// Seat 0 seals first: nothing escapes before the barrier.
+		status, data = battleSetupRaw(t, h, p0, battleID,
+			setupBodyFor("gen4-team-v2", team0B64, team0Hash, diagnosticsFor(mod0)), randomKey(t))
+		expectStatus(t, what+" seat 0 v2 setup", status, http.StatusOK, data)
+		view, snapshotData := mustBattleSnapshot(t, h, p1, battleID)
+		if view.Phase != "setup" || view.Setup != nil || len(view.SubmittedSlots) != 1 || view.SubmittedSlots[0] != 0 {
+			t.Fatalf("%s: snapshot before the barrier = %+v, want setup phase holding only seat 0", what, view)
+		}
+		assertAbsentFromBytes(t, what+" snapshot before barrier", snapshotData, team0B64, team0Hash)
+		assertAbsentFromBytes(t, what+" events before barrier", battleEventsBytes(t, h, p1), team0B64, team0Hash)
+		status, data = battleTeamGet(t, h, p1, battleID, 0)
+		expectStatus(t, what+" team fetch before barrier", status, http.StatusConflict, data)
+		assertErrorCode(t, what+" team fetch before barrier", data, status, "setup_pending")
+
+		// Seat 1 completes the seal under a different diagnostic
+		// declaration, which is preserved but never matched on.
+		status, data = battleSetupRaw(t, h, p1, battleID,
+			setupBodyFor("gen4-team-v2", team1B64, team1Hash, diagnosticsFor(mod1)), randomKey(t))
+		expectStatus(t, what+" seat 1 v2 setup", status, http.StatusOK, data)
+		view, _ = mustBattleSnapshot(t, h, p0, battleID)
+		if view.Phase != "boundary" || view.Setup == nil || view.Setup.TeamSchema != "gen4-team-v2" || len(view.Setup.Teams) != 2 {
+			t.Fatalf("%s: released setup = %+v, want the v2 barrier release", what, view.Setup)
+		}
+		for seat, want := range []struct {
+			b64, hash, mod string
+		}{{team0B64, team0Hash, mod0}, {team1B64, team1Hash, mod1}} {
+			got := view.Setup.Teams[seat]
+			if got.Seat != seat || got.TeamSchema != "gen4-team-v2" || got.SHA256 != want.hash {
+				t.Errorf("%s: released team %d = %+v, want the v2 digest", what, seat, got)
+			}
+			assertDiagnosticsMod(fmt.Sprintf("%s released team %d", what, seat), got.Diagnostics, want.mod)
+		}
+		for seat, wantB64 := range []string{team0B64, team1B64} {
+			wantHash := []string{team0Hash, team1Hash}[seat]
+			status, data = battleTeamGet(t, h, players[seat], battleID, seat)
+			expectStatus(t, what+" released team fetch", status, http.StatusOK, data)
+			var got struct {
+				Seat       int    `json:"seat"`
+				TeamSchema string `json:"team_schema"`
+				TeamBase64 string `json:"team_base64"`
+				SHA256     string `json:"sha256"`
+			}
+			decodeInto(t, data, &got)
+			if got.Seat != seat || got.TeamSchema != "gen4-team-v2" || got.TeamBase64 != wantB64 || got.SHA256 != wantHash {
+				t.Errorf("%s: team %d fetch = %+v, want the sealed v2 bytes unchanged", what, seat, got)
+			}
+		}
+
+		// Ordinary agreed boundary comparison still governs the
+		// relay after the seal.
+		batch := "sealed-batch-" + battleID[:8]
+		mustBattleBoundaries(t, h, players, battleID, "0", battleStateHash(what+"-boundary-0"), "3",
+			battleDecisionNext(batch, []int{0, 1}))
+		for seat, p := range players {
+			mustBattleChoice(t, h, p, battleID, "0", batch,
+				battlePayload(fmt.Sprintf("synthetic-sealed-choice-%s-seat%d-", battleID[:8], seat), 256))
+		}
+		mustBattleBoundaries(t, h, players, battleID, "1", battleStateHash(what+"-boundary-1"), "9",
+			battleEndedNext(nil, "draw"))
+		view, _ = mustBattleSnapshot(t, h, p1, battleID)
+		assertBattleResult(t, view, "finished", "draw", nil)
+	}
+
+	// Divergent content advertisements do not block agreement:
+	// only the mutually active selection is frozen.
+	aliceAd := map[string]any{
+		"engine":            map[string]string{"id": "synthetic-engine", "version": "1"},
+		"capabilities":      map[string]string{"hardcore": "active", "species.gen5@1": "active", "voice": "supported"},
+		"accepted_rulesets": []string{"gen4-union-single"},
+	}
+	bobAd := map[string]any{
+		"engine":            map[string]string{"id": "synthetic-engine", "version": "1"},
+		"capabilities":      map[string]string{"hardcore": "active", "species.gen9@1": "active"},
+		"accepted_rulesets": []string{"gen4-union-single"},
+	}
+	mustJoinPresence(t, h, alice, "union_room", aliceAd)
+	mustJoinPresence(t, h, bob, "union_room", bobAd)
+	frozen := startFrozenPair(t, h, alice, bob, "union_room", "battle", "single", "private")
+	assertOnlyHardcoreSelected("live battle contract", frozen.contract)
+	playSealedBattle("live battle", alice, bob, frozen, uuidpkg.New().String(), "diagnostic-mod-a", "diagnostic-mod-b")
+
+	// The same sealed contract carries a cooperative Frontier
+	// child battle, again under divergent advertisements.
+	carol := newOnlinePlayer(t, h, "Carol", "sealed-carol-phone", "Carla")
+	dave := newOnlinePlayer(t, h, "Dave", "sealed-dave-phone", "Davy")
+	carolAd := map[string]any{
+		"engine":            map[string]string{"id": "synthetic-engine", "version": "1"},
+		"capabilities":      map[string]string{"hardcore": "active", "species.gen5@1": "active"},
+		"accepted_rulesets": []string{"frontier-tower"},
+	}
+	daveAd := map[string]any{
+		"engine":            map[string]string{"id": "synthetic-engine", "version": "1"},
+		"capabilities":      map[string]string{"hardcore": "supported", "species.gen9@1": "active"},
+		"accepted_rulesets": []string{"frontier-tower"},
+	}
+	mustJoinPresence(t, h, carol, "battle_frontier", carolAd)
+	mustJoinPresence(t, h, dave, "battle_frontier", daveAd)
+	frontierFrozen := startFrozenPublic(t, h, carol, []*onlinePlayer{dave}, "battle_frontier", "frontier", "tower")
+	assertOnlyHardcoreSelected("frontier contract", frontierFrozen.contract)
+	challengeID := uuidpkg.New().String()
+	mustFrontierStart(t, h, carol, frontierFrozen, challengeID)
+	descriptor := loadFrontierDescriptor(t, "tower")
+	batchID, _ := descriptor["batch_id"].(string)
+	frontierPlayers := []*onlinePlayer{carol, dave}
+	mustFrontierBoundaries(t, h, frontierPlayers, frontierFrozen, challengeID, "0",
+		battleStateHash("sealed-frontier-barrier-0"), "3", descriptor)
+	for seat, p := range frontierPlayers {
+		mustFrontierChoice(t, h, p, frontierFrozen, challengeID, "0", batchID,
+			battlePayload(fmt.Sprintf("synthetic-sealed-frontier-choice-seat%d-", seat), 256))
+	}
+	childID := uuidpkg.New().String()
+	mustFrontierBoundaries(t, h, frontierPlayers, frontierFrozen, challengeID, "1",
+		battleStateHash("sealed-frontier-barrier-1"), "12", frontierBattleNext(childID, "0"))
+	playSealedBattle("frontier child", carol, dave, frontierFrozen, childID, "diagnostic-mod-c", "diagnostic-mod-d")
+
+	status, data, aborted := frontierAbortRaw(t, h, carol, frontierFrozen.sessionID, challengeID, "user_cancel")
+	expectStatus(t, "abort frontier challenge after child", status, http.StatusOK, data)
+	if aborted.Phase != "terminal" {
+		t.Fatalf("frontier challenge after abort = %+v, want terminal", aborted)
+	}
 }

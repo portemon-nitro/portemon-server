@@ -41,10 +41,59 @@ const (
 )
 
 const (
-	terminalBoxSchema     = "gen4-box-v1"
-	terminalDressUpSchema = "gen4-dress-up-v1"
-	terminalReplaySchema  = "gen4-replay-v1"
+	terminalBoxSchema     = "gen4-box-v2"
+	terminalDressUpSchema = "gen4-dress-up-v2"
+	terminalReplaySchema  = "gen4-replay-v2"
 )
+
+// terminalCompatibility is the small header projection derived
+// from a validated publication payload: the record's content
+// requirements, plus the exact replay context for videos. It is
+// stored beside the indexed projections so list and top reads
+// never load the full payload.
+type terminalCompatibility struct {
+	RequiredCapabilities   []string       `json:"required_capabilities"`
+	SimulationCapabilities capabilityList `json:"simulation_capabilities,omitzero"`
+	Engine                 *engineRef     `json:"engine,omitempty"`
+	Ruleset                *string        `json:"ruleset,omitempty"`
+}
+
+// validateTerminalCompatibility checks a decoded projection for
+// its kind: the requirements are always a present valid set, and
+// only a video carries simulation, engine, and ruleset context.
+func validateTerminalCompatibility(kind string, compat terminalCompatibility) (terminalCompatibility, error) {
+	required, err := validateCapabilitySet(compat.RequiredCapabilities, maxCapabilities)
+	if err != nil {
+		return terminalCompatibility{}, err
+	}
+	compat.RequiredCapabilities = required
+	if kind == terminalKindVideo {
+		if compat.SimulationCapabilities == nil || compat.Engine == nil || compat.Ruleset == nil {
+			return terminalCompatibility{}, fmt.Errorf("video compatibility is incomplete")
+		}
+		simulation, simErr := validateCapabilitySet(compat.SimulationCapabilities, maxCapabilities)
+		if simErr != nil {
+			return terminalCompatibility{}, simErr
+		}
+		compat.SimulationCapabilities = simulation
+		if !validOnlineIdentifier(compat.Engine.ID) || !validOnlineIdentifier(compat.Engine.Version) || !validOnlineIdentifier(*compat.Ruleset) {
+			return terminalCompatibility{}, fmt.Errorf("video compatibility engine or ruleset is invalid")
+		}
+	} else if compat.SimulationCapabilities != nil || compat.Engine != nil || compat.Ruleset != nil {
+		return terminalCompatibility{}, fmt.Errorf("non-video compatibility carries replay context")
+	}
+	return compat, nil
+}
+
+// decodeTerminalCompatibility parses and validates one stored
+// compatibility projection.
+func decodeTerminalCompatibility(raw, kind string) (terminalCompatibility, error) {
+	var compat terminalCompatibility
+	if err := json.Unmarshal([]byte(raw), &compat, json.RejectUnknownMembers(true)); err != nil {
+		return terminalCompatibility{}, err
+	}
+	return validateTerminalCompatibility(kind, compat)
+}
 
 // terminalVideoFacilities is the closed facility vocabulary for
 // published battle videos; the frontier facilities share the
@@ -113,38 +162,40 @@ func terminalItemCountsTx(ctx context.Context, tx *sql.Tx, accountID string) (in
 // --- stored publication row ---
 
 type terminalPublicationRow struct {
-	id          string
-	ownerID     string
-	kind        string
-	gameID      string
-	profileJSON string
-	payload     []byte
-	payloadSHA  []byte
-	requestSHA  []byte
-	createdAt   int64
-	expiresAt   int64
-	deletedAt   sql.NullInt64
-	videoNumber sql.NullString
-	boxName     sql.NullString
-	category    sql.NullInt64
-	wallpaper   sql.NullInt64
-	species     sql.NullInt64
-	backdrop    sql.NullInt64
-	facility    sql.NullString
-	country     int
-	region      int
-	views       int64
-	saves       int64
+	id                string
+	ownerID           string
+	kind              string
+	gameID            string
+	profileJSON       string
+	payload           []byte
+	payloadSHA        []byte
+	requestSHA        []byte
+	createdAt         int64
+	expiresAt         int64
+	deletedAt         sql.NullInt64
+	videoNumber       sql.NullString
+	boxName           sql.NullString
+	category          sql.NullInt64
+	wallpaper         sql.NullString
+	species           sql.NullString
+	backdrop          sql.NullString
+	compatibilityJSON string
+	facility          sql.NullString
+	country           int
+	region            int
+	views             int64
+	saves             int64
 }
 
 const terminalPublicationColumns = `id, owner_account_id, kind, game_id, profile_json, payload,
 	payload_sha256, request_sha256, created_at, expires_at, deleted_at, video_number,
-	box_name, category, wallpaper, species, backdrop, facility, country, region, views, saves`
+	box_name, category, wallpaper, species, backdrop, facility, country, region, views, saves,
+	compatibility_json`
 
 const terminalPublicationColumnsP = `p.id, p.owner_account_id, p.kind, p.game_id, p.profile_json,
 	p.payload, p.payload_sha256, p.request_sha256, p.created_at, p.expires_at, p.deleted_at,
 	p.video_number, p.box_name, p.category, p.wallpaper, p.species, p.backdrop, p.facility,
-	p.country, p.region, p.views, p.saves`
+	p.country, p.region, p.views, p.saves, p.compatibility_json`
 
 // terminalHeaderColumnsP is the narrow projection consumed by
 // header browsing (list and top): exactly the scalar/profile
@@ -153,7 +204,7 @@ const terminalPublicationColumnsP = `p.id, p.owner_account_id, p.kind, p.game_id
 // by the authorized detail/receipt paths.
 const terminalHeaderColumnsP = `p.id, p.kind, p.profile_json, p.video_number,
 	p.box_name, p.category, p.wallpaper, p.species, p.backdrop, p.facility,
-	p.views, p.saves, p.created_at`
+	p.views, p.saves, p.created_at, p.compatibility_json`
 
 // collectRows drains rows by scanning each row with scanFn and
 // closes rows before returning, so callers may issue a following
@@ -183,7 +234,8 @@ func scanTerminalHeader(row interface{ Scan(dest ...any) error }) (terminalPubli
 	err := row.Scan(
 		&pub.id, &pub.kind, &pub.profileJSON, &pub.videoNumber,
 		&pub.boxName, &pub.category, &pub.wallpaper, &pub.species,
-		&pub.backdrop, &pub.facility, &pub.views, &pub.saves, &pub.createdAt)
+		&pub.backdrop, &pub.facility, &pub.views, &pub.saves, &pub.createdAt,
+		&pub.compatibilityJSON)
 	if err != nil {
 		return terminalPublicationRow{}, err
 	}
@@ -196,7 +248,8 @@ func scanTerminalPublication(row interface{ Scan(dest ...any) error }) (terminal
 		&pub.id, &pub.ownerID, &pub.kind, &pub.gameID, &pub.profileJSON, &pub.payload,
 		&pub.payloadSHA, &pub.requestSHA, &pub.createdAt, &pub.expiresAt, &pub.deletedAt,
 		&pub.videoNumber, &pub.boxName, &pub.category, &pub.wallpaper, &pub.species,
-		&pub.backdrop, &pub.facility, &pub.country, &pub.region, &pub.views, &pub.saves)
+		&pub.backdrop, &pub.facility, &pub.country, &pub.region, &pub.views, &pub.saves,
+		&pub.compatibilityJSON)
 	if err != nil {
 		return terminalPublicationRow{}, err
 	}
@@ -265,8 +318,16 @@ func (s *Server) terminalInsertPublicationTx(ctx context.Context, tx *sql.Tx, p 
 	if err != nil {
 		return terminalPublicationRow{}, err
 	}
+	compat, compatErr := validateTerminalCompatibility(kind, projections.compatibility)
+	if compatErr != nil {
+		return terminalPublicationRow{}, compatErr
+	}
+	compatibilityJSON, err := json.Marshal(compat)
+	if err != nil {
+		return terminalPublicationRow{}, err
+	}
 	payloadSum := sha256.Sum256(payload)
-	if err := s.checkPhysicalReserveFor(metadataGrowthHeadroom + int64(len(payload)) + int64(len(profileJSON))); err != nil {
+	if err := s.checkPhysicalReserveFor(metadataGrowthHeadroom + int64(len(payload)) + int64(len(profileJSON)) + int64(len(compatibilityJSON))); err != nil {
 		return terminalPublicationRow{}, err
 	}
 	var activeCount, totalCount int64
@@ -288,18 +349,19 @@ func (s *Server) terminalInsertPublicationTx(ctx context.Context, tx *sql.Tx, p 
 		return terminalPublicationRow{}, quotaError("publication retention limit reached")
 	}
 	pub := terminalPublicationRow{
-		id:          publicationID,
-		ownerID:     p.accountID,
-		kind:        kind,
-		gameID:      profile.GameID,
-		profileJSON: string(profileJSON),
-		payload:     payload,
-		payloadSHA:  payloadSum[:],
-		requestSHA:  requestHash,
-		createdAt:   createdAt,
-		expiresAt:   expiresAt,
-		country:     profile.Country,
-		region:      profile.Region,
+		id:                publicationID,
+		ownerID:           p.accountID,
+		kind:              kind,
+		gameID:            profile.GameID,
+		profileJSON:       string(profileJSON),
+		payload:           payload,
+		payloadSHA:        payloadSum[:],
+		requestSHA:        requestHash,
+		createdAt:         createdAt,
+		expiresAt:         expiresAt,
+		country:           profile.Country,
+		region:            profile.Region,
+		compatibilityJSON: string(compatibilityJSON),
 	}
 	if projections.videoNumber != "" {
 		pub.videoNumber = sql.NullString{String: projections.videoNumber, Valid: true}
@@ -311,13 +373,13 @@ func (s *Server) terminalInsertPublicationTx(ctx context.Context, tx *sql.Tx, p 
 		pub.category = sql.NullInt64{Int64: int64(*projections.category), Valid: true}
 	}
 	if projections.wallpaper != nil {
-		pub.wallpaper = sql.NullInt64{Int64: int64(*projections.wallpaper), Valid: true}
+		pub.wallpaper = sql.NullString{String: projections.wallpaper.key(), Valid: true}
 	}
 	if projections.species != nil {
-		pub.species = sql.NullInt64{Int64: int64(*projections.species), Valid: true}
+		pub.species = sql.NullString{String: projections.species.key(), Valid: true}
 	}
 	if projections.backdrop != nil {
-		pub.backdrop = sql.NullInt64{Int64: int64(*projections.backdrop), Valid: true}
+		pub.backdrop = sql.NullString{String: projections.backdrop.key(), Valid: true}
 	}
 	if projections.facility != "" {
 		pub.facility = sql.NullString{String: projections.facility, Valid: true}
@@ -326,17 +388,18 @@ func (s *Server) terminalInsertPublicationTx(ctx context.Context, tx *sql.Tx, p 
 		`INSERT INTO terminal_publications
 		 (id, owner_account_id, kind, game_id, profile_json, payload, payload_sha256, request_sha256,
 		  created_at, expires_at, deleted_at, video_number, box_name, category, wallpaper,
-		  species, backdrop, facility, country, region, views, saves)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0)`,
+		  species, backdrop, facility, country, region, views, saves, compatibility_json)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?)`,
 		pub.id, pub.ownerID, pub.kind, pub.gameID, pub.profileJSON, pub.payload, pub.payloadSHA,
 		pub.requestSHA, pub.createdAt, pub.expiresAt, pub.videoNumber, pub.boxName, pub.category,
-		pub.wallpaper, pub.species, pub.backdrop, pub.facility, pub.country, pub.region); err != nil {
+		pub.wallpaper, pub.species, pub.backdrop, pub.facility, pub.country, pub.region,
+		pub.compatibilityJSON); err != nil {
 		return terminalPublicationRow{}, err
 	}
 	for _, species := range projections.videoSpecies {
 		if _, err := tx.ExecContext(ctx,
 			"INSERT INTO terminal_video_species (publication_id, species) VALUES (?, ?)",
-			pub.id, species); err != nil {
+			pub.id, species.key()); err != nil {
 			return terminalPublicationRow{}, err
 		}
 	}
@@ -344,14 +407,15 @@ func (s *Server) terminalInsertPublicationTx(ctx context.Context, tx *sql.Tx, p 
 }
 
 type terminalProjections struct {
-	videoNumber  string
-	boxName      string
-	category     *int
-	wallpaper    *int
-	species      *int
-	backdrop     *int
-	facility     string
-	videoSpecies []int
+	videoNumber   string
+	boxName       string
+	category      *int
+	wallpaper     *qualifiedRef
+	species       *qualifiedRef
+	backdrop      *qualifiedRef
+	facility      string
+	videoSpecies  []qualifiedRef
+	compatibility terminalCompatibility
 }
 
 func isTerminalVideoNumberCollision(err error) bool {

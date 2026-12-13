@@ -162,6 +162,9 @@ func (s *Server) terminalBoxPublishSpec(rawBody []byte, key string) (terminalPub
 			boxName:   payload.BoxName,
 			category:  &payload.Category,
 			wallpaper: &payload.Wallpaper,
+			compatibility: terminalCompatibility{
+				RequiredCapabilities: payload.RequiredCapabilities,
+			},
 		},
 		insert: func(args terminalPublishInsertArgs) (terminalPublicationRow, error) {
 			return s.terminalInsertPublicationTx(args.ctx, args.tx, args.p, terminalKindBox, args.profile, args.canonical, args.requestHash, args.publicationID, args.projections)
@@ -198,6 +201,9 @@ func (s *Server) terminalDressUpPublishSpec(rawBody []byte, key string) (termina
 		projections: terminalProjections{
 			species:  &payload.Composition.Species,
 			backdrop: &payload.Composition.Backdrop,
+			compatibility: terminalCompatibility{
+				RequiredCapabilities: payload.RequiredCapabilities,
+			},
 		},
 		insert: func(args terminalPublishInsertArgs) (terminalPublicationRow, error) {
 			return s.terminalInsertPublicationTx(args.ctx, args.tx, args.p, terminalKindDressUp, args.profile, args.canonical, args.requestHash, args.publicationID, args.projections)
@@ -224,12 +230,25 @@ func (s *Server) terminalVideoPublishSpec(rawBody []byte, key string) (terminalP
 	if key != publicationID {
 		return terminalPublishSpec{}, invalidRequest("Idempotency-Key must equal publication_id")
 	}
+	simulation := payload.SimulationCapabilities
+	engine := payload.Engine
+	ruleset := payload.Ruleset
 	return terminalPublishSpec{
 		publicationID: publicationID,
 		profileInput:  profileInput,
 		applyProfile: func(profile publicTrainerProfile) ([]byte, error) {
 			payload.Profile = profile
 			return json.Marshal(payload)
+		},
+		projections: terminalProjections{
+			facility:     payload.Facility,
+			videoSpecies: payload.Species,
+			compatibility: terminalCompatibility{
+				RequiredCapabilities:   payload.RequiredCapabilities,
+				SimulationCapabilities: simulation,
+				Engine:                 &engine,
+				Ruleset:                &ruleset,
+			},
 		},
 		insert: func(args terminalPublishInsertArgs) (terminalPublicationRow, error) {
 			var pub terminalPublicationRow
@@ -242,11 +261,9 @@ func (s *Server) terminalVideoPublishSpec(rawBody []byte, key string) (terminalP
 				// A colliding insert fails only that statement; the
 				// retry keeps the whole publication in this one
 				// transaction with a fresh number.
-				pub, insertErr = s.terminalInsertPublicationTx(args.ctx, args.tx, args.p, terminalKindVideo, args.profile, args.canonical, args.requestHash, args.publicationID, terminalProjections{
-					videoNumber:  number,
-					facility:     payload.Facility,
-					videoSpecies: payload.Species,
-				})
+				projections := args.projections
+				projections.videoNumber = number
+				pub, insertErr = s.terminalInsertPublicationTx(args.ctx, args.tx, args.p, terminalKindVideo, args.profile, args.canonical, args.requestHash, args.publicationID, projections)
 				if insertErr == nil {
 					break
 				}
