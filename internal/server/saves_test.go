@@ -33,14 +33,15 @@ type saveMetadata struct {
 }
 
 type saveEnvelopeRequest struct {
-	BaseRevision  string       `json:"base_revision"`
-	TradeSeq      string       `json:"trade_seq"`
-	GameID        string       `json:"game_id"`
-	SaveSchema    string       `json:"save_schema"`
-	PayloadCodec  string       `json:"payload_codec"`
-	PayloadBase64 string       `json:"payload_base64"`
-	SHA256        string       `json:"sha256"`
-	Metadata      saveMetadata `json:"metadata"`
+	BaseRevision         string       `json:"base_revision"`
+	TradeSeq             string       `json:"trade_seq"`
+	GameID               string       `json:"game_id"`
+	SaveSchema           string       `json:"save_schema"`
+	PayloadCodec         string       `json:"payload_codec"`
+	PayloadBase64        string       `json:"payload_base64"`
+	SHA256               string       `json:"sha256"`
+	Metadata             saveMetadata `json:"metadata"`
+	RequiredCapabilities []string     `json:"required_capabilities"`
 }
 
 type savePutResponse struct {
@@ -86,14 +87,15 @@ func sha256Hex(data []byte) string {
 func saveBody(t *testing.T, baseRevision, tradeSeq string, payload []byte) []byte {
 	t.Helper()
 	body, err := json.Marshal(saveEnvelopeRequest{
-		BaseRevision:  baseRevision,
-		TradeSeq:      tradeSeq,
-		GameID:        "test-game",
-		SaveSchema:    "test-save-schema",
-		PayloadCodec:  "test-codec",
-		PayloadBase64: base64.StdEncoding.EncodeToString(payload),
-		SHA256:        sha256Hex(payload),
-		Metadata:      saveMetadata{Title: "Synthetic", PlayerName: "Tester", PlayTimeSeconds: "12"},
+		BaseRevision:         baseRevision,
+		TradeSeq:             tradeSeq,
+		GameID:               "test-game",
+		SaveSchema:           "test-save-schema",
+		PayloadCodec:         "test-codec",
+		PayloadBase64:        base64.StdEncoding.EncodeToString(payload),
+		SHA256:               sha256Hex(payload),
+		Metadata:             saveMetadata{Title: "Synthetic", PlayerName: "Tester", PlayTimeSeconds: "12"},
+		RequiredCapabilities: []string{},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -388,8 +390,9 @@ func TestSaveQuotasDeletionAndOpaqueBytes(t *testing.T) {
 	bad := saveEnvelopeRequest{
 		BaseRevision: "0", TradeSeq: "0", GameID: "test-game", SaveSchema: "test-save-schema",
 		PayloadCodec: "test-codec", PayloadBase64: base64.StdEncoding.EncodeToString([]byte("x")),
-		SHA256:   sha256Hex([]byte("something else")),
-		Metadata: saveMetadata{Title: "Synthetic", PlayerName: "Tester", PlayTimeSeconds: "1"},
+		SHA256:               sha256Hex([]byte("something else")),
+		Metadata:             saveMetadata{Title: "Synthetic", PlayerName: "Tester", PlayTimeSeconds: "1"},
+		RequiredCapabilities: []string{},
 	}
 	badBody, err := json.Marshal(bad)
 	if err != nil {
@@ -413,7 +416,8 @@ func TestSaveQuotasDeletionAndOpaqueBytes(t *testing.T) {
 		env := saveEnvelopeRequest{
 			BaseRevision: "0", TradeSeq: "0", GameID: "test-game", SaveSchema: "test-save-schema",
 			PayloadCodec: "test-codec", PayloadBase64: encoded, SHA256: sha256Hex(rawPayload),
-			Metadata: saveMetadata{Title: "Synthetic", PlayerName: "Tester", PlayTimeSeconds: "1"},
+			Metadata:             saveMetadata{Title: "Synthetic", PlayerName: "Tester", PlayTimeSeconds: "1"},
+			RequiredCapabilities: []string{},
 		}
 		envBody, marshalErr := json.Marshal(env)
 		if marshalErr != nil {
@@ -614,15 +618,16 @@ func TestSaveEnvelopeValidation(t *testing.T) {
 	validEnvelope := func() map[string]any {
 		payload := []byte("validation-payload")
 		return map[string]any{
-			"base_revision":   "0",
-			"trade_seq":       "0",
-			"game_id":         "test-game",
-			"save_schema":     "test-save-schema",
-			"payload_codec":   "test-codec",
-			"payload_base64":  base64.StdEncoding.EncodeToString(payload),
-			"sha256":          sha256Hex(payload),
-			"metadata":        map[string]any{"title": "Synthetic", "player_name": "Tester", "play_time_seconds": "12"},
-			"_raw_sha_target": sha256Hex(payload),
+			"base_revision":         "0",
+			"trade_seq":             "0",
+			"game_id":               "test-game",
+			"save_schema":           "test-save-schema",
+			"payload_codec":         "test-codec",
+			"payload_base64":        base64.StdEncoding.EncodeToString(payload),
+			"sha256":                sha256Hex(payload),
+			"metadata":              map[string]any{"title": "Synthetic", "player_name": "Tester", "play_time_seconds": "12"},
+			"required_capabilities": []string{},
+			"_raw_sha_target":       sha256Hex(payload),
 		}
 	}
 	set := func(env map[string]any, key string, value any) map[string]any {
@@ -950,11 +955,21 @@ func FuzzSaveUploadEnvelope(f *testing.F) {
 		BaseRevision: "0", TradeSeq: "0", GameID: "test-game", SaveSchema: "test-save-schema",
 		PayloadCodec: "test-codec", PayloadBase64: base64.StdEncoding.EncodeToString(validPayload),
 		SHA256: sha256Hex(validPayload), Metadata: saveMetadata{Title: "Fuzz", PlayerName: "Fuzz", PlayTimeSeconds: "1"},
+		RequiredCapabilities: []string{},
 	})
 	if err != nil {
 		f.Fatal(err)
 	}
-	for _, seed := range []string{string(validBody), `{}`, `{"base_revision":"0"}`, `null`, ``, `{"x":`} {
+	capabilityBody, err := json.Marshal(saveEnvelopeRequest{
+		BaseRevision: "0", TradeSeq: "0", GameID: "test-game", SaveSchema: "test-save-schema",
+		PayloadCodec: "test-codec", PayloadBase64: base64.StdEncoding.EncodeToString(validPayload),
+		SHA256: sha256Hex(validPayload), Metadata: saveMetadata{Title: "Fuzz", PlayerName: "Fuzz", PlayTimeSeconds: "1"},
+		RequiredCapabilities: []string{"species.gen5@1"},
+	})
+	if err != nil {
+		f.Fatal(err)
+	}
+	for _, seed := range []string{string(validBody), string(capabilityBody), `{}`, `{"base_revision":"0"}`, `null`, ``, `{"x":`} {
 		f.Add(seed)
 	}
 
@@ -1010,4 +1025,229 @@ func FuzzSaveUploadEnvelope(f *testing.F) {
 			t.Fatal("stored payload digest does not match its bytes")
 		}
 	})
+}
+
+// TestSaveCapabilityRequirementsPerRevision proves per-revision
+// capability metadata round-trips over HTTP through a restart
+// without changing payload bytes, revision identity, exact-replay
+// behaviour, or tombstone shape.
+func TestSaveCapabilityRequirementsPerRevision(t *testing.T) {
+	h := startSvc(t, t.TempDir(), nil)
+	account := mustCreateAccount(t, h, "Saver", "saver-phone")
+	paired := mustPairDevice(t, h, account, "saver-second-phone")
+	saveID := uuidpkg.New().String()
+	payload := []byte("capability-revision-payload")
+
+	baseEnvelope := func() map[string]any {
+		return map[string]any{
+			"base_revision":         "0",
+			"trade_seq":             "0",
+			"game_id":               "test-game",
+			"save_schema":           "test-save-schema",
+			"payload_codec":         "test-codec",
+			"payload_base64":        base64.StdEncoding.EncodeToString(payload),
+			"sha256":                sha256Hex(payload),
+			"metadata":              map[string]any{"title": "Synthetic", "player_name": "Tester", "play_time_seconds": "12"},
+			"required_capabilities": []string{},
+		}
+	}
+	withCaps := func(baseRevision string, caps any) []byte {
+		env := baseEnvelope()
+		env["base_revision"] = baseRevision
+		env["required_capabilities"] = caps
+		return mustMarshal(t, env)
+	}
+	putExpect := func(what string, hh *svcHandle, key string, body []byte, want int) []byte {
+		t.Helper()
+		status, _, data := putSaveDo(t, hh, account.DeviceToken, saveID, key, body, nil)
+		if status != want {
+			t.Fatalf("%s: status = %d, want %d (body: %s)", what, status, want, data)
+		}
+		return data
+	}
+
+	baseCaps := []string{}
+	contentCaps := []string{"species.aurora@1", "species.gen5@1"}
+
+	rev1Key := uuidpkg.New().String()
+	rev1Body := withCaps("0", baseCaps)
+	data := putExpect("base revision put", h, rev1Key, rev1Body, http.StatusOK)
+	var resp savePutResponse
+	decodeInto(t, data, &resp)
+	if resp.Revision != "1" || resp.SHA256 != sha256Hex(payload) {
+		t.Fatalf("base revision response = %+v", resp)
+	}
+
+	rev2Key := uuidpkg.New().String()
+	rev2Body := withCaps("1", contentCaps)
+	data = putExpect("content revision put", h, rev2Key, rev2Body, http.StatusOK)
+	decodeInto(t, data, &resp)
+	if resp.Revision != "2" || resp.SHA256 != sha256Hex(payload) {
+		t.Fatalf("content revision response = %+v, want same digest at revision 2", resp)
+	}
+
+	// Exact replay returns the original revision, never a new one.
+	data = putExpect("exact replay put", h, rev2Key, rev2Body, http.StatusOK)
+	decodeInto(t, data, &resp)
+	if resp.Revision != "2" {
+		t.Fatalf("exact replay revision = %q, want 2", resp.Revision)
+	}
+
+	h = h.restartSvc(t)
+
+	// The durable receipt still replays exactly after restart.
+	data = putExpect("exact replay after restart", h, rev2Key, rev2Body, http.StatusOK)
+	decodeInto(t, data, &resp)
+	if resp.Revision != "2" {
+		t.Fatalf("replay after restart revision = %q, want 2", resp.Revision)
+	}
+
+	capsOf := func(record map[string]any) []string {
+		t.Helper()
+		raw, present := record["required_capabilities"]
+		if !present {
+			t.Fatalf("record omits required_capabilities: %v", record)
+		}
+		list, ok := raw.([]any)
+		if !ok {
+			t.Fatalf("required_capabilities = %#v, want a JSON array ([] for base-only)", raw)
+		}
+		caps := make([]string, 0, len(list))
+		for _, item := range list {
+			text, ok := item.(string)
+			if !ok {
+				t.Fatalf("required_capabilities entry = %#v, want string", item)
+			}
+			caps = append(caps, text)
+		}
+		return caps
+	}
+	wantCaps := func(record map[string]any, want []string) {
+		t.Helper()
+		if got := capsOf(record); !slices.Equal(got, want) {
+			t.Fatalf("required_capabilities = %v, want %v (record: %v)", got, want, record)
+		}
+	}
+	readRecord := func(path string) map[string]any {
+		t.Helper()
+		status, _, body := h.do(t, http.MethodGet, path, nil, authHeaders(paired.DeviceToken, ""))
+		expectStatus(t, "get "+path, status, http.StatusOK, body)
+		var record map[string]any
+		decodeInto(t, body, &record)
+		return record
+	}
+
+	// Head detail (read through the paired device): revision 2
+	// requirements, identical payload bytes and digest.
+	head := readRecord("/v1/saves/" + saveID)
+	if head["revision"] != "2" {
+		t.Fatalf("head revision = %v, want 2", head["revision"])
+	}
+	wantCaps(head, contentCaps)
+	view := mustGetSave(t, h, paired.DeviceToken, saveID, "")
+	assertPayload(t, view, payload)
+
+	// Revision 1 detail keeps its own empty requirement list,
+	// rendered as an explicit [] rather than omitted or null.
+	first := readRecord("/v1/saves/" + saveID + "?revision=1")
+	wantCaps(first, baseCaps)
+
+	// List and versions projections carry each revision's own list.
+	status, _, body := h.do(t, http.MethodGet, "/v1/saves", nil, authHeaders(paired.DeviceToken, ""))
+	expectStatus(t, "list saves", status, http.StatusOK, body)
+	var listed struct {
+		Saves []map[string]any `json:"saves"`
+	}
+	decodeInto(t, body, &listed)
+	if len(listed.Saves) != 1 || listed.Saves[0]["save_id"] != saveID {
+		t.Fatalf("listed saves = %v, want the one saved revision head", listed.Saves)
+	}
+	wantCaps(listed.Saves[0], contentCaps)
+
+	status, _, body = h.do(t, http.MethodGet, "/v1/saves/"+saveID+"/versions", nil, authHeaders(paired.DeviceToken, ""))
+	expectStatus(t, "list versions", status, http.StatusOK, body)
+	var versions struct {
+		Versions []map[string]any `json:"versions"`
+	}
+	decodeInto(t, body, &versions)
+	if len(versions.Versions) != 2 {
+		t.Fatalf("versions = %d, want 2 (body: %s)", len(versions.Versions), body)
+	}
+	if versions.Versions[0]["revision"] != "2" || versions.Versions[1]["revision"] != "1" {
+		t.Fatalf("versions order = %v, want newest first", versions.Versions)
+	}
+	wantCaps(versions.Versions[0], contentCaps)
+	wantCaps(versions.Versions[1], baseCaps)
+
+	// Malformed requirement declarations are refused before any
+	// mutation: omitted, null, unsorted, duplicated, explicit
+	// base label, malformed tokens, and over-bound sets.
+	tooMany := make([]string, 129)
+	for i := range tooMany {
+		tooMany[i] = fmt.Sprintf("cap%03d", i)
+	}
+	tooLong := make([]string, 50)
+	for i := range tooLong {
+		tooLong[i] = fmt.Sprintf("c%02d", i) + strings.Repeat("a", 90)
+	}
+	omittedEnv := baseEnvelope()
+	omittedEnv["base_revision"] = "2"
+	delete(omittedEnv, "required_capabilities")
+	malformed := []struct {
+		name string
+		body []byte
+	}{
+		{"omitted", mustMarshal(t, omittedEnv)},
+		{"null", withCaps("2", nil)},
+		{"unsorted", withCaps("2", []string{"species.gen5@1", "species.aurora@1"})},
+		{"duplicate", withCaps("2", []string{"species.aurora@1", "species.aurora@1"})},
+		{"explicit base label", withCaps("2", []string{"gen4"})},
+		{"empty token", withCaps("2", []string{""})},
+		{"token with space", withCaps("2", []string{"bad cap"})},
+		{"too many entries", withCaps("2", tooMany)},
+		{"too many canonical bytes", withCaps("2", tooLong)},
+	}
+	for _, tc := range malformed {
+		t.Run("malformed/"+tc.name, func(t *testing.T) {
+			data := putExpect("malformed put", h, uuidpkg.New().String(), tc.body, http.StatusBadRequest)
+			if code := errorBodyOf(t, data).Code; code != "invalid_request" {
+				t.Fatalf("malformed put code = %q, want invalid_request (body: %s)", code, data)
+			}
+		})
+	}
+	if got := readRecord("/v1/saves/" + saveID); got["revision"] != "2" {
+		t.Fatalf("head revision after malformed puts = %v, want 2", got["revision"])
+	}
+
+	// A stale base revision loses and changes nothing.
+	staleBody := withCaps("1", baseCaps)
+	putExpect("stale put", h, uuidpkg.New().String(), staleBody, http.StatusConflict)
+	head = readRecord("/v1/saves/" + saveID)
+	if head["revision"] != "2" {
+		t.Fatalf("head revision after stale put = %v, want 2", head["revision"])
+	}
+	wantCaps(head, contentCaps)
+
+	// Deletion tombstones the save: the listed tombstone record
+	// omits required_capabilities entirely.
+	status, data = deleteSaveDo(t, h, account.DeviceToken, saveID, uuidpkg.New().String(), deleteBody(t, "2", "0"))
+	expectStatus(t, "delete save", status, http.StatusOK, data)
+	var delResp savePutResponse
+	decodeInto(t, data, &delResp)
+	if delResp.Revision != "3" || !delResp.Deleted {
+		t.Fatalf("delete response = %+v, want revision 3 deleted", delResp)
+	}
+	status, _, body = h.do(t, http.MethodGet, "/v1/saves", nil, authHeaders(paired.DeviceToken, ""))
+	expectStatus(t, "list saves after delete", status, http.StatusOK, body)
+	decodeInto(t, body, &listed)
+	if len(listed.Saves) != 1 {
+		t.Fatalf("listed saves after delete = %d, want the tombstone", len(listed.Saves))
+	}
+	tombstone := listed.Saves[0]
+	if tombstone["deleted"] != true || tombstone["revision"] != "3" {
+		t.Fatalf("tombstone record = %v", tombstone)
+	}
+	if _, present := tombstone["required_capabilities"]; present {
+		t.Fatalf("tombstone record exposes required_capabilities: %v", tombstone)
+	}
 }

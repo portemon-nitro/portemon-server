@@ -205,8 +205,39 @@ func buildSchemaFourFixture(t *testing.T, dir string, displayNames [2]string) (i
 		})
 	}
 
-	if migrateErr := store.Migrate(ctx, db); migrateErr != nil {
-		t.Fatalf("migrate fixture database: %v", migrateErr)
+	// The production migrator applies every migration through the
+	// attribution backfill and then refuses the capability-column
+	// migration while accounts exist (that refusal is proven by
+	// the store migration tests). This fixture's subject is the
+	// backfill, so it completes that final column step directly
+	// and only then hands the database to the real server.
+	migrateErr := store.Migrate(ctx, db)
+	if migrateErr == nil {
+		t.Fatal("migrate fixture database succeeded past the populated cutover, want refusal")
+	}
+	if !strings.Contains(migrateErr.Error(), "011_content_capabilities.sql") {
+		t.Fatalf("migrate fixture database failed at %v, want the capability-column migration", migrateErr)
+	}
+	body, readErr := os.ReadFile(filepath.Join("..", "store", "migrations", "011_content_capabilities.sql")) // #nosec G304 -- fixed fixture path inside the repository tree
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	sum := sha256.Sum256(body)
+	if writeErr := store.Write(ctx, db, func(tx *sql.Tx) error {
+		if _, execErr := tx.ExecContext(ctx, `ALTER TABLE save_versions
+			ADD COLUMN required_capabilities_json TEXT NOT NULL DEFAULT '[]'
+			CHECK (length(required_capabilities_json) BETWEEN 2 AND 4096
+				AND json_valid(required_capabilities_json)
+				AND json_type(required_capabilities_json) = 'array'
+				AND json_array_length(required_capabilities_json) <= 128)`); execErr != nil {
+			return execErr
+		}
+		_, execErr := tx.ExecContext(ctx,
+			"INSERT INTO schema_migrations (version, name, sha256, applied_at) VALUES (?, ?, ?, ?)",
+			11, "011_content_capabilities.sql", fmt.Sprintf("%x", sum), time.Now().UTC().Format(time.RFC3339))
+		return execErr
+	}); writeErr != nil {
+		t.Fatalf("complete fixture capability column: %v", writeErr)
 	}
 	version, versionErr := store.SchemaVersion(ctx, db, false)
 	if versionErr != nil {
@@ -314,8 +345,8 @@ func moderationDeviceCount(t *testing.T, db *sql.DB, accountID string) int {
 func TestModerationMigrationAttributionAndProjections(t *testing.T) {
 	dir := t.TempDir()
 	version, _, fixtures := buildSchemaFourFixture(t, dir, [2]string{"SameName", "SameName"})
-	if version != 10 {
-		t.Errorf("schema version after migrating the fixture = %d, want 10 with attribution, gift receipt, exchange, terminal, tower, and attempt-generation migrations", version)
+	if version != 11 {
+		t.Errorf("schema version after migrating the fixture = %d, want 11 with attribution, gift receipt, exchange, terminal, tower, attempt-generation, and save-capability migrations", version)
 	}
 	h := startSvc(t, dir, nil)
 

@@ -38,6 +38,10 @@ type saveVersionRow struct {
 	tradeSeq     sql.NullInt64
 	deviceID     sql.NullString
 	createdAt    int64
+	// capabilitiesJSON and hasCapabilities mirror the metadata pair
+	// for the revision's required-capability projection.
+	capabilitiesJSON string
+	hasCapabilities  bool
 }
 
 // record converts the row to its wire form, doing the hex,
@@ -78,6 +82,14 @@ func (row saveVersionRow) record(saveID string, deleted bool) (saveRecordRespons
 	if row.deviceID.Valid {
 		record.DeviceID = strPtr(row.deviceID.String)
 	}
+	if !row.hasCapabilities {
+		return record, errors.New("save version is missing its capability set")
+	}
+	capabilities, capsErr := decodeStoredCapabilitySet(row.capabilitiesJSON, maxCapabilities)
+	if capsErr != nil {
+		return record, capsErr
+	}
+	record.RequiredCapabilities = capabilityList(capabilities)
 	return record, nil
 }
 
@@ -102,12 +114,12 @@ func (s *Server) loadSaveVersion(ctx context.Context, accountID, saveID string, 
 	var payload []byte
 	row := saveVersionRow{revision: revision}
 	err := s.db.QueryRowContext(ctx,
-		`SELECT v.payload, v.sha256, v.game_id, v.save_schema, v.payload_codec, v.metadata_json, v.trade_seq, v.device_id, v.created_at
+		`SELECT v.payload, v.sha256, v.game_id, v.save_schema, v.payload_codec, v.metadata_json, v.trade_seq, v.device_id, v.created_at, v.required_capabilities_json
 		 FROM save_versions v JOIN save_heads h ON h.account_id = v.account_id AND h.save_id = v.save_id
 		 WHERE v.account_id = ? AND v.save_id = ? AND v.revision = ?`,
 		accountID, saveID, revision).Scan(
 		&payload, &row.digest, &row.gameID, &row.saveSchema, &row.payloadCodec, &row.metadataJSON,
-		&row.tradeSeq, &row.deviceID, &row.createdAt)
+		&row.tradeSeq, &row.deviceID, &row.createdAt, &row.capabilitiesJSON)
 	if errors.Is(err, sql.ErrNoRows) {
 		return view, false, nil
 	}
@@ -115,6 +127,7 @@ func (s *Server) loadSaveVersion(ctx context.Context, accountID, saveID string, 
 		return view, false, err
 	}
 	row.hasMetadata = true
+	row.hasCapabilities = true
 	record, recordErr := row.record(saveID, false)
 	if recordErr != nil {
 		return view, false, recordErr
@@ -230,7 +243,7 @@ func (s *Server) listVersions(w http.ResponseWriter, r *http.Request, saveID str
 		return
 	}
 	rows, err := s.db.QueryContext(r.Context(),
-		`SELECT revision, game_id, save_schema, payload_codec, sha256, metadata_json, trade_seq, device_id, created_at
+		`SELECT revision, game_id, save_schema, payload_codec, sha256, metadata_json, trade_seq, device_id, created_at, required_capabilities_json
 		FROM save_versions WHERE account_id = ? AND save_id = ? ORDER BY revision DESC LIMIT ?`,
 		p.accountID, saveID, retainedRevisions)
 	if err != nil {
@@ -242,12 +255,13 @@ func (s *Server) listVersions(w http.ResponseWriter, r *http.Request, saveID str
 	out := saveVersionsResponse{Versions: []saveRecordResponse{}}
 	for rows.Next() {
 		var row saveVersionRow
-		if scanErr := rows.Scan(&row.revision, &row.gameID, &row.saveSchema, &row.payloadCodec, &row.digest, &row.metadataJSON, &row.tradeSeq, &row.deviceID, &row.createdAt); scanErr != nil {
+		if scanErr := rows.Scan(&row.revision, &row.gameID, &row.saveSchema, &row.payloadCodec, &row.digest, &row.metadataJSON, &row.tradeSeq, &row.deviceID, &row.createdAt, &row.capabilitiesJSON); scanErr != nil {
 			s.log.Error("list versions scan failed", slog.String("request_id", requestIDFrom(r)), slog.String("error", scanErr.Error()))
 			s.writeError(w, r, unavailableError())
 			return
 		}
 		row.hasMetadata = true
+		row.hasCapabilities = true
 		record, metaErr := row.record("", false)
 		if metaErr != nil {
 			s.log.Error("list versions metadata decode failed", slog.String("request_id", requestIDFrom(r)), slog.String("error", metaErr.Error()))
@@ -292,7 +306,7 @@ func (s *Server) listSaves(w http.ResponseWriter, r *http.Request) {
 	}
 	rows, err := s.db.QueryContext(r.Context(),
 		`SELECT h.save_id, h.revision, h.deleted, h.updated_at,
-		        v.game_id, v.save_schema, v.payload_codec, v.sha256, v.metadata_json, v.trade_seq, v.device_id
+		        v.game_id, v.save_schema, v.payload_codec, v.sha256, v.metadata_json, v.trade_seq, v.device_id, v.required_capabilities_json
 		 FROM save_heads h
 		 LEFT JOIN save_versions v
 		   ON v.account_id = h.account_id AND v.save_id = h.save_id AND v.revision = h.revision
@@ -338,12 +352,15 @@ func scanListRecord(rows *sql.Rows) (saveRecordResponse, error) {
 	var saveID string
 	var deletedInt int
 	var metadataJSON sql.NullString
+	var capabilitiesJSON sql.NullString
 	scanErr := rows.Scan(&saveID, &row.revision, &deletedInt, &row.createdAt,
-		&row.gameID, &row.saveSchema, &row.payloadCodec, &row.digest, &metadataJSON, &row.tradeSeq, &row.deviceID)
+		&row.gameID, &row.saveSchema, &row.payloadCodec, &row.digest, &metadataJSON, &row.tradeSeq, &row.deviceID, &capabilitiesJSON)
 	if scanErr != nil {
 		return saveRecordResponse{SaveID: saveID}, scanErr
 	}
 	row.metadataJSON = metadataJSON.String
 	row.hasMetadata = metadataJSON.Valid
+	row.capabilitiesJSON = capabilitiesJSON.String
+	row.hasCapabilities = capabilitiesJSON.Valid
 	return row.record(saveID, deletedInt == 1)
 }

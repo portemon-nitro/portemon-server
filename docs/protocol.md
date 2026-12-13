@@ -158,8 +158,19 @@ current state. It refuses a deleted save and an old-epoch
 indeterminate listing exactly as new ownership mutations do.
 
 `PUT /v1/saves/{id}` accepts exactly
-`{base_revision,trade_seq,game_id,save_schema,payload_codec,payload_base64,sha256,metadata}`
+`{base_revision,trade_seq,game_id,save_schema,payload_codec,payload_base64,sha256,metadata,required_capabilities}`
 where `metadata` is exactly `{title,player_name,play_time_seconds}`
+and `required_capabilities` is the revision's declared content
+requirement set (see Content capabilities and qualified
+references below): a strictly ascending, duplicate-free JSON
+array of at most 128 capability identifiers whose canonical
+compact encoding is at most 4096 bytes, with `[]` for a base-only
+revision. The member is required on every upload: omitting it,
+sending `null`, sending an unsorted or duplicated list, listing
+the implicit base label explicitly, or exceeding either bound is
+400 `invalid_request` before any mutation. The delete request
+carries no capability member, and the PUT success body is
+unchanged.
 (title at most 64 Unicode scalars, player_name at most 32,
 play_time_seconds a canonical decimal string). The three identifiers
 are 1–96 characters from `[a-z0-9:._/@-]` starting alphanumeric.
@@ -182,8 +193,19 @@ updates require the exact current revision and the current
 List paging uses `after` (exclusive lexical save-ID cursor) and
 `limit` (1–100, default 100). `next_after` is the last returned ID when
 another page exists, otherwise null. List records are
-`{save_id,revision,deleted,game_id,save_schema,payload_codec,sha256,metadata,trade_seq,updated_at,device_id}`;
+`{save_id,revision,deleted,game_id,save_schema,payload_codec,sha256,metadata,trade_seq,updated_at,device_id,required_capabilities}`;
 tombstones expose only `{save_id,revision,deleted:true,updated_at}`.
+Every nondeleted record in list, detail, and version history
+carries its own revision's `required_capabilities`, with an
+explicit `[]` for a base-only revision; a tombstone omits the
+member. Capability requirements never gate a save read: an
+unsupported save remains listed, visible, and downloadable, and
+the client decides locally whether it can adopt the bytes
+(`docs/game-integration.md`). The same payload bytes uploaded
+again at a new base revision with a different requirement set
+are a new revision with the unchanged digest; the requirement
+set is part of the exact request bytes an idempotency replay
+must repeat.
 Fetching a tombstoned head or any historical payload of a deleted save
 returns 410 `save_deleted` with the tombstone revision in details.
 Deleting advances the revision into a permanent tombstone; the ID
@@ -214,6 +236,75 @@ When the snapshot `trade_seq` differs from current online state, or an
 sequence return 409 `trade_history_conflict` or `trade_pending` and the
 client must reconcile before adopting stored bytes. Timestamps never
 decide conflicts.
+
+## Content capabilities and qualified references
+
+Capabilities are exact, versioned, provider-independent labels
+for content vocabularies: independently implemented providers
+can supply the same contract, and a new incompatible
+interpretation gets a new label. Matching is exact and
+case-sensitive — there is no prefix, version-range, or generation
+implication, no registry, and no inference from mod ids, build
+versions, or hashes. A record declares the capabilities its
+interpretation actually needs; a client declares the sets it can
+currently use. A record is structurally admissible for a client
+only when every declared requirement is in the client's
+supported set (`required ⊆ supported`). The server stores and
+compares these claims only; it never resolves, installs, or
+verifies implementations, and a successful server check is never
+a substitute for the client's own catalog and dependency checks.
+
+A capability set on the wire is a JSON array in strictly
+ascending byte order with no duplicates. Every entry is an
+identifier of 1–96 characters: an alphanumeric first character,
+then alphanumerics and `. _ : @ / -`. A set holds at most 128
+entries and its canonical compact JSON encoding is at most 4096
+bytes (a per-record sidecar in a structured record holds at most
+32). The base vocabulary label `gen4` is implicit and must never
+appear as an explicit set member. An empty array is a valid
+base-only set and is always rendered `[]`, never omitted or
+`null` where a set is carried. Unsorted, duplicated, malformed,
+or over-bound sets are refused with 400 `invalid_request`
+rather than silently repaired; a serializer sorts and
+deduplicates before sending. Reads that take a supported set
+use one `capabilities` query parameter whose value is the
+comma-separated ascending token list (`capabilities=` is the
+valid empty set); a missing parameter, a duplicated key, a
+malformed percent escape, an empty element, or an over-bound
+set is 400. Reads partitioned by a competition class take one
+`competition_ruleset` parameter holding exactly one nonempty
+identifier. A syntactically valid exchange or team whose actual
+requirements are not admitted by the supported set is refused
+409 `content_capability_incompatible` with no mutation; that
+code never replaces the existing conflict outcomes for committed
+replays, stale heads, or closed ownership.
+
+A qualified reference is the two-member object
+`{"namespace":"gen4","id":"25"}`. The namespace is a capability
+identifier (1–96 characters, exact case) naming the vocabulary
+that defines the token; the reserved base namespace is `gen4`,
+and unknown non-base namespaces are admitted as labels — the
+server keeps no registry. The `id` is a stable
+vocabulary-local token of 1–64 bytes matching
+`[A-Za-z0-9][A-Za-z0-9._-]*`: numeric tokens and named semantic
+keys are both first-class, and the token is never a runtime
+catalog ordinal. All-decimal tokens must be canonical (no
+leading zero) and within 0–65535; `0` appears only in the base
+namespace where a field documents a zero sentinel, never in a
+non-base namespace. The base namespace admits only canonical
+decimal tokens within the owning field's base range. The
+canonical storage and query key is `namespace:id`, split at the
+last colon (at most 161 bytes); colons, spaces, and non-ASCII
+bytes inside an id are refused, as are null or numeric JSON ids
+and extra members. Equality is the whole pair: `species.gen5@1`
+token `494`, `species.gen9@1` token `906`, and
+`species.aurora@1` token `494` are three different resources,
+and supporting one generation never implies another. A
+reference in a non-base namespace is admissible in a record only
+when that exact namespace appears in the record's declared
+requirements; a base reference needs no declaration. The kind
+of a field decides the comparison domain; no comparison crosses
+kinds.
 
 ## Online presence and facilities
 

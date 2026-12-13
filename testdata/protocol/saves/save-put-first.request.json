@@ -12,6 +12,7 @@
       "title": "Fixture Save",
       "player_name": "Fixture Player",
       "play_time_seconds": "60"
-    }
+    },
+    "required_capabilities": []
   }
 }

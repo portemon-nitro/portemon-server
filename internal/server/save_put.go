@@ -44,14 +44,15 @@ type storedSaveMetadata struct {
 }
 
 type savePutRequest struct {
-	BaseRevision  *string         `json:"base_revision"`
-	TradeSeq      *string         `json:"trade_seq"`
-	GameID        *string         `json:"game_id"`
-	SaveSchema    *string         `json:"save_schema"`
-	PayloadCodec  *string         `json:"payload_codec"`
-	PayloadBase64 *string         `json:"payload_base64"`
-	SHA256        *string         `json:"sha256"`
-	Metadata      *saveMetadataIn `json:"metadata"`
+	BaseRevision         *string         `json:"base_revision"`
+	TradeSeq             *string         `json:"trade_seq"`
+	GameID               *string         `json:"game_id"`
+	SaveSchema           *string         `json:"save_schema"`
+	PayloadCodec         *string         `json:"payload_codec"`
+	PayloadBase64        *string         `json:"payload_base64"`
+	SHA256               *string         `json:"sha256"`
+	Metadata             *saveMetadataIn `json:"metadata"`
+	RequiredCapabilities *[]string       `json:"required_capabilities"`
 }
 
 type saveDeleteRequest struct {
@@ -91,6 +92,10 @@ type saveRecordResponse struct {
 	TradeSeq     *string             `json:"trade_seq,omitempty"`
 	UpdatedAt    string              `json:"updated_at"`
 	DeviceID     *string             `json:"device_id,omitempty"`
+	// RequiredCapabilities is the revision's own validated set;
+	// a present empty set encodes as an explicit [] while a
+	// tombstone's nil set omits the member entirely.
+	RequiredCapabilities capabilityList `json:"required_capabilities,omitzero"`
 }
 
 type saveViewResponse struct {
@@ -119,13 +124,27 @@ type validatedSavePut struct {
 	shaHex       string
 	digest       []byte
 	metadata     storedSaveMetadata
+	// requiredCapabilities is the detached validated set for this
+	// revision; capabilitiesJSON is its canonical compact encoding
+	// stored with the version row.
+	requiredCapabilities []string
+	capabilitiesJSON     []byte
 }
 
 func validateSavePut(req savePutRequest) (validatedSavePut, error) {
 	var out validatedSavePut
 	if req.BaseRevision == nil || req.TradeSeq == nil || req.GameID == nil || req.SaveSchema == nil ||
-		req.PayloadCodec == nil || req.PayloadBase64 == nil || req.SHA256 == nil || req.Metadata == nil {
+		req.PayloadCodec == nil || req.PayloadBase64 == nil || req.SHA256 == nil || req.Metadata == nil ||
+		req.RequiredCapabilities == nil {
 		return out, invalidRequest("all save fields are required")
+	}
+	capabilities, capsErr := validateCapabilitySet(*req.RequiredCapabilities, maxCapabilities)
+	if capsErr != nil {
+		return out, capsErr
+	}
+	capabilitiesJSON, capsErr := json.Marshal(capabilities)
+	if capsErr != nil {
+		return out, capsErr
 	}
 	base, ok := parseDecimalString(*req.BaseRevision)
 	if !ok {
@@ -188,6 +207,8 @@ func validateSavePut(req savePutRequest) (validatedSavePut, error) {
 			PlayerName:      *meta.PlayerName,
 			PlayTimeSeconds: *meta.PlayTimeSeconds,
 		},
+		requiredCapabilities: capabilities,
+		capabilitiesJSON:     capabilitiesJSON,
 	}
 	return out, nil
 }
@@ -249,11 +270,12 @@ func (s *Server) putSave(w http.ResponseWriter, r *http.Request, saveID string) 
 	}
 	reply, writeErr := s.writeOnce(r.Context(), p, http.MethodPut, r.URL.Path, key, rawBody, receiptFull, func(tx *sql.Tx) (mutationReply, error) {
 		ctx := r.Context()
-		// A new version grows the files by up to the payload;
-		// charge that worst case against the reserve before any
-		// insert (the in-transaction quota check below re-checks
-		// against the live filesystem as the WAL grows).
-		if err := s.checkPhysicalReserveFor(int64(len(env.payload))); err != nil {
+		// A new version grows the files by up to the payload plus
+		// its capability metadata; charge that worst case against
+		// the reserve before any insert (the in-transaction quota
+		// check below re-checks against the live filesystem as the
+		// WAL grows).
+		if err := s.checkPhysicalReserveFor(int64(len(env.payload) + len(env.capabilitiesJSON))); err != nil {
 			return mutationReply{}, err
 		}
 		if err := s.ensurePlaythroughTx(ctx, tx, p.accountID, saveID); err != nil {
@@ -484,10 +506,10 @@ func advanceSaveHeadTx(ctx context.Context, tx *sql.Tx, accountID, saveID string
 
 func insertSaveVersionTx(ctx context.Context, tx *sql.Tx, accountID, saveID string, revision int64, env validatedSavePut, metadataJSON []byte, deviceID string, now int64) error {
 	_, err := tx.ExecContext(ctx,
-		`INSERT INTO save_versions (account_id, save_id, revision, payload, sha256, game_id, save_schema, payload_codec, metadata_json, trade_seq, device_id, created_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		`INSERT INTO save_versions (account_id, save_id, revision, payload, sha256, game_id, save_schema, payload_codec, metadata_json, trade_seq, device_id, created_at, required_capabilities_json)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		accountID, saveID, revision, env.payload, env.digest, env.gameID, env.saveSchema, env.payloadCodec,
-		string(metadataJSON), env.tradeSeq, deviceID, now)
+		string(metadataJSON), env.tradeSeq, deviceID, now, string(env.capabilitiesJSON))
 	return err
 }
 

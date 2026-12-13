@@ -79,6 +79,32 @@ client tests before any downloaded save is adopted. The server stores
 and returns exactly the supplied decoded bytes and does not parse,
 normalize, or merge them.
 
+Every upload also declares `required_capabilities`: the exact
+content contracts the payload bytes need in order to be
+interpreted, derived from the actual resolved content and its
+dependency closure — not from the installed mod list as a whole.
+The serializer emits the set sorted and deduplicated (the server
+refuses an unsorted or duplicated declaration rather than
+repairing it), and `[]` whenever the revision is base-only, even
+if cosmetic mods are installed. The needed checks, in order:
+
+- Before decoding a downloaded save, recognize its `save_schema`
+  and `payload_codec`, and confirm every entry of its
+  `required_capabilities` is in the client's currently usable
+  supported set. Then verify the bytes are data-only, and check
+  the resolved catalog and the actual dependencies again before
+  adoption: the declaration is a claim to be verified locally,
+  not proof.
+- An unsupported save stays visible and downloadable, but it
+  must not overwrite the current valid local save. Show an
+  explicit unavailable state instead; never drop unavailable
+  content to force adoption, and never install mods
+  automatically to make the check pass.
+- The same checks apply to the client's own upload: bind the
+  requirement set from the content being saved, so a receiving
+  device with a different usable set can refuse or accept
+  structurally before it decodes anything.
+
 ## Conflict handling
 
 Only the user decides between local, cloud, and keep-both outcomes.

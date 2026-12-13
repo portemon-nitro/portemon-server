@@ -30,6 +30,23 @@ forward-only migrations record schema history; snapshots publish
 through `VACUUM INTO`, verification, sync, and rename, never by
 copying live files.
 
+Each save revision carries the content capabilities its payload
+declares (`required_capabilities`) as immutable metadata stored
+with the version row in one bounded column: compact canonical
+JSON, at most 128 entries and 4096 bytes, enforced by a CHECK
+guard in addition to application validation. The set is part of
+the revision, not of mutable playthrough state, so list, detail,
+and history reads return the revision's own list; the metadata
+is pruned and deleted together with its payload row, its byte
+length is charged in the save write's physical-reserve headroom,
+and a tombstone record carries no set at all. A stored array
+that fails validation on read fails the read closed (the
+unavailable/internal mapping) rather than being coerced to an
+empty set. The column was added by a migration that applies only
+while the accounts table is empty and refuses a populated
+pre-release database with rollback; such a disposable database
+is recreated explicitly rather than upgraded in place.
+
 A trade round has exactly one persisted terminal decision,
 `committed` or `aborted`, written atomically with both
 playthrough trade heads. Terminal rows are never rewritten:
