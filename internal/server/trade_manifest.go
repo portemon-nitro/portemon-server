@@ -1,7 +1,6 @@
 package server
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -116,15 +115,10 @@ func encodeTradeManifest(serviceID, recoveryEpoch, tradeID string, revision int6
 	if len(body) > maxTradeManifestBytes {
 		return nil, zero, errors.New("trade manifest exceeds the byte bound")
 	}
-	// Guard the privacy boundary mechanically: the encoded bytes must
-	// never contain a private identity field name.
-	for _, banned := range [][]byte{
-		[]byte("account_id"), []byte("device_id"), []byte("playthrough_id"),
-		[]byte("local_save_sha256"), []byte("expected_trade_seq"), []byte("resulting_trade_seq"),
-	} {
-		if bytes.Contains(body, banned) {
-			return nil, zero, errors.New("trade manifest would leak a private field")
-		}
-	}
+	// The privacy boundary is structural: only the typed
+	// tradeManifestWire/manifestOfferWire and sessionContract
+	// fields above are ever encoded, so no private identity
+	// member can appear. Arbitrary capability labels are public
+	// values and are never scanned as if they were field names.
 	return body, sha256.Sum256(body), nil
 }

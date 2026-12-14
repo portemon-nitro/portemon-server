@@ -247,19 +247,23 @@ func requireRefCapability(ref qualifiedRef, required []string) error {
 // decodeStoredCapabilitySet decodes one stored canonical
 // capability array and revalidates it against the caller's
 // count bound, so a malformed durable projection fails closed
-// instead of being coerced to an empty set.
+// instead of being coerced to an empty set. Every failure is
+// a plain (non-client) error: a semantically invalid stored
+// array is durable corruption, never a 400 describing the
+// caller's request, so the cause is carried as text only and
+// does not unwrap to *apiError.
 func decodeStoredCapabilitySet(text string, maxCount int) ([]string, error) {
 	var stored []string
 	if err := json.Unmarshal([]byte(text), &stored); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("stored capability set is invalid: %v", err)
 	}
 	validated, err := validateCapabilitySet(stored, maxCount)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("stored capability set is invalid: %v", err)
 	}
 	canonical, err := json.Marshal(validated)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("stored capability set is invalid: %v", err)
 	}
 	if string(canonical) != text {
 		return nil, fmt.Errorf("stored capability set is not canonical")

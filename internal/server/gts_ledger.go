@@ -164,7 +164,7 @@ func (l gtsListingRow) profile() publicTrainerProfile {
 func (l gtsListingRow) wanted() (gtsWantedWire, error) {
 	species, err := parseQualifiedRefKey(l.wantedSpecies, 1, 493, false)
 	if err != nil {
-		return gtsWantedWire{}, err
+		return gtsWantedWire{}, fmt.Errorf("stored exchange wanted species is invalid: %v", err)
 	}
 	return gtsWantedWire{
 		Species:  species,
@@ -204,10 +204,10 @@ func validateStoredGTSPreview(preview gtsPreviewWire, required []string) error {
 	for _, check := range checks {
 		in := &qualifiedRefInput{Namespace: &check.ref.Namespace, ID: &check.ref.ID}
 		if _, err := validateQualifiedRef(in, check.baseMin, check.baseMax, check.allowZero); err != nil {
-			return err
+			return fmt.Errorf("stored exchange preview reference is invalid: %v", err)
 		}
 		if err := requireRefCapability(check.ref, required); err != nil {
-			return err
+			return fmt.Errorf("stored exchange preview requirement is invalid: %v", err)
 		}
 	}
 	if preview.Level < 1 || preview.Level > 100 || !gtsPreviewGenders[preview.Gender] || preview.IsEgg ||
@@ -397,8 +397,14 @@ func loadGTSOperationTx(ctx context.Context, tx *sql.Tx, operationID string) (gt
 
 // gtsItemCountsTx returns the item count for exchange rows: one
 // item per listing row (owner account) and per operation row
-// (acting account), globally and for the account. Acknowledging
-// an operation updates its existing row, so it adds no item.
+// (acting account), plus one reserved future item per
+// outstanding listing (open or fulfilled, owner account),
+// globally and for the account. The reservation prefunds the
+// completion operation a claim or withdrawal will insert:
+// terminal settlement consumes it instead of growing the
+// aggregate, and the reservation is derived from the listing
+// rows themselves. Acknowledging an operation updates its
+// existing row, so it adds no item.
 func gtsItemCountsTx(ctx context.Context, tx *sql.Tx, accountID string) (int64, int64, error) {
 	var accountListings, globalListings int64
 	if err := tx.QueryRowContext(ctx,
@@ -418,7 +424,16 @@ func gtsItemCountsTx(ctx context.Context, tx *sql.Tx, accountID string) (int64, 
 		"SELECT COUNT(*) FROM gts_operations").Scan(&globalOps); err != nil {
 		return 0, 0, err
 	}
-	return accountListings + accountOps, globalListings + globalOps, nil
+	var accountReserved, globalReserved int64
+	if err := tx.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM gts_listings WHERE owner_account_id = ? AND state IN ('open', 'fulfilled')", accountID).Scan(&accountReserved); err != nil {
+		return 0, 0, err
+	}
+	if err := tx.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM gts_listings WHERE state IN ('open', 'fulfilled')").Scan(&globalReserved); err != nil {
+		return 0, 0, err
+	}
+	return accountListings + accountOps + accountReserved, globalListings + globalOps + globalReserved, nil
 }
 
 // gtsStateInfo is the outstanding-listing projection shared by the

@@ -1140,3 +1140,63 @@ func TestCompetitivePoolsMigrationFromEmpty010Prefix(t *testing.T) {
 		}
 	}
 }
+
+// TestAttributionBackfillFromSchemaFourPrefix proves the
+// account-moderation migration (005) through the real migrator:
+// two accounts sharing one display name at schema 4 each gain a
+// distinct server-minted report reference, resolvable to exactly
+// their own account.
+func TestAttributionBackfillFromSchemaFourPrefix(t *testing.T) {
+	ctx := context.Background()
+	migrations, err := currentMigrations()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(migrations) < 5 {
+		t.Fatalf("embedded migrations = %d, want at least 5", len(migrations))
+	}
+	db := openEmptyTestDB(t)
+	if err := migrateFS(ctx, db, migrations[:4]); err != nil {
+		t.Fatalf("migrate schema-4 prefix: %v", err)
+	}
+	for i, id := range []string{"account-one", "account-two"} {
+		if _, err := db.ExecContext(ctx,
+			"INSERT INTO accounts (id, display_name, friend_code, recovery_hash, created_at) VALUES (?, 'SameName', ?, zeroblob(32), ?)",
+			id, fmt.Sprintf("%012d", i+1), i+1); err != nil {
+			t.Fatalf("insert account %s: %v", id, err)
+		}
+	}
+	if err := migrateFS(ctx, db, migrations[:5]); err != nil {
+		t.Fatalf("migrate through attribution backfill: %v", err)
+	}
+	refs := map[string]string{}
+	for _, id := range []string{"account-one", "account-two"} {
+		var ref string
+		if err := db.QueryRowContext(ctx,
+			"SELECT report_ref FROM account_moderation WHERE account_id = ?", id).Scan(&ref); err != nil {
+			t.Fatalf("read backfilled reference for %s: %v", id, err)
+		}
+		if len(ref) != 32 {
+			t.Fatalf("backfilled reference for %s = %q, want 32 characters", id, ref)
+		}
+		for _, c := range ref {
+			if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+				t.Fatalf("backfilled reference %q is not lowercase hex", ref)
+			}
+		}
+		refs[ref] = id
+	}
+	if len(refs) != 2 {
+		t.Fatalf("accounts sharing a display name share a backfilled reference: %v", refs)
+	}
+	for ref, id := range refs {
+		var resolved string
+		if err := db.QueryRowContext(ctx,
+			"SELECT account_id FROM account_moderation WHERE report_ref = ?", ref).Scan(&resolved); err != nil {
+			t.Fatalf("resolve backfilled reference: %v", err)
+		}
+		if resolved != id {
+			t.Fatalf("reference %q resolves to %s, want %s", ref, resolved, id)
+		}
+	}
+}

@@ -1,5 +1,48 @@
 package server
 
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json/v2"
+	"fmt"
+)
+
+// decodeStoredTowerTeam is the single stored-team decoder for
+// the campaign paths: it strictly decodes one persisted team,
+// revalidates it, verifies its digest, and checks its
+// canonical requirement projection against the stored
+// sidecar. When supported is non-nil it also rechecks the
+// subset predicate the SQL filter applied. Every failure is
+// a plain (non-client) error: the bytes describe durable
+// state, not the caller's request, so corruption surfaces as
+// an internal failure (with rollback in a mutation) rather
+// than a 400/409.
+func decodeStoredTowerTeam(teamJSON, teamSHA, requiredJSON string, supported []string) (towerTeamRecord, error) {
+	var in towerTeamInput
+	if err := json.Unmarshal([]byte(teamJSON), &in, json.RejectUnknownMembers(true)); err != nil {
+		return towerTeamRecord{}, fmt.Errorf("stored tower team is invalid: %v", err)
+	}
+	team, err := validateTowerTeam(&in)
+	if err != nil {
+		return towerTeamRecord{}, fmt.Errorf("stored tower team is invalid: %v", err)
+	}
+	sum := sha256.Sum256([]byte(teamJSON))
+	if hex.EncodeToString(sum[:]) != teamSHA {
+		return towerTeamRecord{}, fmt.Errorf("stored tower team digest mismatch")
+	}
+	canonical, err := json.Marshal(team.RequiredCapabilities)
+	if err != nil {
+		return towerTeamRecord{}, fmt.Errorf("stored tower team is invalid: %v", err)
+	}
+	if string(canonical) != requiredJSON {
+		return towerTeamRecord{}, fmt.Errorf("stored tower team capability projection mismatch")
+	}
+	if supported != nil && !capabilitiesContain(supported, team.RequiredCapabilities) {
+		return towerTeamRecord{}, fmt.Errorf("stored tower team violates its capability projection")
+	}
+	return team, nil
+}
+
 func isBaseZeroRef(ref qualifiedRef) bool {
 	return ref.Namespace == "gen4" && ref.ID == "0"
 }

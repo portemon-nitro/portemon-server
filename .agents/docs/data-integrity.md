@@ -199,8 +199,12 @@ configured total item budget (`PORTEMON_STORAGE_BUDGET_ITEMS`).
   the save is deleted) and are never pruned to make room.
 - **Exchange ledger.** Listings charge one item per row to
   the owner; operations charge one item per row to the acting
-  account. Acknowledging an operation updates its existing
-  row, so it adds no item.
+  account; and each outstanding listing (open or fulfilled)
+  charges the owner one additional reserved item for its
+  future completion operation, derived from the listing rows
+  themselves. Acknowledging an operation updates its existing
+  row, so it adds no item; a claim or withdrawal consumes the
+  reservation instead of growing the aggregate.
   New operations are admitted only within the per-account
   operation cap after reserving one completion row per
   outstanding listing, so terminal settlement always has its
@@ -289,10 +293,16 @@ configured total item budget (`PORTEMON_STORAGE_BUDGET_ITEMS`).
 - **Tower challenges and teams.** A rank row, a challenge
   row, and a published team row charge one item each. All of
   it sits in the same account and aggregate budgets, summed once
-  into the shared aggregate. Creation is refused on quota or
-  physical reserve before any row lands; the terminal result
-  adds no new row, so it never fails on a new discretionary
-  item, and rank update, optional publication (including
+  into the shared aggregate, plus one reserved future item
+  per open ranked challenge (including an indeterminate
+  older-epoch open challenge) counted across every ruleset
+  pool. Creation is refused on quota or physical reserve
+  before any row lands, so the reservation is prefunded: a
+  publishing terminal result consumes it for its new team
+  row and never grows the aggregate, while a no-publish
+  result, abandon, and expiry release it, and the terminal
+  result never fails on a new discretionary item. Rank
+  update, optional publication (including
   atomic oldest-team replacement at the twenty-team cap), and
   the committed outcome land in one transaction. Open
   challenges expire after thirty days with no inferred result;

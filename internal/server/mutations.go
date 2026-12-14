@@ -75,8 +75,9 @@ const (
 	// with it. A NEW discretionary domain write
 	// (newDomainWrite) is admitted by writeOnce against both
 	// logical budgets in its single post-mutation aggregate
-	// pass; a terminal decision that adds no row (a tower result)
-	// and an inert replay need no new logical admission.
+	// pass; a terminal decision whose growth was prefunded by a
+	// reservation (a tower result publishing a team) and an
+	// inert replay need no new logical admission.
 	// Callers must be able to point at the durable fields that
 	// establish the binding; a row that merely exists is not a
 	// binding (see receiptResourceIdentity for the weaker,
@@ -202,8 +203,9 @@ func (s *Server) writeOnce(ctx context.Context, p principal, method, path, key s
 			// single admission owner for new discretionary
 			// growth: a newDomainWrite must fit both logical
 			// budgets in this one post-mutation aggregate
-			// pass, while a terminal decision that adds no row and
-			// an inert replay commit at any capacity.
+			// pass, while a terminal decision whose growth was
+			// prefunded by a reservation and an inert replay
+			// commit at any capacity.
 			if result.newDomainWrite {
 				accountItems, globalItems, countsErr := domainItemCountsTx(ctx, tx, p.accountID)
 				if countsErr != nil {

@@ -32,44 +32,48 @@ func (s *Server) getTowerState(w http.ResponseWriter, r *http.Request, playthrou
 		return
 	}
 	ctx := r.Context()
-	var exists int
+	now := s.now().Unix()
+	// One coherent statement anchored on the playthrough: rank
+	// for the requested pool and the single outstanding
+	// challenge across all pools are read from the same
+	// snapshot, so a concurrent result committing between
+	// statements can never yield a rank/challenge pair that
+	// never existed. Discovery uses the same effective-state
+	// rule as admission and reads: a current-epoch open
+	// challenge counts only before expiry, while an old-epoch
+	// open challenge stays current (indeterminate) regardless
+	// of expiry, so its owner can always discover the ID that
+	// explicit abandon closes. An absent rank defaults to 1;
+	// an absent playthrough is the only no-row outcome.
+	var rank int
+	var current sql.NullString
+	var currentRuleset sql.NullString
 	err = s.db.QueryRowContext(ctx,
-		"SELECT COUNT(*) FROM playthroughs WHERE account_id = ? AND playthrough_id = ?",
-		p.accountID, playthroughID).Scan(&exists)
+		`SELECT COALESCE(r.rank, 1), c.id, c.competition_ruleset
+		 FROM playthroughs p
+		 LEFT JOIN tower_ranks r
+		   ON r.account_id = p.account_id AND r.playthrough_id = p.playthrough_id
+		  AND r.competition_ruleset = ?
+		 LEFT JOIN (
+		   SELECT id, competition_ruleset FROM tower_challenges
+		   WHERE account_id = ? AND playthrough_id = ? AND state = 'open'
+		     AND (creation_epoch <> ? OR expires_at > ?)
+		   ORDER BY created_at DESC LIMIT 1
+		 ) c ON c.id IS NOT NULL
+		 WHERE p.account_id = ? AND p.playthrough_id = ?`,
+		competitionRuleset, p.accountID, playthroughID, s.meta.RecoveryEpoch, now,
+		p.accountID, playthroughID).Scan(&rank, &current, &currentRuleset)
+	if errors.Is(err, sql.ErrNoRows) {
+		s.writeError(w, r, notFoundError())
+		return
+	}
 	if err != nil {
 		s.log.Error("read tower state failed", slog.String("request_id", requestIDFrom(r)), slog.String("error", err.Error()))
 		s.writeError(w, r, unavailableError())
 		return
 	}
-	if exists == 0 {
-		s.writeError(w, r, notFoundError())
-		return
-	}
-	rank := 1
-	err = s.db.QueryRowContext(ctx,
-		"SELECT rank FROM tower_ranks WHERE account_id = ? AND playthrough_id = ? AND competition_ruleset = ?",
-		p.accountID, playthroughID, competitionRuleset).Scan(&rank)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		s.log.Error("read tower rank failed", slog.String("request_id", requestIDFrom(r)), slog.String("error", err.Error()))
-		s.writeError(w, r, unavailableError())
-		return
-	}
-	now := s.now().Unix()
-	// Discovery uses the same effective-state rule as admission
-	// and reads: a current-epoch open challenge counts only
-	// before expiry, while an old-epoch open challenge stays
-	// current (indeterminate) regardless of expiry, so its owner
-	// can always discover the ID that explicit abandon closes.
-	var current sql.NullString
-	var currentRuleset sql.NullString
-	err = s.db.QueryRowContext(ctx,
-		`SELECT id, competition_ruleset FROM tower_challenges
-		 WHERE account_id = ? AND playthrough_id = ? AND state = 'open'
-		   AND (creation_epoch <> ? OR expires_at > ?)
-		 ORDER BY created_at DESC LIMIT 1`,
-		p.accountID, playthroughID, s.meta.RecoveryEpoch, now).Scan(&current, &currentRuleset)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		s.log.Error("read tower current challenge failed", slog.String("request_id", requestIDFrom(r)), slog.String("error", err.Error()))
+	if current.Valid != currentRuleset.Valid {
+		s.log.Error("read tower state failed", slog.String("request_id", requestIDFrom(r)), slog.String("error", "challenge id and ruleset disagree"))
 		s.writeError(w, r, unavailableError())
 		return
 	}
@@ -77,10 +81,8 @@ func (s *Server) getTowerState(w http.ResponseWriter, r *http.Request, playthrou
 	if current.Valid {
 		value := current.String
 		resp.CurrentChallengeID = &value
-		if currentRuleset.Valid {
-			ruleValue := currentRuleset.String
-			resp.CurrentChallengeRuleset = &ruleValue
-		}
+		ruleValue := currentRuleset.String
+		resp.CurrentChallengeRuleset = &ruleValue
 	}
 	s.writeJSON(w, r, http.StatusOK, resp)
 }
@@ -235,8 +237,8 @@ func (s *Server) listTowerLeaders(w http.ResponseWriter, r *http.Request) {
 	// and the result set is fully consumed and closed before
 	// the response is written.
 	rows, err := s.db.QueryContext(r.Context(),
-		`SELECT room, id, wins, profile_json, team_json FROM (
-			SELECT t.room, t.id, t.wins, t.profile_json, t.team_json,
+		`SELECT room, id, wins, profile_json, team_json, team_sha256, required_capabilities_json FROM (
+			SELECT t.room, t.id, t.wins, t.profile_json, t.team_json, t.team_sha256, t.required_capabilities_json,
 				ROW_NUMBER() OVER (PARTITION BY t.room ORDER BY t.created_at ASC, t.id ASC) AS rn
 			 FROM tower_teams t
 			 JOIN account_moderation m ON m.account_id = t.owner_account_id AND m.banned_at IS NULL
@@ -251,14 +253,16 @@ func (s *Server) listTowerLeaders(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	type leaderRow struct {
-		room, wins  int
-		teamID      string
-		profileJSON string
-		teamJSON    string
+		room, wins   int
+		teamID       string
+		profileJSON  string
+		teamJSON     string
+		teamSHA      string
+		requiredJSON string
 	}
 	leaderRows, scanErr, rowErr := collectRows(rows, func(scanRows *sql.Rows) (leaderRow, error) {
 		var row leaderRow
-		if err := scanRows.Scan(&row.room, &row.teamID, &row.wins, &row.profileJSON, &row.teamJSON); err != nil {
+		if err := scanRows.Scan(&row.room, &row.teamID, &row.wins, &row.profileJSON, &row.teamJSON, &row.teamSHA, &row.requiredJSON); err != nil {
 			return leaderRow{}, err
 		}
 		return row, nil
@@ -281,8 +285,8 @@ func (s *Server) listTowerLeaders(w http.ResponseWriter, r *http.Request) {
 			s.writeError(w, r, unavailableError())
 			return
 		}
-		var team towerTeamRecord
-		if teamErr := json.Unmarshal([]byte(row.teamJSON), &team, json.RejectUnknownMembers(true)); teamErr != nil {
+		team, teamErr := decodeStoredTowerTeam(row.teamJSON, row.teamSHA, row.requiredJSON, supported)
+		if teamErr != nil {
 			s.log.Error("list tower leaders team decode failed", slog.String("request_id", requestIDFrom(r)), slog.String("error", teamErr.Error()))
 			s.writeError(w, r, unavailableError())
 			return

@@ -157,7 +157,7 @@ func decodeTowerFrozenEntries(snapshot []byte, wantDigest, wantRuleset string) (
 	}
 	supported, err := validateCapabilitySet(frozen.SupportedCapabilities, maxCapabilities)
 	if err != nil {
-		return frozen, err
+		return frozen, fmt.Errorf("stored tower snapshot capabilities are invalid: %v", err)
 	}
 	frozen.SupportedCapabilities = supported
 	if frozen.Entries == nil {
@@ -195,8 +195,16 @@ func towerResponseFromRow(ch towerChallengeRow, now int64, currentEpoch string) 
 
 // towerItemCountsTx returns the item count for tower ranks,
 // challenges, and published teams: one item per row in each
-// table, for the account and globally. It is summed exactly
-// once into the shared aggregate in checkQuotasTx.
+// table, plus one reserved future item per open ranked
+// challenge (including an indeterminate older-epoch open
+// challenge, which still owns its settlement right). The
+// reservation prefunds the team row a publishing terminal
+// result may insert: settlement consumes it, while
+// no-publish completion, abandon, and expiry release it with
+// no new row. Reservations are derived from the challenge
+// rows themselves, counted across every ruleset pool, for
+// the account and globally. It is summed exactly once into
+// the shared aggregate in checkQuotasTx.
 func towerItemCountsTx(ctx context.Context, tx *sql.Tx, accountID string) (int64, int64, error) {
 	var accountRank, globalRank int64
 	if err := tx.QueryRowContext(ctx,
@@ -225,8 +233,17 @@ func towerItemCountsTx(ctx context.Context, tx *sql.Tx, accountID string) (int64
 		"SELECT COUNT(*) FROM tower_teams").Scan(&globalTeams); err != nil {
 		return 0, 0, err
 	}
-	return accountRank + accountChallenges + accountTeams,
-		globalRank + globalChallenges + globalTeams, nil
+	var accountReserved, globalReserved int64
+	if err := tx.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM tower_challenges WHERE account_id = ? AND state = 'open' AND mode = 'ranked'", accountID).Scan(&accountReserved); err != nil {
+		return 0, 0, err
+	}
+	if err := tx.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM tower_challenges WHERE state = 'open' AND mode = 'ranked'").Scan(&globalReserved); err != nil {
+		return 0, 0, err
+	}
+	return accountRank + accountChallenges + accountTeams + accountReserved,
+		globalRank + globalChallenges + globalTeams + globalReserved, nil
 }
 
 func towerRankTx(ctx context.Context, tx *sql.Tx, accountID, playthroughID, competitionRuleset string) (int, bool, error) {

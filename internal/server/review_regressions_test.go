@@ -1035,9 +1035,11 @@ func TestGTSResponsesReleaseGateAndTransactionBeforeWrite(t *testing.T) {
 	}
 }
 
-// Exchange charges count items: one per listing row and one per
-// operation row. New-operation admission additionally reserves
-// one completion slot per outstanding listing.
+// Exchange charges count items: one per listing row and one
+// per operation row, plus one reserved completion item per
+// outstanding listing. New-operation admission additionally
+// reserves one completion slot per outstanding listing in the
+// per-account operation cap.
 func TestGTSChargesAndOperationSlotsReserveCompletion(t *testing.T) {
 	h := startSvc(t, t.TempDir(), nil)
 	owner := mustCreateAccount(t, h, "ChargeOwner", "charge-owner-phone")
@@ -1062,9 +1064,21 @@ func TestGTSChargesAndOperationSlotsReserveCompletion(t *testing.T) {
 	if err := tx.Rollback(); err != nil {
 		t.Fatal(err)
 	}
-	// One deposit operation and one listing row count 2 items.
-	if accountItems != 2 {
-		t.Fatalf("exchange item count = %d, want 2 (one listing item + one operation item)", accountItems)
+	// Two rows exist (one deposit operation, one listing) but
+	// three items are charged: the outstanding listing also
+	// reserves its future completion item.
+	if accountItems != 3 {
+		t.Fatalf("exchange item count = %d, want 3 (one listing item + one operation item + one reserved completion item)", accountItems)
+	}
+	var listingRows, operationRows int64
+	if err := h.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM gts_listings WHERE owner_account_id = ?", owner.AccountID).Scan(&listingRows); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM gts_operations WHERE account_id = ?", owner.AccountID).Scan(&operationRows); err != nil {
+		t.Fatal(err)
+	}
+	if listingRows != 1 || operationRows != 1 {
+		t.Fatalf("exchange rows = %d listings + %d operations, want 1 + 1 actual rows behind the 3 charged items", listingRows, operationRows)
 	}
 
 	// At 4095 recorded operations the final slot must stay

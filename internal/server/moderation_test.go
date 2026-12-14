@@ -2,13 +2,11 @@ package server
 
 import (
 	"context"
-	"crypto/sha256"
 	"database/sql"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"net/http"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -91,236 +89,15 @@ func moderationOwnViewOf(t *testing.T, h *svcHandle, token string) moderationOwn
 	return view
 }
 
-// moderationFixtureAccount is one pre-attribution account row paired
-// with the plaintext device credential a client would hold.
+// moderationFixtureAccount is one account created through the
+// ordinary registration endpoint on a current-schema service,
+// paired with the credential that client holds.
 type moderationFixtureAccount struct {
 	accountID   string
 	deviceID    string
 	deviceToken string
 	friendCode  string
 	displayName string
-}
-
-// buildSchemaFourFixture writes a database at the last
-// pre-attribution schema carrying two accounts that share one
-// display name, then migrates it with the production migrator. The
-// seeded rows stand in for accounts registered before attribution
-// existed; everything after the migrate call goes through the real
-// server.
-func buildSchemaFourFixture(t *testing.T, dir string, displayNames [2]string) (int, string, []moderationFixtureAccount) {
-	t.Helper()
-	ctx := context.Background()
-	path := filepath.Join(dir, "portemon.db")
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600) // #nosec G304 -- test-only temp directory path
-	if err != nil {
-		t.Fatal(err)
-	}
-	if closeErr := file.Close(); closeErr != nil {
-		t.Fatal(closeErr)
-	}
-	db, err := store.Open(ctx, path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { mustClose(t, db) }()
-
-	serviceID := uuidpkg.New().String()
-	epoch := uuidpkg.New().String()
-	migrationNames := []string{
-		"001_core.sql",
-		"002_recovery_history.sql",
-		"003_accounts_saves.sql",
-		"004_trades.sql",
-	}
-	if writeErr := store.Write(ctx, db, func(tx *sql.Tx) error {
-		if _, execErr := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (
-			version INTEGER PRIMARY KEY,
-			name TEXT NOT NULL,
-			sha256 TEXT NOT NULL,
-			applied_at TEXT NOT NULL
-		)`); execErr != nil {
-			return execErr
-		}
-		return nil
-	}); writeErr != nil {
-		t.Fatalf("create migration ledger: %v", writeErr)
-	}
-	for i, name := range migrationNames {
-		body, readErr := os.ReadFile(filepath.Join("..", "store", "migrations", name)) // #nosec G304 -- fixed fixture path inside the repository tree
-		if readErr != nil {
-			t.Fatal(readErr)
-		}
-		sum := sha256.Sum256(body)
-		version := i + 1
-		if writeErr := store.Write(ctx, db, func(tx *sql.Tx) error {
-			if _, execErr := tx.ExecContext(ctx, string(body)); execErr != nil {
-				return execErr
-			}
-			if version == 1 {
-				if _, execErr := tx.ExecContext(ctx,
-					"INSERT INTO server_meta (singleton, service_id, recovery_epoch) VALUES (1, ?, ?)",
-					serviceID, epoch); execErr != nil {
-					return execErr
-				}
-			}
-			_, execErr := tx.ExecContext(ctx,
-				"INSERT INTO schema_migrations (version, name, sha256, applied_at) VALUES (?, ?, ?, ?)",
-				version, name, fmt.Sprintf("%x", sum), time.Now().UTC().Format(time.RFC3339))
-			return execErr
-		}); writeErr != nil {
-			t.Fatalf("apply fixture migration %s: %v", name, writeErr)
-		}
-	}
-
-	friendCodes := [2]string{"000000000001", "000000000002"}
-	fixtures := make([]moderationFixtureAccount, 0, 2)
-	for i, displayName := range displayNames {
-		accountID := uuidpkg.New().String()
-		deviceID := uuidpkg.New().String()
-		token, tokenHash, mintErr := mintSecret(tokenPrefixDevice, "portemon-device-token-v1")
-		if mintErr != nil {
-			t.Fatal(mintErr)
-		}
-		recoveryHash := sha256.Sum256([]byte("schema-four-fixture-recovery\x00" + accountID))
-		createdAt := int64(1700000000 + i)
-		if writeErr := store.Write(ctx, db, func(tx *sql.Tx) error {
-			if _, execErr := tx.ExecContext(ctx,
-				"INSERT INTO accounts (id, display_name, friend_code, recovery_hash, created_at) VALUES (?, ?, ?, ?, ?)",
-				accountID, displayName, friendCodes[i], recoveryHash[:], createdAt); execErr != nil {
-				return execErr
-			}
-			_, execErr := tx.ExecContext(ctx,
-				"INSERT INTO devices (id, account_id, name, token_hash, issued_epoch, created_at, revoked_at) VALUES (?, ?, ?, ?, ?, ?, NULL)",
-				deviceID, accountID, "fixture-device", tokenHash, epoch, createdAt)
-			return execErr
-		}); writeErr != nil {
-			t.Fatalf("seed fixture account: %v", writeErr)
-		}
-		fixtures = append(fixtures, moderationFixtureAccount{
-			accountID:   accountID,
-			deviceID:    deviceID,
-			deviceToken: token,
-			friendCode:  friendCodes[i],
-			displayName: displayName,
-		})
-	}
-
-	// The production migrator applies every migration through the
-	// attribution backfill and then refuses the capability-column
-	// migration while accounts exist (that refusal is proven by
-	// the store migration tests). This fixture's subject is the
-	// backfill, so it completes that final column step directly
-	// and only then hands the database to the real server.
-	migrateErr := store.Migrate(ctx, db)
-	if migrateErr == nil {
-		t.Fatal("migrate fixture database succeeded past the populated cutover, want refusal")
-	}
-	if !strings.Contains(migrateErr.Error(), "011_content_capabilities.sql") {
-		t.Fatalf("migrate fixture database failed at %v, want the capability-column migration", migrateErr)
-	}
-	body, readErr := os.ReadFile(filepath.Join("..", "store", "migrations", "011_content_capabilities.sql")) // #nosec G304 -- fixed fixture path inside the repository tree
-	if readErr != nil {
-		t.Fatal(readErr)
-	}
-	sum := sha256.Sum256(body)
-	if writeErr := store.Write(ctx, db, func(tx *sql.Tx) error {
-		if _, execErr := tx.ExecContext(ctx, `ALTER TABLE save_versions
-			ADD COLUMN required_capabilities_json TEXT NOT NULL DEFAULT '[]'
-			CHECK (length(required_capabilities_json) BETWEEN 2 AND 4096
-				AND json_valid(required_capabilities_json)
-				AND json_type(required_capabilities_json) = 'array'
-				AND json_array_length(required_capabilities_json) <= 128)`); execErr != nil {
-			return execErr
-		}
-		_, execErr := tx.ExecContext(ctx,
-			"INSERT INTO schema_migrations (version, name, sha256, applied_at) VALUES (?, ?, ?, ?)",
-			11, "011_content_capabilities.sql", fmt.Sprintf("%x", sum), time.Now().UTC().Format(time.RFC3339))
-		return execErr
-	}); writeErr != nil {
-		t.Fatalf("complete fixture capability column: %v", writeErr)
-	}
-	// The trade cutover migration carries the same populated
-	// refusal, so this fixture completes its schema step directly
-	// as well: the file's DDL without the guard statements, with
-	// the ledger row carrying the file checksum.
-	body012, readErr := os.ReadFile(filepath.Join("..", "store", "migrations", "012_qualified_trades.sql")) // #nosec G304 -- fixed fixture path inside the repository tree
-	if readErr != nil {
-		t.Fatal(readErr)
-	}
-	sum012 := sha256.Sum256(body012)
-	ddlLines := make([]string, 0, len(body012))
-	for _, line := range strings.Split(string(body012), "\n") {
-		if strings.Contains(line, "capability_cutover_guard") {
-			continue
-		}
-		ddlLines = append(ddlLines, line)
-	}
-	if writeErr := store.Write(ctx, db, func(tx *sql.Tx) error {
-		if _, execErr := tx.ExecContext(ctx, strings.Join(ddlLines, "\n")); execErr != nil {
-			return execErr
-		}
-		_, execErr := tx.ExecContext(ctx,
-			"INSERT INTO schema_migrations (version, name, sha256, applied_at) VALUES (?, ?, ?, ?)",
-			12, "012_qualified_trades.sql", fmt.Sprintf("%x", sum012), time.Now().UTC().Format(time.RFC3339))
-		return execErr
-	}); writeErr != nil {
-		t.Fatalf("complete fixture qualified trades column: %v", writeErr)
-	}
-	// The qualified-terminal cutover carries the same refusal, so
-	// this fixture completes its schema step directly as well.
-	body013, readErr := os.ReadFile(filepath.Join("..", "store", "migrations", "013_qualified_terminal.sql")) // #nosec G304 -- fixed fixture path inside the repository tree
-	if readErr != nil {
-		t.Fatal(readErr)
-	}
-	sum013 := sha256.Sum256(body013)
-	ddl013 := make([]string, 0, len(body013))
-	for _, line := range strings.Split(string(body013), "\n") {
-		if strings.Contains(line, "capability_cutover_guard") {
-			continue
-		}
-		ddl013 = append(ddl013, line)
-	}
-	if writeErr := store.Write(ctx, db, func(tx *sql.Tx) error {
-		if _, execErr := tx.ExecContext(ctx, strings.Join(ddl013, "\n")); execErr != nil {
-			return execErr
-		}
-		_, execErr := tx.ExecContext(ctx,
-			"INSERT INTO schema_migrations (version, name, sha256, applied_at) VALUES (?, ?, ?, ?)",
-			13, "013_qualified_terminal.sql", fmt.Sprintf("%x", sum013), time.Now().UTC().Format(time.RFC3339))
-		return execErr
-	}); writeErr != nil {
-		t.Fatalf("complete fixture qualified terminal schema: %v", writeErr)
-	}
-	// The competitive-ruleset cutover carries the same refusal, so
-	// this fixture completes its schema step directly as well.
-	body014, readErr := os.ReadFile(filepath.Join("..", "store", "migrations", "014_competitive_rulesets.sql")) // #nosec G304 -- fixed fixture path inside the repository tree
-	if readErr != nil {
-		t.Fatal(readErr)
-	}
-	sum014 := sha256.Sum256(body014)
-	ddl014 := make([]string, 0, len(body014))
-	for _, line := range strings.Split(string(body014), "\n") {
-		if strings.Contains(line, "capability_cutover_guard") {
-			continue
-		}
-		ddl014 = append(ddl014, line)
-	}
-	if writeErr := store.Write(ctx, db, func(tx *sql.Tx) error {
-		if _, execErr := tx.ExecContext(ctx, strings.Join(ddl014, "\n")); execErr != nil {
-			return execErr
-		}
-		_, execErr := tx.ExecContext(ctx,
-			"INSERT INTO schema_migrations (version, name, sha256, applied_at) VALUES (?, ?, ?, ?)",
-			14, "014_competitive_rulesets.sql", fmt.Sprintf("%x", sum014), time.Now().UTC().Format(time.RFC3339))
-		return execErr
-	}); writeErr != nil {
-		t.Fatalf("complete fixture competitive pools schema: %v", writeErr)
-	}
-	version, versionErr := store.SchemaVersion(ctx, db, false)
-	if versionErr != nil {
-		t.Fatalf("read fixture schema version: %v", versionErr)
-	}
-	return version, epoch, fixtures
 }
 
 func moderationFixturePlayer(t *testing.T, fixture moderationFixtureAccount, trainer string) *onlinePlayer {
@@ -419,13 +196,24 @@ func moderationDeviceCount(t *testing.T, db *sql.DB, accountID string) int {
 	return count
 }
 
-func TestModerationMigrationAttributionAndProjections(t *testing.T) {
-	dir := t.TempDir()
-	version, _, fixtures := buildSchemaFourFixture(t, dir, [2]string{"SameName", "SameName"})
-	if version != 14 {
-		t.Errorf("schema version after migrating the fixture = %d, want 14 with attribution, gift receipt, exchange, terminal, tower, attempt-generation, save-capability, qualified-trade, qualified-terminal, and competitive-ruleset migrations", version)
+func TestModerationAttributionAndProjections(t *testing.T) {
+	h := startSvc(t, t.TempDir(), nil)
+	// Two ordinary accounts sharing one display name on a real
+	// current initialized service. (The historical schema-004 to
+	// 005 attribution backfill is proven at the store layer with
+	// the real migrator prefix machinery; populated historical
+	// databases are not expected to boot this binary.)
+	fixtures := make([]moderationFixtureAccount, 0, 2)
+	for _, device := range []string{"fixture-device-one", "fixture-device-two"} {
+		acct := mustCreateAccount(t, h, "SameName", device)
+		fixtures = append(fixtures, moderationFixtureAccount{
+			accountID:   acct.AccountID,
+			deviceID:    acct.DeviceID,
+			deviceToken: acct.DeviceToken,
+			friendCode:  acct.FriendCode,
+			displayName: "SameName",
+		})
 	}
-	h := startSvc(t, dir, nil)
 
 	// The completed feature is discoverable.
 	status, _, data := h.do(t, http.MethodGet, "/v1/info", nil, nil)
@@ -444,7 +232,7 @@ func TestModerationMigrationAttributionAndProjections(t *testing.T) {
 		t.Errorf("info features = %v, want the moderation feature listed", info.Features)
 	}
 
-	// Both pre-attribution accounts sharing one display name receive
+	// Both accounts sharing one display name receive
 	// distinct server-minted references in their own account read.
 	views := make([]moderationOwnView, len(fixtures))
 	for i, fixture := range fixtures {

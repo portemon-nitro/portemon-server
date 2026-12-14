@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json/v2"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -171,69 +172,87 @@ func rankingWeekChangedError() *apiError {
 	return conflictError("ranking_week_changed", "rankings week has changed")
 }
 
-// terminalJointGroupSums sums one record's values per trainer
-// type, birth month, and favorite species within one
-// competition pool over the accounts eligible to be displayed,
-// in a single joint GROUP BY query whose rows are accumulated
-// into the three marginal maps in Go. Banned contributors are
-// excluded, so a ban changes visible totals retroactively. The
-// trainer and month maps are zero-filled from their universes;
-// the species map is keyed by the canonical qualified key and
-// holds only species present in the data, excluding gen4:0
-// (the egg/no-species sentinel), which never stands in the
-// species groups. Streaming the rows keeps memory at the
-// marginal maps alone regardless of the group count, so no
-// per-dimension fallback query is needed.
-func terminalJointGroupSums(ctx context.Context, db interface {
-	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
-}, week int64, recordID int, competitionRuleset string, trainerUniverse, monthUniverse []int,
-) (trainerSums, monthSums map[int]int64, speciesSums map[string]int64, err error) {
-	trainerSums = make(map[int]int64, len(trainerUniverse))
-	for _, id := range trainerUniverse {
-		trainerSums[id] = 0
-	}
-	monthSums = make(map[int]int64, len(monthUniverse))
-	for _, id := range monthUniverse {
-		monthSums[id] = 0
-	}
-	speciesSums = make(map[string]int64)
-	rows, err := db.QueryContext(ctx,
-		`SELECT r.trainer_type, r.birth_month, r.favorite_species, COALESCE(SUM(r.value), 0)
+// terminalGroupSumsTx sums one grouped dimension for one
+// record within one competition pool over the accounts
+// eligible to be displayed. Banned contributors are excluded,
+// so a ban changes visible totals retroactively. The trainer
+// and month dimensions are closed universes: callers zero-fill
+// them from those universes. The species dimension is open
+// (arbitrary qualified namespaces), so its bounded top-N
+// selection is done in SQL (see terminalRecordStandings)
+// instead of accumulating every observed species in Go.
+func terminalGroupSumsTx(ctx context.Context, tx *sql.Tx, week int64, recordID int, competitionRuleset, groupColumn string) (map[int]int64, error) {
+	sums := map[int]int64{}
+	rows, err := tx.QueryContext(ctx,
+		`SELECT r.`+groupColumn+`, COALESCE(SUM(r.value), 0)
 		 FROM terminal_rankings r
 		 JOIN account_moderation m ON m.account_id = r.account_id AND m.banned_at IS NULL
 		 WHERE r.week = ? AND r.record_id = ? AND r.competition_ruleset = ?
-		 GROUP BY r.trainer_type, r.birth_month, r.favorite_species`, week, recordID, competitionRuleset)
+		 GROUP BY r.`+groupColumn, week, recordID, competitionRuleset)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, err
 	}
-	var scanErr error
+	defer func() { _ = rows.Close() }()
 	for rows.Next() {
-		var trainerID, monthID int
-		var speciesKey string
+		var id int
 		var total int64
-		if scanErr = rows.Scan(&trainerID, &monthID, &speciesKey, &total); scanErr != nil {
-			break
+		if err := rows.Scan(&id, &total); err != nil {
+			return nil, err
 		}
-		trainerSums[trainerID] += total
-		monthSums[monthID] += total
-		if speciesKey != "gen4:0" {
-			speciesSums[speciesKey] += total
+		sums[id] = total
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	return sums, nil
+}
+
+// terminalSpeciesSumsTx returns only the bounded top species
+// groups for one record and pool, excluding the gen4:0
+// sentinel, ordered by descending total with ties by
+// ascending canonical key (binary collation). SQLite owns
+// the aggregation and selection, so Go memory stays bounded
+// by the returned rows regardless of how many distinct
+// qualified species the pool holds.
+func terminalSpeciesSumsTx(ctx context.Context, tx *sql.Tx, week int64, recordID int, competitionRuleset string) ([]terminalRankedGroup, error) {
+	rows, err := tx.QueryContext(ctx,
+		`SELECT r.favorite_species, COALESCE(SUM(r.value), 0)
+		 FROM terminal_rankings r
+		 JOIN account_moderation m ON m.account_id = r.account_id AND m.banned_at IS NULL
+		 WHERE r.week = ? AND r.record_id = ? AND r.competition_ruleset = ?
+		   AND r.favorite_species <> 'gen4:0'
+		 GROUP BY r.favorite_species
+		 ORDER BY SUM(r.value) DESC, r.favorite_species COLLATE BINARY ASC
+		 LIMIT ?`, week, recordID, competitionRuleset, terminalSpeciesTopCount)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	groups := []terminalRankedGroup{}
+	for rows.Next() {
+		var key string
+		var total int64
+		if err := rows.Scan(&key, &total); err != nil {
+			return nil, err
 		}
+		groups = append(groups, terminalRankedGroup{speciesKey: key, score: total})
 	}
-	rowErr := rows.Err()
-	_ = rows.Close()
-	if scanErr != nil {
-		return nil, nil, nil, scanErr
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
-	if rowErr != nil {
-		return nil, nil, nil, rowErr
+	if err := rows.Close(); err != nil {
+		return nil, err
 	}
-	return trainerSums, monthSums, speciesSums, nil
+	return groups, nil
 }
 
 type terminalRankedGroup struct {
-	id    int
-	score int64
+	id         int
+	speciesKey string
+	score      int64
 }
 
 func terminalOrderGroups(sums map[int]int64, universe []int, top int) []terminalRankedGroup {
@@ -269,9 +288,25 @@ func (s *Server) terminalRecordStandings(ctx context.Context, week int64, record
 	out := terminalRecordStandings{RecordID: recordID}
 	trainerUniverse := terminalTrainerTypeUniverse
 	monthUniverse := terminalBirthMonthUniverse
-	// One joint query accumulates all three marginals; species
-	// zero is already excluded from speciesSums.
-	trainerSums, monthSums, speciesSums, err := terminalJointGroupSums(ctx, s.db, week, recordID, competitionRuleset, trainerUniverse, monthUniverse)
+	// All three projections read in one read transaction, so
+	// they describe one snapshot. Trainer and month sums are
+	// zero-filled from their fixed universes by
+	// terminalOrderGroups; the species top-20 is selected in
+	// SQL at the database owner.
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return out, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	trainerSums, err := terminalGroupSumsTx(ctx, tx, week, recordID, competitionRuleset, "trainer_type")
+	if err != nil {
+		return out, err
+	}
+	monthSums, err := terminalGroupSumsTx(ctx, tx, week, recordID, competitionRuleset, "birth_month")
+	if err != nil {
+		return out, err
+	}
+	ordered, err := terminalSpeciesSumsTx(ctx, tx, week, recordID, competitionRuleset)
 	if err != nil {
 		return out, err
 	}
@@ -285,30 +320,13 @@ func (s *Server) terminalRecordStandings(ctx context.Context, week int64, record
 			BirthMonth: group.id, Rank: rank + 1, Score: strconv.FormatInt(group.score, 10),
 		})
 	}
-	// Species groups are keyed by their canonical qualified key:
-	// descending score, ties by ascending key, so the same
-	// token in two namespaces never conflates.
-	type speciesGroup struct {
-		key   string
-		score int64
-	}
-	ordered := make([]speciesGroup, 0, len(speciesSums))
-	for key, score := range speciesSums {
-		ordered = append(ordered, speciesGroup{key: key, score: score})
-	}
-	sort.Slice(ordered, func(i, j int) bool {
-		if ordered[i].score != ordered[j].score {
-			return ordered[i].score > ordered[j].score
-		}
-		return ordered[i].key < ordered[j].key
-	})
-	if len(ordered) > terminalSpeciesTopCount {
-		ordered = ordered[:terminalSpeciesTopCount]
-	}
+	// Species groups arrive already bounded and ordered by
+	// descending score, ties by ascending canonical key, so
+	// the same token in two namespaces never conflates.
 	for rank, group := range ordered {
-		ref, refErr := parseQualifiedRefKey(group.key, 0, terminalSpeciesMax, true)
+		ref, refErr := parseQualifiedRefKey(group.speciesKey, 0, terminalSpeciesMax, true)
 		if refErr != nil {
-			return out, refErr
+			return out, fmt.Errorf("stored ranking species is invalid: %v", refErr)
 		}
 		out.FavoriteSpecies = append(out.FavoriteSpecies, terminalSpeciesEntry{
 			FavoriteSpecies: ref, Rank: rank + 1, Score: strconv.FormatInt(group.score, 10),

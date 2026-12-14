@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json/v2"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -145,17 +146,35 @@ func terminalHeaderFromRow(pub terminalPublicationRow, species []qualifiedRef) (
 		value := int(pub.category.Int64)
 		header.Category = &value
 	}
+	// Visible qualified keys must be covered by the stored
+	// requirement set (base references are implicit). A
+	// mismatch is corrupt stored state, reported as a plain
+	// failure so callers surface unavailable, never a client
+	// error and never a header built from an under-declared
+	// projection.
+	requireVisible := func(ref qualifiedRef) error {
+		if err := requireRefCapability(ref, compat.RequiredCapabilities); err != nil {
+			return fmt.Errorf("stored terminal projection is invalid: %v", err)
+		}
+		return nil
+	}
 	if pub.wallpaper.Valid {
 		ref, parseErr := parseTerminalWallpaperKey(pub.wallpaper.String)
 		if parseErr != nil {
-			return terminalHeader{}, parseErr
+			return terminalHeader{}, fmt.Errorf("stored terminal projection is invalid: %v", parseErr)
+		}
+		if reqErr := requireVisible(ref); reqErr != nil {
+			return terminalHeader{}, reqErr
 		}
 		header.Wallpaper = &ref
 	}
 	if pub.backdrop.Valid {
 		ref, parseErr := parseQualifiedRefKey(pub.backdrop.String, 1, terminalMaxBackdrop, true)
 		if parseErr != nil {
-			return terminalHeader{}, parseErr
+			return terminalHeader{}, fmt.Errorf("stored terminal projection is invalid: %v", parseErr)
+		}
+		if reqErr := requireVisible(ref); reqErr != nil {
+			return terminalHeader{}, reqErr
 		}
 		header.Backdrop = &ref
 	}
@@ -164,11 +183,19 @@ func terminalHeaderFromRow(pub terminalPublicationRow, species []qualifiedRef) (
 		header.Facility = &value
 	}
 	if pub.kind == terminalKindVideo {
+		for _, ref := range species {
+			if reqErr := requireVisible(ref); reqErr != nil {
+				return terminalHeader{}, reqErr
+			}
+		}
 		header.Species = species
 	} else if pub.kind == terminalKindDressUp && pub.species.Valid {
 		ref, parseErr := parseQualifiedRefKey(pub.species.String, terminalSpeciesMin, terminalSpeciesMax, false)
 		if parseErr != nil {
-			return terminalHeader{}, parseErr
+			return terminalHeader{}, fmt.Errorf("stored terminal projection is invalid: %v", parseErr)
+		}
+		if reqErr := requireVisible(ref); reqErr != nil {
+			return terminalHeader{}, reqErr
 		}
 		header.Species = []qualifiedRef{ref}
 	}
@@ -398,7 +425,7 @@ func (s *Server) terminalVideoSpeciesByID(ctx context.Context, pubs []terminalPu
 		}
 		ref, parseErr := parseQualifiedRefKey(speciesKey, terminalSpeciesMin, terminalSpeciesMax, false)
 		if parseErr != nil {
-			return nil, parseErr
+			return nil, fmt.Errorf("stored terminal video species is invalid: %v", parseErr)
 		}
 		speciesByID[pubID] = append(speciesByID[pubID], ref)
 	}

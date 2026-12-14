@@ -8,7 +8,6 @@ import (
 	"encoding/hex"
 	"encoding/json/v2"
 	"errors"
-	"fmt"
 	"net/http"
 	"sort"
 	"strings"
@@ -129,27 +128,9 @@ func towerCandidatesTx(ctx context.Context, tx *sql.Tx, challengeID, excludeAcco
 		if err := json.Unmarshal([]byte(detail.profileJSON), &candidates[i].profile, json.RejectUnknownMembers(true)); err != nil {
 			return nil, err
 		}
-		var teamInput towerTeamInput
-		if err := json.Unmarshal([]byte(detail.teamJSON), &teamInput, json.RejectUnknownMembers(true)); err != nil {
-			return nil, err
-		}
-		team, teamErr := validateTowerTeam(&teamInput)
+		team, teamErr := decodeStoredTowerTeam(detail.teamJSON, detail.teamSHA, detail.requiredJSON, supported)
 		if teamErr != nil {
 			return nil, teamErr
-		}
-		teamSum := sha256.Sum256([]byte(detail.teamJSON))
-		if hex.EncodeToString(teamSum[:]) != detail.teamSHA {
-			return nil, fmt.Errorf("stored tower team %s digest mismatch", candidates[i].id)
-		}
-		requiredJSON, reqErr := json.Marshal(team.RequiredCapabilities)
-		if reqErr != nil {
-			return nil, reqErr
-		}
-		if string(requiredJSON) != detail.requiredJSON {
-			return nil, fmt.Errorf("stored tower team %s capability projection mismatch", candidates[i].id)
-		}
-		if !capabilitiesContain(supported, team.RequiredCapabilities) {
-			return nil, fmt.Errorf("stored tower team %s violates its capability projection", candidates[i].id)
 		}
 		candidates[i].team = team
 		candidates[i].teamSHA = detail.teamSHA

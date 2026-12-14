@@ -86,13 +86,19 @@ func validateTerminalCompatibility(kind string, compat terminalCompatibility) (t
 }
 
 // decodeTerminalCompatibility parses and validates one stored
-// compatibility projection.
+// compatibility projection. Failures are plain (non-client)
+// errors: the projection is durable state, so corruption
+// must not unwrap to a request-validation error.
 func decodeTerminalCompatibility(raw, kind string) (terminalCompatibility, error) {
 	var compat terminalCompatibility
 	if err := json.Unmarshal([]byte(raw), &compat, json.RejectUnknownMembers(true)); err != nil {
-		return terminalCompatibility{}, err
+		return terminalCompatibility{}, fmt.Errorf("stored terminal compatibility is invalid: %v", err)
 	}
-	return validateTerminalCompatibility(kind, compat)
+	validated, err := validateTerminalCompatibility(kind, compat)
+	if err != nil {
+		return terminalCompatibility{}, fmt.Errorf("stored terminal compatibility is invalid: %v", err)
+	}
+	return validated, nil
 }
 
 // terminalVideoFacilities is the closed facility vocabulary for
