@@ -180,7 +180,7 @@ func verifySnapshotDB(ctx context.Context, path string) (Meta, error) {
 	if checkErr := physicalCheck(ctx, db); checkErr != nil {
 		return closeWithErr(checkErr)
 	}
-	meta, readErr := readMeta(ctx, db, false)
+	meta, readErr := readMeta(ctx, db)
 	if readErr != nil {
 		return closeWithErr(fmt.Errorf("store: verify snapshot metadata: %w", readErr))
 	}

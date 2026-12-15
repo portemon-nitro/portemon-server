@@ -2,6 +2,8 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json/v2"
 	"fmt"
 	"net/http"
@@ -481,7 +483,13 @@ func TestWifiTowerLeaderCapAndNoFabrication(t *testing.T) {
 	ownerRef := moderationOwnViewOf(t, h, owner.DeviceToken).ReportRef
 	ctx := context.Background()
 	profileJSON := fmt.Sprintf(`{"game_id":"heartgold","trainer_name":"Leader","avatar_id":"avatar-01","language":"eng","country":1,"region":2,"report_ref":%q}`, ownerRef)
-	teamJSON := `{"schema":"gen4-tower-team-v2","required_capabilities":[],"mons":[]}`
+	teamRaw, err := json.Marshal(towerTeam([3]int{25, 133, 150}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	teamJSON := string(teamRaw)
+	teamSum := sha256.Sum256(teamRaw)
+	teamSHA := hex.EncodeToString(teamSum[:])
 	for room := 1; room <= 31; room++ {
 		pt := uuidpkg.New().String()
 		if _, err := h.db.ExecContext(ctx,
@@ -493,7 +501,7 @@ func TestWifiTowerLeaderCapAndNoFabrication(t *testing.T) {
 			`INSERT INTO tower_teams (id, owner_account_id, playthrough_id, competition_ruleset, required_capabilities_json, rank, room, profile_json, team_json, team_sha256, wins, created_at, expires_at)
 			 VALUES (?, ?, ?, 'gen4-retail@1', '[]', 1, ?, ?, ?, ?, 7, ?, ?)`,
 			uuidpkg.New().String(), owner.AccountID, pt, room,
-			profileJSON, teamJSON, strings.Repeat("0", 64), int64(room), time.Now().Unix()+86400); err != nil {
+			profileJSON, teamJSON, teamSHA, int64(room), time.Now().Unix()+86400); err != nil {
 			t.Fatal(err)
 		}
 	}

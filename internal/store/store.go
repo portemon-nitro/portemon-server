@@ -1,5 +1,6 @@
-// Package store owns SQLite connection mechanics, migrations, the
-// service lock, and consistent snapshots. Domain policy stays outside.
+// Package store owns SQLite connection mechanics, the embedded
+// schema, the service lock, and consistent snapshots. Domain
+// policy stays outside.
 package store
 
 import (
@@ -94,24 +95,24 @@ func Write(ctx context.Context, db *sql.DB, fn func(*sql.Tx) error) error {
 }
 
 // Check verifies a database at path using a read-only connection:
-// integrity, foreign keys, migration ledger, and required metadata.
+// integrity, foreign keys, schema version, and required metadata.
 func Check(ctx context.Context, path string) error {
 	db, err := openReadOnly(ctx, path)
 	if err != nil {
 		return err
 	}
-	err = checkDB(ctx, db, true)
+	err = checkDB(ctx, db)
 	if closeErr := db.Close(); closeErr != nil && err == nil {
 		return fmt.Errorf("store: close database: %w", closeErr)
 	}
 	return err
 }
 
-func checkDB(ctx context.Context, db *sql.DB, requireCurrent bool) error {
+func checkDB(ctx context.Context, db *sql.DB) error {
 	if err := physicalCheck(ctx, db); err != nil {
 		return err
 	}
-	_, err := readMeta(ctx, db, requireCurrent)
+	_, err := readMeta(ctx, db)
 	return err
 }
 

@@ -61,7 +61,7 @@ func newRestoreDataDir(t *testing.T, labels ...string) (string, string, Meta) {
 	if err := Init(ctx, db); err != nil {
 		t.Fatal(err)
 	}
-	meta, err := ReadMeta(ctx, db, true)
+	meta, err := ReadMeta(ctx, db)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -103,7 +103,7 @@ func insertRestoreLabels(t *testing.T, path string, labels ...string) {
 	}
 }
 
-func restoreMetaAt(t *testing.T, path string, requireCurrent bool) Meta {
+func restoreMetaAt(t *testing.T, path string) Meta {
 	t.Helper()
 	ctx := context.Background()
 	db, err := Open(ctx, path)
@@ -111,7 +111,7 @@ func restoreMetaAt(t *testing.T, path string, requireCurrent bool) Meta {
 		t.Fatal(err)
 	}
 	defer mustClose(t, db)
-	meta, err := ReadMeta(ctx, db, requireCurrent)
+	meta, err := ReadMeta(ctx, db)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -317,64 +317,6 @@ func findRecoveryLabel(t *testing.T, dir, label string) bool {
 	return found
 }
 
-// makeOldSchemaDB builds a database carrying only the first migration
-// (with the given identity) plus the fixture rows, in its own temp
-// directory, and returns its path.
-func makeOldSchemaDB(t *testing.T, serviceID, epoch string, labels []string, extraDDL string) string {
-	t.Helper()
-	ctx := context.Background()
-	path := filepath.Join(t.TempDir(), "old", "portemon.db")
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600) // #nosec G304 -- test-only temp path
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := file.Close(); err != nil {
-		t.Fatal(err)
-	}
-	db, err := Open(ctx, path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	migrations, err := currentMigrations()
-	if err != nil {
-		t.Fatal(err)
-	}
-	first := migrations[0]
-	err = Write(ctx, db, func(tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, ledgerDDL); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, first.body); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, "INSERT INTO server_meta (singleton, service_id, recovery_epoch) VALUES (1, ?, ?)", serviceID, epoch); err != nil {
-			return err
-		}
-		if _, err := insertLedger(ctx, tx, first); err != nil {
-			return err
-		}
-		if extraDDL != "" {
-			if _, err := tx.ExecContext(ctx, extraDDL); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := seedRestoreFixture(ctx, db, labels); err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Close(); err != nil {
-		t.Fatal(err)
-	}
-	return path
-}
-
 func TestRestorePreservesServiceAndRotatesEpochOnce(t *testing.T) {
 	ctx := context.Background()
 	dataDir, livePath, meta := newRestoreDataDir(t, "snap-row")
@@ -426,16 +368,12 @@ func TestRestorePreservesServiceAndRotatesEpochOnce(t *testing.T) {
 		t.Error("maintenance lock inode changed across restore")
 	}
 
-	after := restoreMetaAt(t, livePath, true)
+	after := restoreMetaAt(t, livePath)
 	if after.ServiceID != meta.ServiceID || after.RecoveryEpoch != result.RecoveryEpoch {
 		t.Errorf("installed identity = %+v, want service %q epoch %q", after, meta.ServiceID, result.RecoveryEpoch)
 	}
-	migrations, err := currentMigrations()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if after.SchemaVersion != len(migrations) {
-		t.Errorf("schema version = %d, want current %d", after.SchemaVersion, len(migrations))
+	if after.SchemaVersion != currentSchemaVersion {
+		t.Errorf("schema version = %d, want current %d", after.SchemaVersion, currentSchemaVersion)
 	}
 	if labels := restoreLabels(t, livePath); !slices.Equal(labels, []string{"snap-row"}) {
 		t.Errorf("restored labels = %v, want snapshot contents only", labels)
@@ -456,7 +394,7 @@ func TestRestorePreservesServiceAndRotatesEpochOnce(t *testing.T) {
 	}
 
 	// A plain restart (fresh handle) preserves the new epoch.
-	restarted := restoreMetaAt(t, livePath, true)
+	restarted := restoreMetaAt(t, livePath)
 	if restarted.RecoveryEpoch != result.RecoveryEpoch {
 		t.Errorf("epoch changed across restart: %q -> %q", result.RecoveryEpoch, restarted.RecoveryEpoch)
 	}
@@ -496,7 +434,7 @@ func TestRestoreIntoEmptyDataDir(t *testing.T) {
 		t.Error("recovery epoch was not rotated on restore into an empty directory")
 	}
 	livePath := filepath.Join(dataDir, "portemon.db")
-	meta := restoreMetaAt(t, livePath, true)
+	meta := restoreMetaAt(t, livePath)
 	if meta.RecoveryEpoch != result.RecoveryEpoch {
 		t.Errorf("installed epoch = %q, want %q", meta.RecoveryEpoch, result.RecoveryEpoch)
 	}
@@ -511,27 +449,25 @@ func TestRestoreIntoEmptyDataDir(t *testing.T) {
 	}
 }
 
-func TestRestoreOldSchemaSnapshotRejected(t *testing.T) {
+func TestRestoreUnsupportedSchemaSnapshotRejected(t *testing.T) {
 	ctx := context.Background()
 	dataDir, livePath, meta := newRestoreDataDir(t, "current-row")
 
-	oldDBPath := makeOldSchemaDB(t, meta.ServiceID, meta.RecoveryEpoch, []string{"from-old-snapshot"}, "")
-	snapDir := snapshotOf(t, oldDBPath)
+	snapDir := snapshotOf(t, livePath)
 	manifest := readRestoreManifest(t, snapDir)
-	if manifest.SchemaVersion != "1" {
-		t.Fatalf("fixture snapshot schema_version = %q, want \"1\"", manifest.SchemaVersion)
-	}
+	manifest.SchemaVersion = "14"
+	writeRestoreManifest(t, snapDir, manifest)
 
 	acquireRestoreLocks(t, dataDir)
 	if _, err := Restore(ctx, dataDir, snapDir, meta.ServiceID, false); err == nil {
-		t.Fatal("restore of an old-schema snapshot succeeded, want rejection")
-	} else if !strings.Contains(err.Error(), "snapshot schema version 1 does not match") {
-		t.Errorf("restore error = %v, want old-schema rejection", err)
+		t.Fatal("restore of an unsupported-schema snapshot succeeded, want rejection")
+	} else if !strings.Contains(err.Error(), "snapshot schema version 14 is not supported") {
+		t.Errorf("restore error = %v, want unsupported-schema rejection", err)
 	}
 	if _, err := os.Stat(restoreMarkerPath(dataDir)); !os.IsNotExist(err) {
 		t.Errorf("rejected restore left a marker behind (err=%v)", err)
 	}
-	after := restoreMetaAt(t, livePath, true)
+	after := restoreMetaAt(t, livePath)
 	if after.ServiceID != meta.ServiceID || after.RecoveryEpoch != meta.RecoveryEpoch {
 		t.Errorf("identity changed after rejected restore: %+v -> %+v", meta, after)
 	}
@@ -666,18 +602,14 @@ func TestRestoreRejectsInvalidInputWithoutTouchingLive(t *testing.T) {
 			name: "newer schema than binary",
 			mutate: func(t *testing.T, snapDir string, _ Meta) string {
 				t.Helper()
-				migrations, err := currentMigrations()
-				if err != nil {
-					t.Fatal(err)
-				}
 				manifest := readRestoreManifest(t, snapDir)
-				manifest.SchemaVersion = strconv.Itoa(len(migrations) + 5)
+				manifest.SchemaVersion = strconv.Itoa(currentSchemaVersion + 5)
 				writeRestoreManifest(t, snapDir, manifest)
 				return ""
 			},
 		},
 		{
-			name: "tampered migration ledger",
+			name: "staged database schema version unsupported",
 			mutate: func(t *testing.T, snapDir string, _ Meta) string {
 				t.Helper()
 				path := filepath.Join(snapDir, "portemon.db")
@@ -685,7 +617,7 @@ func TestRestoreRejectsInvalidInputWithoutTouchingLive(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if _, err := db.ExecContext(context.Background(), "UPDATE schema_migrations SET sha256 = ? WHERE version = 1", strings.Repeat("0", 64)); err != nil {
+				if _, err := db.ExecContext(context.Background(), "PRAGMA user_version = 0"); err != nil {
 					t.Fatal(err)
 				}
 				if err := db.Close(); err != nil {
@@ -699,16 +631,6 @@ func TestRestoreRejectsInvalidInputWithoutTouchingLive(t *testing.T) {
 				manifest.DBSHA256 = hash
 				writeRestoreManifest(t, snapDir, manifest)
 				return ""
-			},
-		},
-		{
-			name: "staged migration cannot apply",
-			mutate: func(t *testing.T, snapDir string, live Meta) (confirm string) {
-				t.Helper()
-				_ = snapDir
-				oldDBPath := makeOldSchemaDB(t, live.ServiceID, live.RecoveryEpoch, []string{"blocked-row"}, "CREATE TABLE restore_history (dummy TEXT)")
-				foreignSnapDir = snapshotOf(t, oldDBPath)
-				return live.ServiceID
 			},
 		},
 	}
@@ -746,7 +668,7 @@ func TestRestoreRejectsInvalidInputWithoutTouchingLive(t *testing.T) {
 			if afterHash != liveHash {
 				t.Error("rejected restore modified the active database file")
 			}
-			after := restoreMetaAt(t, livePath, true)
+			after := restoreMetaAt(t, livePath)
 			if after.ServiceID != meta.ServiceID || after.RecoveryEpoch != meta.RecoveryEpoch {
 				t.Errorf("identity changed after rejected restore: %+v -> %+v", meta, after)
 			}
@@ -1097,7 +1019,7 @@ func TestRestoreCrashAfterRenameResumesWithoutSecondEpoch(t *testing.T) {
 	if err := RequireNoRestore(dataDir); err == nil {
 		t.Fatal("startup check allowed a renamed-but-unfinished restore")
 	}
-	installed := restoreMetaAt(t, livePath, true)
+	installed := restoreMetaAt(t, livePath)
 	if installed.RecoveryEpoch != targetEpoch || installed.ServiceID != meta.ServiceID {
 		t.Fatalf("installed identity after rename = %+v, want service %q epoch %q", installed, meta.ServiceID, targetEpoch)
 	}

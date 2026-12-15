@@ -236,7 +236,7 @@ func TestStalledAuthorizedBodyReleasesSlotAtDeadline(t *testing.T) {
 	}
 	decodeInto(t, acctBody, &acct)
 	_ = resp.Body.Close()
-	meta, metaErr := store.ReadMeta(context.Background(), db, true)
+	meta, metaErr := store.ReadMeta(context.Background(), db)
 	if metaErr != nil {
 		t.Fatal(metaErr)
 	}

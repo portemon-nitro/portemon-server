@@ -1,6 +1,6 @@
 ---
 name: acceptance-testing
-description: Use when a portemon-server deliverable changes user-visible HTTP behavior, production composition/startup, the CLI lifecycle (init/serve/migrate/db-check/snapshot), persistence across restarts, or acceptance criteria in a spec — authors production-composed acceptance scenarios before implementation. Not for pure validation logic covered at a lower layer.
+description: Use when a portemon-server deliverable changes user-visible HTTP behavior, production composition/startup, the CLI lifecycle (init/serve/db-check/snapshot), persistence across restarts, or acceptance criteria in a spec — authors production-composed acceptance scenarios before implementation. Not for pure validation logic covered at a lower layer.
 ---
 
 # Acceptance Testing
@@ -30,7 +30,7 @@ composition here is **binary + config + real SQLite file + loopback HTTP listene
 
 Prefer the smallest set of production-composed scenarios that proves every material
 observable outcome. Combine related postconditions from one natural flow (e.g. one
-`init → migrate → serve → restart → db-check` journey) instead of duplicating setup.
+`init → serve → restart → db-check` journey) instead of duplicating setup.
 
 ## Scenario contract
 
@@ -78,7 +78,7 @@ observable outcome. Combine related postconditions from one natural flow (e.g. o
 Acceptance is not a synonym for other layers:
 
 - **Table/unit** — config schema, JSON/error decoding, UUID shape. No composition.
-- **Store integration** — migrations, transactions, lock, snapshot over a real file.
+- **Store integration** — schema, transactions, lock, snapshot over a real file.
   No HTTP, no process lifecycle beyond the call under test.
 - **HTTP tests** — routes/envelope/headers over `httptest` or a loopback `Server`.
   Composition-adjacent; becomes acceptance when it is the prescribed observable boundary.
@@ -95,7 +95,7 @@ scenario for the composition contract.
 - Real SQLite files only, always under `t.TempDir()` (or the test's own temp data dir);
   never the repository, `make run`'s `.local-data/`, or a developer's real data dir.
 - Assert semantic state — status codes, stable error codes, durable identity surviving a
-  restart, schema/migration state readable by a fresh handle, snapshot contents verified
+  restart, schema version readable by a fresh handle, snapshot contents verified
   by `db-check` — not copied payloads, giant golden bodies, file byte layouts, or
   incidental private representation.
 - A fresh handle/process must be able to re-read what the scenario wrote (restart,

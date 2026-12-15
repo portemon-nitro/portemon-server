@@ -192,6 +192,16 @@ func TestTerminalRankingsSpeciesTopTwentyInSQL(t *testing.T) {
 	records := terminalSelectedRecordIDs(t, rankings)
 	recordID := records[0]
 
+	// Thirty account creations from one loopback peer exceed the
+	// per-IP issuance burst (5, refill 5/min); refill the buckets
+	// instead of sleeping out production refill rates. See
+	// fastForwardLimiter. The limiter itself stays covered by the
+	// account tests that assert limiting.
+	seedAccount := func(display, device string) accountResponse {
+		h.fastForwardLimiter()
+		return mustCreateAccount(t, h, display, device)
+	}
+
 	insert := func(acct accountResponse, trainerType, month int, species string, value int64, rule string) {
 		t.Helper()
 		if _, err := h.db.ExecContext(context.Background(),
@@ -204,16 +214,16 @@ func TestTerminalRankingsSpeciesTopTwentyInSQL(t *testing.T) {
 	// 25 distinct namespaces with descending totals 100..76,
 	// plus a tied pair at 50 exercising binary key order.
 	for i := 0; i < 25; i++ {
-		acct := mustCreateAccount(t, h, fmt.Sprintf("Top%02d", i), fmt.Sprintf("top-phone-%02d", i))
+		acct := seedAccount(fmt.Sprintf("Top%02d", i), fmt.Sprintf("top-phone-%02d", i))
 		insert(acct, i%16, i%12+1, fmt.Sprintf("species.ns%02d@1:%d", i, 100+i), int64(100-i), "gen4-retail@1")
 	}
-	tieA := mustCreateAccount(t, h, "TieA", "tie-a-phone")
+	tieA := seedAccount("TieA", "tie-a-phone")
 	insert(tieA, 1, 1, "aaa@1:7", 50, "gen4-retail@1")
-	tieB := mustCreateAccount(t, h, "TieB", "tie-b-phone")
+	tieB := seedAccount("TieB", "tie-b-phone")
 	insert(tieB, 1, 1, "bbb@1:7", 50, "gen4-retail@1")
-	sentinel := mustCreateAccount(t, h, "Sentinel", "sentinel-phone")
+	sentinel := seedAccount("Sentinel", "sentinel-phone")
 	insert(sentinel, 2, 2, "gen4:0", 9999, "gen4-retail@1")
-	otherPool := mustCreateAccount(t, h, "OtherPool", "other-pool-phone")
+	otherPool := seedAccount("OtherPool", "other-pool-phone")
 	insert(otherPool, 3, 3, "species.other@1:1", 9999, "custom-rules@1")
 	// A second record row for tieA proves per-record scoping:
 	// record 2's species total must not merge into record 1.

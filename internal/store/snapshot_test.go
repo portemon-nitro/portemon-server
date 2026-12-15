@@ -76,7 +76,7 @@ func TestSnapshotConsistentUnderWriters(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	meta, err := ReadMeta(ctx, db, true)
+	meta, err := ReadMeta(ctx, db)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -96,12 +96,8 @@ func TestSnapshotConsistentUnderWriters(t *testing.T) {
 	if manifest.ServiceID != meta.ServiceID || manifest.RecoveryEpoch != meta.RecoveryEpoch {
 		t.Errorf("manifest identity mismatch: %+v vs %+v", manifest, meta)
 	}
-	migrations, err := currentMigrations()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if want := strconv.Itoa(len(migrations)); manifest.SchemaVersion != want {
-		t.Errorf("schema_version = %q, want %q (current migration count)", manifest.SchemaVersion, want)
+	if want := strconv.Itoa(currentSchemaVersion); manifest.SchemaVersion != want {
+		t.Errorf("schema_version = %q, want %q (current schema version)", manifest.SchemaVersion, want)
 	}
 	if manifest.ServerCommit != "testcommit" {
 		t.Errorf("server_commit = %q", manifest.ServerCommit)
@@ -128,7 +124,7 @@ func TestSnapshotConsistentUnderWriters(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer mustClose(t, snapDB)
-	if checkErr := checkDB(ctx, snapDB, true); checkErr != nil {
+	if checkErr := checkDB(ctx, snapDB); checkErr != nil {
 		t.Fatalf("snapshot check: %v", checkErr)
 	}
 	var violations int

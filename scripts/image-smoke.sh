@@ -298,9 +298,6 @@ printf '== db-check via one-off command ==\n'
   -v "$DATA_DIR/smoke-snapshot:/data" \
   "$IMAGE" db-check
 
-printf '== migrate (no-op on current schema) ==\n'
-run_once migrate
-
 # Restore the snapshot the backup workflow uploaded: restic
 # restores it to independent scratch storage, the restored
 # tree is handed to the image identity (modes preserved, never

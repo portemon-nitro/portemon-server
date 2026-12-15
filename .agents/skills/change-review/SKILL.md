@@ -72,7 +72,7 @@ owns repository-wide conventions not overridden by the spec.
 4. **Review tests with production.** Remove fake-driven branches, implementation-shape or
    source-text tests, duplicate journeys, mock-only persistence proofs, and missing material
    failure coverage (rollback, restart identity, lock contention, shutdown during a wait,
-   failed-migration/snapshot sequences where the change touches those owners).
+   failed-initialization/snapshot sequences where the change touches those owners).
 5. **Select the narrowest credible verification for this diff** (see below). `scripts/test.sh`
    takes no filter/layer arguments; narrow evidence comes from `go test` directly.
 6. **Re-run checks affected by review edits.** Do not repeat an already-passing expensive
@@ -87,7 +87,7 @@ Match evidence to the changed surface:
 
 - Pure/local logic (`internal/config`, `internal/uuid`, JSON/error tables): focused package
   tests — `CGO_ENABLED=1 go test -race ./internal/config/` — plus `make fmt` output kept.
-- Store/migration/lock/snapshot behavior: focused `internal/store` tests over real files,
+- Store/schema/lock/snapshot behavior: focused `internal/store` tests over real files,
   including the relevant failure sequence.
 - HTTP behavior: focused `internal/server` tests over `httptest`/loopback with a real store.
 - CLI/composition/lifecycle (`cmd/portemon-server`, `main` wiring, startup/shutdown):
@@ -97,7 +97,7 @@ Match evidence to the changed surface:
 - Scripts, Makefile, `tools/versions.env`/`mise.toml` pins, `.golangci.yml`, CI workflow, or
   other tooling: `make check` (or at minimum `make lint` plus the affected script's own
   behaviour) — pin consistency and shell formatting are part of the gate.
-- Broad/shared changes (store transaction helper, server construction, migration runner,
+- Broad/shared changes (store transaction helper, server construction, schema verification,
   anything `make check` would exercise differently): full `make test`, and `make check`
   before commit if the change is headed for the branch gate.
 

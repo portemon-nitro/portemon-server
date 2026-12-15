@@ -38,7 +38,7 @@ func AcquireServiceLock(dataDir string) (io.Closer, error) {
 
 // AcquireMaintenanceLock opens .maintenance.lock in dataDir and takes
 // an exclusive non-blocking flock, serializing storage maintenance
-// commands (snapshot, db-check, migrate, init, restore) against each
+// commands (snapshot, db-check, init, restore) against each
 // other without excluding the serving process, which holds only the
 // service lock. It returns ErrLockHeld when contention is detected.
 // Commands that need both locks acquire the service lock first.

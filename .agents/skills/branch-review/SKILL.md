@@ -113,8 +113,9 @@ Before accepting the branch's framing:
   inspect sibling callers/paths.
 - Ask whether an apparent gap/omission/restriction was intentional. Check tests,
   `docs/architecture.md`, and targeted history when that question is material. Remember the
-  load-bearing restrictions: `init`-only database creation, no auto-migrate on `serve`, one
-  SQLite connection through `store.Write`, immutable numbered migrations.
+  load-bearing restrictions: `init`-only database creation, no implicit schema
+  upgrade on `serve`, one SQLite connection through `store.Write`, and the single
+  version-stamped embedded schema.
 - Compare the branch's design assumptions with the real repository behavior. A branch built
   on a false premise is a finding even if its code is internally clean.
 
@@ -147,9 +148,9 @@ For each surviving changed file:
 - Are responsibilities duplicated across neighbouring files/packages?
 - Are related operations colocated with the state/invariant they own?
 - Are comments current contracts/facts rather than implementation-history prose?
-- Are new config keys, routes, migrations, or script/tooling changes each backed by an
+- Are new config keys, routes, schema changes, or script/tooling changes each backed by an
   implemented consumer and registered consistently (config schema, routes in `server`,
-  next numbered migration, script file lists/checks where applicable)?
+  `schema.sql` + version bump, script file lists/checks where applicable)?
 
 ### Pass 3 — function and control flow
 
@@ -171,7 +172,7 @@ Review missing and excessive coverage:
   `httptest`/loopback for `server`; `run()` harness for CLI lifecycle)?
 - Does real production composition get exercised where composition itself is the contract?
 - Are failure/lifecycle sequences covered where material: rollback, restart identity,
-  lock contention, failed migration, snapshot failure leaving nothing published, shutdown
+  lock contention, failed initialization, snapshot failure leaving nothing published, shutdown
   during a wait?
 - Are tests freezing expected-to-change representation or scanning source text instead of
   behavior/invariants?

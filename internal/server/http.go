@@ -146,7 +146,7 @@ func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, unavailableError())
 		return
 	}
-	if _, err := store.ReadMeta(ctx, s.db, true); err != nil {
+	if _, err := store.ReadMeta(ctx, s.db); err != nil {
 		s.logReadinessFailure(r, err)
 		s.writeError(w, r, unavailableError())
 		return

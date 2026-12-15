@@ -88,7 +88,7 @@ func TestServeRefusesMissingDatabase(t *testing.T) {
 	}
 }
 
-func TestInitMigrateCheckSnapshotLifecycle(t *testing.T) {
+func TestInitCheckSnapshotLifecycle(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "data")
 	setDataEnv(t, dir, "127.0.0.1:0")
 
@@ -98,8 +98,8 @@ func TestInitMigrateCheckSnapshotLifecycle(t *testing.T) {
 	if code, _, _ := runCLI(t, "init"); code == 0 {
 		t.Fatal("second init succeeded")
 	}
-	if code, _, stderr := runCLI(t, "migrate"); code != 0 {
-		t.Fatalf("migrate = %d (%s)", code, stderr)
+	if code, _, _ := runCLI(t, "migrate"); code != 2 {
+		t.Errorf("migrate = %d, want 2 (command removed with the single-version schema)", code)
 	}
 	if code, _, stderr := runCLI(t, "db-check"); code != 0 {
 		t.Fatalf("db-check = %d (%s)", code, stderr)
@@ -125,6 +125,34 @@ func TestInitMigrateCheckSnapshotLifecycle(t *testing.T) {
 	setDataEnv(t, out, "127.0.0.1:0")
 	if code, _, stderr := runCLI(t, "db-check"); code != 0 {
 		t.Fatalf("snapshot db-check = %d (%s)", code, stderr)
+	}
+}
+
+// TestUnsupportedSchemaVersionRefused proves a database stamped
+// with a schema version this binary does not implement is refused
+// by both serve and db-check instead of being served or migrated.
+func TestUnsupportedSchemaVersionRefused(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "data")
+	setDataEnv(t, dir, "127.0.0.1:0")
+	if code, _, stderr := runCLI(t, "init"); code != 0 {
+		t.Fatalf("init = %d (%s)", code, stderr)
+	}
+	ctx := context.Background()
+	db, err := store.Open(ctx, filepath.Join(dir, "portemon.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, "PRAGMA user_version = 99"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, stderr := runCLI(t, "serve"); code == 0 {
+		t.Errorf("serve succeeded on schema version 99 (stderr: %s)", stderr)
+	}
+	if code, _, _ := runCLI(t, "db-check"); code == 0 {
+		t.Error("db-check succeeded on schema version 99")
 	}
 }
 
@@ -515,7 +543,6 @@ func TestOrdinaryCommandsRefuseRestoreMarker(t *testing.T) {
 		cancel()
 	}
 	for _, args := range [][]string{
-		{"migrate"},
 		{"db-check"},
 		{"snapshot", "--output", filepath.Join(t.TempDir(), "blocked")},
 	} {
@@ -610,7 +637,7 @@ func liveMetaFromDB(t *testing.T, dir string) store.Meta {
 		t.Fatal(err)
 	}
 	defer func() { _ = db.Close() }()
-	meta, err := store.ReadMeta(context.Background(), db, true)
+	meta, err := store.ReadMeta(context.Background(), db)
 	if err != nil {
 		t.Fatal(err)
 	}

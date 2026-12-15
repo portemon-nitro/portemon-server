@@ -97,7 +97,7 @@ func parseArgs(command string, rest []string, stderr io.Writer) parsedArgs {
 	var parsed parsedArgs
 	var moderationAction string
 	switch command {
-	case "init", "serve", "migrate", "db-check":
+	case "init", "serve", "db-check":
 		if len(rest) != 0 {
 			writeLine(stderr, fmt.Sprintf("usage: portemon-server %s", command))
 			return parsed
@@ -166,7 +166,7 @@ func runVersion(stdout, stderr io.Writer) int {
 
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		writeLine(stderr, "usage: portemon-server <init|serve|migrate|snapshot|db-check|restore|moderation|version>")
+		writeLine(stderr, "usage: portemon-server <init|serve|snapshot|db-check|restore|moderation|version>")
 		return 2
 	}
 	command, rest := args[0], args[1:]
@@ -178,11 +178,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			return 2
 		}
 		return runVersion(stdout, stderr)
-	case "init", "serve", "migrate", "db-check", "snapshot", "restore", "moderation":
+	case "init", "serve", "db-check", "snapshot", "restore", "moderation":
 		// handled below
 	default:
 		writeLine(stderr, fmt.Sprintf("unknown command %q", command))
-		writeLine(stderr, "usage: portemon-server <init|serve|migrate|snapshot|db-check|restore|moderation|version>")
+		writeLine(stderr, "usage: portemon-server <init|serve|snapshot|db-check|restore|moderation|version>")
 		return 2
 	}
 
@@ -203,8 +203,6 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	switch command {
 	case "init":
 		return runInit(ctx, cfg, stdout, stderr)
-	case "migrate":
-		return runMigrate(ctx, cfg, stdout, stderr)
 	case "db-check":
 		return runDBCheck(ctx, cfg, stdout, stderr)
 	case "snapshot":
@@ -363,32 +361,6 @@ func runInit(ctx context.Context, cfg config.Config, stdout, stderr io.Writer) i
 	return 0
 }
 
-func runMigrate(ctx context.Context, cfg config.Config, stdout, stderr io.Writer) int {
-	release, ok := acquireStorageLocks(cfg, stderr)
-	if !ok {
-		return 1
-	}
-	defer release()
-	if !requireNoRestore(cfg, stderr) {
-		return 1
-	}
-	db, ok := openDatabase(ctx, cfg, stderr)
-	if !ok {
-		return 1
-	}
-	defer closeReporting(stderr, "database", db)
-	if _, err := store.ReadMeta(ctx, db, false); err != nil {
-		reportError(stderr, fmt.Errorf("database is not initialized: %w", err))
-		return 1
-	}
-	if err := store.Migrate(ctx, db); err != nil {
-		reportError(stderr, err)
-		return 1
-	}
-	writeOK(stdout, stderr, "migrate")
-	return 0
-}
-
 func runDBCheck(ctx context.Context, cfg config.Config, stdout, stderr io.Writer) int {
 	maintenanceLock, err := store.AcquireMaintenanceLock(cfg.DataDir)
 	if err != nil {
@@ -444,7 +416,7 @@ func runModeration(ctx context.Context, cfg config.Config, action, reportRef, re
 		return 1
 	}
 	defer closeReporting(stderr, "database", db)
-	if _, err := store.SchemaVersion(ctx, db, true); err != nil {
+	if _, err := store.SchemaVersion(ctx, db); err != nil {
 		reportError(stderr, err)
 		return 1
 	}

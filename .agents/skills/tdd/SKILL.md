@@ -1,6 +1,6 @@
 ---
 name: tdd
-description: Use when implementing or changing behavior in portemon-server — features, bug fixes, HTTP/store/config changes, migrations, lifecycle or shutdown changes, and refactors that need characterization. Requires writing and observing a failing Go test before production code. Not for docs-only or skill-only edits.
+description: Use when implementing or changing behavior in portemon-server — features, bug fixes, HTTP/store/config changes, schema changes, lifecycle or shutdown changes, and refactors that need characterization. Requires writing and observing a failing Go test before production code. Not for docs-only or skill-only edits.
 ---
 
 # TDD
@@ -46,14 +46,14 @@ Tests live beside their owner in the same package; there is no `tests/` tree.
 - **Table/unit** — pure validation and boundaries: `internal/config` (env schema),
   `internal/server` JSON/error decoding, `internal/uuid`. Table-driven; add cases to the
   existing table rather than a parallel test.
-- **Store integration** — real SQLite files under `t.TempDir()`: migrations (apply,
-  rollback, gaps, ahead-schema), `store.Write` commit/rollback/cancel, pragmas, lock
+- **Store integration** — real SQLite files under `t.TempDir()`: schema (final shape,
+  version stamp, legacy/ahead-schema refusal), `store.Write` commit/rollback/cancel, pragmas, lock
   exclusion, checks, snapshots. Never a mock database.
 - **HTTP** — `httptest` servers or a real `Server.Serve` on a loopback listener
   (`127.0.0.1:0`) over a real store: status codes, envelope shape, headers, strict-JSON
   rejection, readiness failure, shutdown-during-wait.
 - **CLI lifecycle** — the in-process `run()` harness in
-  `cmd/portemon-server/main_test.go`: exit codes, `init`/`migrate`/`db-check`/`snapshot`
+  `cmd/portemon-server/main_test.go`: exit codes, `init`/`db-check`/`snapshot`
   sequences, competing-process refusal. Env-dependent tests use `t.Setenv` and must not
   run in parallel with each other.
 - **Fuzz** — the strict JSON decoder (`FuzzDecodeEnvelope`, `internal/server`). A new fuzz
@@ -122,7 +122,7 @@ servers you start.
 | "I'll write the code, then a test to prove it" | Backfilled tests protect the implementation you happened to write, not the contract. The test must fail before the edit. |
 | "It passes without my change, close enough" | The test never observed the bug. Make it red for the intended reason first. |
 | "This acceptance test blocks me, I'll weaken it" | A valid failing acceptance test is the contract. Fix production, or record evidence and escalate — never quietly weaken. |
-| "I'll mock the database for speed" | Persistence is the contract. Real SQLite files in `t.TempDir()` are cheap; a mock proves neither WAL/durability nor migration behavior. |
+| "I'll mock the database for speed" | Persistence is the contract. Real SQLite files in `t.TempDir()` are cheap; a mock proves neither WAL/durability nor schema behavior. |
 | "I'll assert the internal call order, it's deterministic" | Assert behavior and ownership. Call order and private fields are implementation detail. |
 | "The refactor is behavior-preserving, no tests needed" | If the behavior is unprotected, it moves with the code. Characterize first. |
 | "The round trip passes, so the format is right" | Writer and reader can share the same mistake. Add an independently authored anchor (open the snapshot with `db-check`, parse the manifest, re-read with a fresh handle). |

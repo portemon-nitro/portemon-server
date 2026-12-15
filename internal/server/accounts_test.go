@@ -58,7 +58,7 @@ func startSvcCfg(t *testing.T, dir string, logger *slog.Logger, cfg config.Confi
 			t.Fatal(openErr)
 		}
 	}
-	meta, err := store.ReadMeta(context.Background(), db, true)
+	meta, err := store.ReadMeta(context.Background(), db)
 	if err != nil {
 		t.Fatal(err)
 	}

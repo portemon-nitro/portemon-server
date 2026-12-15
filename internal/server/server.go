@@ -116,7 +116,7 @@ func New(cfg config.Config, db *sql.DB, log *slog.Logger, build BuildInfo) (*Ser
 	build = normalizeBuildInfo(build)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	meta, err := store.ReadMeta(ctx, db, true)
+	meta, err := store.ReadMeta(ctx, db)
 	if err != nil {
 		return nil, fmt.Errorf("server: verify schema: %w", err)
 	}

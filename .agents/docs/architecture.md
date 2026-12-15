@@ -8,7 +8,7 @@ listener and persists to a single SQLite database file,
 directory. There is no ORM, cache service, or background job
 framework. The binary ships as a minimal container image (the
 release contract): the process runs as `serve` by default, and
-the same image is the explicit one-off CLI for init/migrate/
+the same image is the explicit one-off CLI for init/
 db-check/snapshot/restore. An infra-owned reverse proxy
 terminates public TLS and forwards over a private network; the
 app binds any explicit IP (loopback by default for development)
@@ -21,7 +21,7 @@ proxy peers.
 | --- | --- |
 | `cmd/portemon-server` | Command selection, signals, resource lifetime, exit codes |
 | `internal/config` | Strict `PORTEMON_*` schema; unknown keys fail |
-| `internal/store` | SQLite open/transactions, migrations, lock, check, snapshot |
+| `internal/store` | SQLite open/transactions, embedded schema, lock, check, snapshot |
 | `internal/server` | HTTP boundary, strict JSON, errors, core endpoints |
 | `internal/uuid` | Canonical random UUIDs |
 
@@ -48,9 +48,11 @@ belong to startup recovery.
 3. `init` is the only command that creates a database: it refuses an
    existing file, creates it `0600`, and removes only the files it
    created if initialization fails.
-4. `serve` opens the existing database, verifies the schema is current,
-   constructs the server, and only then binds traffic. It never
-   auto-migrates; run `migrate` explicitly.
+4. `serve` opens the existing database, verifies its stamped schema
+   version is the one this binary implements, constructs the server,
+   and only then binds traffic. It never initializes or upgrades a
+   database; an unsupported version is fatal and the database must be
+   recreated with `init`.
 5. Maintenance starts only when `Serve` starts (a failed listener
    startup has no worker to join). On shutdown the server cancels
    process-owned waits, drains in-flight handlers within the one
@@ -183,7 +185,7 @@ the expected regular snapshot files.
 
 Deployment ownership is split: this repository owns the image
 release contract and the full data lifecycle
-(init/migrate/snapshot/restore) — the application creates and
+(init/snapshot/restore) — the application creates and
 restores verified local snapshots, and that completed snapshot
 directory is its only durable backup interface. Operators
 choose backup destinations, tools, retention, and scheduling
@@ -217,7 +219,9 @@ create the directory it was explicitly given.
 ## Extending the service
 
 New features add cohesive files to `internal/server`, register routes
-through the same boundary, and add the next numbered migration. Keep
+through the same boundary, and make schema changes in
+`internal/store/schema.sql` (bumping `currentSchemaVersion` when the
+change is incompatible with existing databases). Keep
 domain SQL parameterized and inside `store.Write` transactions. Do not
 add config keys, endpoints, or tables without an implemented consumer,
 and do not expose owner identifiers in public responses.

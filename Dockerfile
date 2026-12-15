@@ -41,7 +41,7 @@ ENV PORTEMON_DATA_DIR=/data \
 EXPOSE 8080
 # The operator supplies PORTEMON_MODE (production) and mounts the
 # persistent data directory at /data. The default command serves;
-# init/migrate/db-check/snapshot/restore/version are explicit
+# init/db-check/snapshot/restore/version are explicit
 # one-off invocations of the same image (never auto-run).
 ENTRYPOINT ["/portemon-server"]
 CMD ["serve"]

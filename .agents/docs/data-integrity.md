@@ -25,8 +25,9 @@ release, and require rejection with no state change.
 The SQLite database is the only authority for acknowledged state:
 account credentials, friend registrations, save revisions, and
 trade decisions. Success is reported only after the transaction
-commits (`synchronous=FULL`, WAL, one connection). Immutable,
-forward-only migrations record schema history; snapshots publish
+commits (`synchronous=FULL`, WAL, one connection). One embedded
+schema definition, stamped with its version in the database header,
+describes the whole database; snapshots publish
 through `VACUUM INTO`, verification, sync, and rename, never by
 copying live files.
 
@@ -42,10 +43,7 @@ length is charged in the save write's physical-reserve headroom,
 and a tombstone record carries no set at all. A stored array
 that fails validation on read fails the read closed (the
 unavailable/internal mapping) rather than being coerced to an
-empty set. The column was added by a migration that applies only
-while the accounts table is empty and refuses a populated
-pre-release database with rollback; such a disposable database
-is recreated explicitly rather than upgraded in place.
+empty set.
 
 Direct trade selections and GTS listings carry the same kind of
 immutable sidecar per record: a selected direct offer stores its
@@ -61,9 +59,7 @@ record's requirements once fulfilled, each as bounded canonical
 JSON columns written atomically with the record they describe;
 species identity is the canonical qualified key
 (`namespace:id` text) in the indexed columns, never a bare
-number. The same empty-accounts guard governs this cutover: the
-migration recreates only the empty GTS tables and refuses a
-populated pre-release database with rollback. Stored sidecars
+number. Stored sidecars
 are revalidated on every read and fail closed (unavailable)
 rather than defaulting to an empty set; the manifest and GTS
 decision digests cover the lists through their canonical typed
@@ -155,8 +151,7 @@ forever (per playthrough) instead of per attempt.
 ## Account moderation
 
 Every account has exactly one `account_moderation` row, created
-atomically with the account (and backfilled for pre-existing
-accounts by migration), holding a random 32-lowercase-hex
+atomically with the account, holding a random 32-lowercase-hex
 `report_ref` that never changes and is never client-selected.
 The offline operator ban runs under the exclusive storage lock:
 one transaction sets the ban timestamp and reason (1-256 Unicode

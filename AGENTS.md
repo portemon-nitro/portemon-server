@@ -14,12 +14,14 @@ treats a build version as a game-engine version.
 - `cmd/portemon-server/main.go` — CLI composition only: commands, signals,
   exit codes, lock/database/listener lifetime.
 - `internal/config` — the single strict `PORTEMON_*` environment schema.
-- `internal/store` — SQLite connection, transactions, migrations, the
-  process lock, checks, and snapshots. No domain policy lives here.
+- `internal/store` — SQLite connection, transactions, the embedded
+  schema, the process lock, checks, and snapshots. No domain policy
+  lives here.
 - `internal/server` — HTTP translation, strict JSON decoding, error
   envelopes, and (as features land) in-memory coordination state.
 - `internal/uuid` — canonical random UUIDs from `crypto/rand`.
-- `internal/store/migrations` — numbered forward-only SQL migrations.
+- `internal/store/schema.sql` — the single embedded database definition,
+  applied whole by `init` and stamped with `PRAGMA user_version`.
 - `mise.toml` tasks + `scripts/` — the one command authority for local and CI (mise tasks delegate to the scripts; there is no Makefile).
 - `mise.toml` [tools] — pinned tool versions, installed and verified by mise.
 - `.agents/docs/architecture.md` — current architecture and extension rules.
@@ -39,22 +41,25 @@ treats a build version as a game-engine version.
   `encoding/json/v2`); one SQLite driver; no frameworks, ORMs, DI, or
   repository/service layers.
 - Add cohesive files to the existing owners instead of new packages or
-  generic abstractions. Feature code belongs in `internal/server` with
-  numbered migrations.
+  generic abstractions. Feature code belongs in `internal/server`;
+  schema changes belong in `internal/store/schema.sql`.
 - Do not add endpoints, tables, config keys, or flags for features that
   have no implemented consumer yet.
 
 ## Correctness and durability
 
-- `init` is the only command that creates a live database. `serve` and
-  `migrate` never create one implicitly; a missing or corrupt database
-  is a fatal startup error, never a reason to start empty.
+- `init` is the only command that creates a live database. `serve`
+  never creates one implicitly; a missing or corrupt database is a
+  fatal startup error, never a reason to start empty.
 - One SQLite connection, WAL, `synchronous=FULL`, foreign keys on. Use
   `store.Write` for transactions; success is reported only after commit.
 - Never hold a transaction, connection, or lock across a network wait or
   a long poll. Copy state out, release, then wait.
-- Migrations are immutable once applied. Add the next numbered file;
-  never edit history to repair a later feature.
+- The schema carries one version (`currentSchemaVersion` in
+  `internal/store/schema.go`, stamped as `PRAGMA user_version`).
+  There are no in-place upgrades: an incompatible schema change
+  bumps the version, and databases stamped with any other version
+  are refused until recreated with `init`.
 - Publish only complete durable state: snapshot through `VACUUM INTO`,
   verify, sync, then rename. Never copy live database/WAL files.
 - The service lock file `.service.lock` keeps a stable inode; never

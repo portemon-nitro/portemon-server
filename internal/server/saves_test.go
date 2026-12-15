@@ -784,7 +784,7 @@ func TestSaveReceiptExpiryAfterCASAdvances(t *testing.T) {
 }
 
 // seedSaveHead writes one live save head with a single version in
-// the locked migration layout, standing in for two dozen uploads
+// the locked schema layout, standing in for two dozen uploads
 // that the per-device upload limiter would take minutes to admit.
 func seedSaveHead(t *testing.T, h *svcHandle, account accountResponse, saveID string) {
 	t.Helper()
@@ -886,7 +886,7 @@ func FuzzSaveUploadEnvelope(f *testing.F) {
 	if err := store.Init(ctx, db); err != nil {
 		f.Fatal(err)
 	}
-	meta, err := store.ReadMeta(ctx, db, true)
+	meta, err := store.ReadMeta(ctx, db)
 	if err != nil {
 		f.Fatal(err)
 	}

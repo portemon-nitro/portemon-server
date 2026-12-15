@@ -90,7 +90,7 @@ func TestCoreEndpointsAndRestartIdentity(t *testing.T) {
 	db := initDBAt(t, dir)
 	cfg := testConfig(dir)
 	ctx := context.Background()
-	meta, err := store.ReadMeta(ctx, db, true)
+	meta, err := store.ReadMeta(ctx, db)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -356,7 +356,7 @@ func TestShutdownCancelsWaitingHandler(t *testing.T) {
 	// The database was borrowed: still usable and closable by its owner,
 	// and the service lock can be taken again once released by the owner
 	// process logic (here: no lock was taken by the test server).
-	if _, err := store.ReadMeta(context.Background(), db, true); err != nil {
+	if _, err := store.ReadMeta(context.Background(), db); err != nil {
 		t.Fatalf("database unusable after server shutdown: %v", err)
 	}
 }

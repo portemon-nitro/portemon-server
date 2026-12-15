@@ -7,7 +7,7 @@ to the infrastructure that runs the image.
 
 - **This repository** owns the Go binary, its image build and
   release publication (`Dockerfile`, `.github/workflows/release.yml`),
-  the data lifecycle CLI (`init`/`serve`/`migrate`/`db-check`/
+  the data lifecycle CLI (`init`/`serve`/`db-check`/
   `snapshot`/`restore`/`moderation`/`version`), and an optional provider-neutral
   restic example workflow (`scripts/backup.sh`, driven by an external
   scheduler). The durable backup contract is the verified local
@@ -60,7 +60,6 @@ host uid (no `--user` override):
 
 ```sh
 docker run --rm --network none -e PORTEMON_MODE=production -v /srv/portemon/data:/data <image> init
-docker run --rm --network none -e PORTEMON_MODE=production -v /srv/portemon/data:/data <image> migrate
 docker run --rm --network none -e PORTEMON_MODE=production -v /srv/portemon/data:/data <image> db-check
 docker run --rm --network none -e PORTEMON_MODE=production -v /srv/portemon/data:/data <image> snapshot --output /data/new-snapshot
 docker run --rm --network none -e PORTEMON_MODE=production -v /srv/portemon/data:/data <image> restore \
@@ -77,8 +76,8 @@ docker run --rm -e PORTEMON_MODE=production -v /srv/portemon/data:/data <image> 
 
 `init` is the only command that creates a database; `serve`
 never creates one implicitly, and a missing data directory or
-database is a startup failure. Nothing auto-initializes or
-auto-migrates on container start, and there is no anonymous
+database is a startup failure. Nothing auto-initializes on
+container start, and there is no anonymous
 ephemeral production volume: the data directory is an explicit,
 persistent mount owned by uid/gid 65532:65532, mode 0700.
 
@@ -171,10 +170,14 @@ Upgrade procedure (deployment owner executes):
    starting the new image yet).
 2. Take a verified snapshot with the **old** image:
    `snapshot --output <dir>` (one-off container, same mount).
-3. Start the migration with the **new** digest as a one-off:
-   `migrate`, then `db-check`.
-4. On migration failure: leave the service stopped. Restore the
-   pre-upgrade snapshot explicitly if rollback is chosen; never
+3. Run `db-check` with the **new** digest as a one-off. It proves
+   the database's stamped schema version is the one the new binary
+   implements; there is no in-place upgrade path.
+4. On check failure: leave the service stopped. If the failure is
+   an unsupported schema version, the pre-release database (and any
+   snapshot taken at that version) cannot be carried into the new
+   schema: recreate the database with `init` explicitly. Restore
+   the pre-upgrade snapshot explicitly if rollback is chosen; never
    start the old binary against a newer schema.
 5. Start the new image and gate on `GET /readyz` through the
    proxy.
